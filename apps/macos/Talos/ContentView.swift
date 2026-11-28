@@ -7,7 +7,14 @@ struct ContentView: View {
     @Environment(\.undoManager) private var undoManager
     @Environment(\.openWindow) private var openWindow
     @Environment(\.layoutDirection) private var layoutDirection
-    @State private var draft = ""
+    @State private var drafts: [UUID: ComposerDraft] = [:]
+
+    private func draft(for id: UUID) -> Binding<ComposerDraft> {
+        Binding(
+            get: { drafts[id] ?? ComposerDraft() },
+            set: { drafts[id] = $0 }
+        )
+    }
     @FocusState private var composerFocused: Bool
 
     private func registerDeletionUndo(_ session: Session, at index: Int) {
@@ -54,7 +61,10 @@ struct ContentView: View {
                 .navigationSplitViewColumnWidth(min: 220, ideal: 250, max: 300)
         } detail: {
             if let session = model.selected {
-                TaskView(session: session, draft: $draft, composerFocused: $composerFocused)
+                TaskView(session: session, draft: draft(for: session.id).text,
+                         attachments: draft(for: session.id).attachments,
+                         composerFocused: $composerFocused)
+                    .id(session.id)
                     .navigationTitle(session.title)
                     .navigationSubtitle(model.isStreaming ? "Working…" : model.choice.display)
             } else {
@@ -102,13 +112,14 @@ struct ContentView: View {
                 .help("Search tasks and commands (⌘K)")
 
                 GitButton()
-                Button {
-                    model.stop()
-                } label: {
-                    Label("Stop", systemImage: "stop.circle")
+                if model.isStreaming {
+                    Button {
+                        model.stop()
+                    } label: {
+                        Label("Stop", systemImage: "stop.circle")
+                    }
+                    .help("Stop (⌘.)")
                 }
-                .disabled(!model.isStreaming)
-                .help("Stop (⌘.)")
 
                 Button {
                     model.showInspector.toggle()
@@ -147,7 +158,7 @@ struct ContentView: View {
             }
             Button("Cancel", role: .cancel) { model.deleteCandidate = nil }
         } message: {
-            Text("This removes the task and its messages. This cannot be undone.")
+            Text("This removes the task and its messages. You can undo this with Edit > Undo.")
         }
         .sheet(item: $model.pendingApproval) { request in
             ApprovalSheet(request: request) { decision in
@@ -389,7 +400,7 @@ private struct Sidebar: View {
                             .foregroundStyle(.secondary)
                             .lineLimit(1)
                     } else {
-                        Text("AI tools for your Mac")
+                        Text("Tasks")
                             .font(.caption2)
                             .foregroundStyle(.secondary)
                     }
@@ -432,31 +443,6 @@ private struct Sidebar: View {
             .padding(.horizontal, 14)
             .padding(.top, 4)
             .padding(.bottom, 8)
-
-            Button {
-                model.newSession()
-            } label: {
-                HStack(spacing: 8) {
-                    Image(systemName: "plus.circle.fill")
-                        .foregroundStyle(Brand.bronze)
-                    Text("New Task")
-                        .font(.body.weight(.medium))
-                    Spacer()
-                    Text("⌘N")
-                        .font(.caption2)
-                        .foregroundStyle(.tertiary)
-                }
-                .padding(.horizontal, 10)
-                .padding(.vertical, 7)
-                .contentShape(Rectangle())
-                .background(
-                    RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        .fill(Brand.bronze.opacity(0.10))
-                )
-            }
-            .buttonStyle(.plain)
-            .padding(.horizontal, 10)
-            .padding(.bottom, 6)
 
             List(selection: $model.selectedID) {
                 ForEach(groups) { group in
@@ -717,7 +703,7 @@ private struct QuickSwitcher: View {
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
 
     @State private var query = ""
-    @State private var hovered: String?
+    @State private var selectedResult: String?
     @FocusState private var searchFocused: Bool
 
     private struct PaletteCommand: Identifiable {
@@ -817,7 +803,9 @@ private struct QuickSwitcher: View {
                     .textFieldStyle(.plain)
                     .font(.title3)
                     .focused($searchFocused)
-                    .onSubmit(openFirst)
+                    .onSubmit(openSelected)
+                    .onKeyPress(.downArrow) { moveSelection(1); return .handled }
+                    .onKeyPress(.upArrow) { moveSelection(-1); return .handled }
                 if !query.isEmpty {
                     Button {
                         query = ""
@@ -840,60 +828,82 @@ private struct QuickSwitcher: View {
 
             Divider()
 
-            ScrollView {
-                LazyVStack(alignment: .leading, spacing: 2) {
-                    if !sessions.isEmpty {
-                        sectionTitle("Tasks")
-                        ForEach(sessions) { session in
-                            Button {
-                                model.selectedID = session.id
-                                dismiss()
-                            } label: {
-                                row(
-                                    id: "session-\(session.id)",
-                                    symbol: "bubble.left.and.text.bubble.right",
-                                    title: session.title,
-                                    detail: session.preview,
-                                    trailing: "\(session.messages.count)"
-                                )
+            ScrollViewReader { proxy in
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 2) {
+                        if !sessions.isEmpty {
+                            sectionTitle("Tasks")
+                            ForEach(sessions) { session in
+                                Button {
+                                    model.selectedID = session.id
+                                    dismiss()
+                                } label: {
+                                    row(
+                                        id: "session-\(session.id)",
+                                        symbol: "bubble.left.and.text.bubble.right",
+                                        title: session.title,
+                                        detail: session.preview,
+                                        trailing: "\(session.messages.count)"
+                                    )
+                                }
+                                .buttonStyle(.plain)
+                                .id("session-\(session.id)")
+                                .accessibilityAddTraits(selectedResult == "session-\(session.id)" ? .isSelected : [])
                             }
-                            .buttonStyle(.plain)
+                        }
+
+                        if !commands.isEmpty {
+                            sectionTitle("Commands")
+                            ForEach(commands) { command in
+                                Button {
+                                    dismiss()
+                                    DispatchQueue.main.async { command.action() }
+                                } label: {
+                                    row(
+                                        id: command.id,
+                                        symbol: command.symbol,
+                                        title: command.title,
+                                        detail: command.detail,
+                                        trailing: command.shortcut
+                                    )
+                                }
+                                .buttonStyle(.plain)
+                                .id(command.id)
+                                .accessibilityAddTraits(selectedResult == command.id ? .isSelected : [])
+                            }
+                        }
+
+                        if sessions.isEmpty && commands.isEmpty {
+                            ContentUnavailableView.search(text: trimmedQuery)
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 24)
                         }
                     }
-
-                    if !commands.isEmpty {
-                        sectionTitle("Commands")
-                        ForEach(commands) { command in
-                            Button {
-                                command.action()
-                                dismiss()
-                            } label: {
-                                row(
-                                    id: command.id,
-                                    symbol: command.symbol,
-                                    title: command.title,
-                                    detail: command.detail,
-                                    trailing: command.shortcut
-                                )
-                            }
-                            .buttonStyle(.plain)
-                        }
-                    }
-
-                    if sessions.isEmpty && commands.isEmpty {
-                        ContentUnavailableView.search(text: trimmedQuery)
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 24)
-                    }
+                    .padding(8)
                 }
-                .padding(8)
+                .frame(maxHeight: 500)
+                .onChange(of: selectedResult) {
+                    if let selectedResult { proxy.scrollTo(selectedResult) }
+                }
             }
-            .frame(maxHeight: 500)
+            Divider()
+            HStack(spacing: 12) {
+                Text("↑↓ to navigate")
+                Text("Return to open")
+                Spacer()
+                Text("Esc to close")
+            }
+            .font(.caption)
+            .foregroundStyle(.secondary)
+            .padding(.horizontal, 18)
+            .padding(.vertical, 9)
         }
+        .onChange(of: query) { selectedResult = resultIDs.first }
         .frame(width: 580)
         .background(reduceTransparency ? AnyShapeStyle(Color(nsColor: .windowBackgroundColor)) : AnyShapeStyle(.ultraThickMaterial))
         .onExitCommand { dismiss() }
         .onAppear {
+            selectedResult = resultIDs.first
             DispatchQueue.main.async { searchFocused = true }
         }
     }
@@ -943,21 +953,31 @@ private struct QuickSwitcher: View {
         .padding(.vertical, 7)
         .background(
             RoundedRectangle(cornerRadius: 8, style: .continuous)
-                .fill(hovered == id ? Brand.bronze.opacity(0.12) : Color.clear)
+                .fill(selectedResult == id ? Color.accentColor.opacity(0.12) : Color.clear)
         )
         .contentShape(Rectangle())
         .onHover { value in
-            if value { hovered = id } else if hovered == id { hovered = nil }
+            if value { selectedResult = id }
         }
     }
 
-    private func openFirst() {
-        if let session = sessions.first {
+    private var resultIDs: [String] {
+        sessions.map { "session-\($0.id)" } + commands.map(\.id)
+    }
+
+    private func moveSelection(_ offset: Int) {
+        selectedResult = ResultSelection.move(selectedResult, by: offset, in: resultIDs)
+    }
+
+    private func openSelected() {
+        let id = selectedResult ?? resultIDs.first
+        if let session = sessions.first(where: { "session-\($0.id)" == id }) {
             model.selectedID = session.id
             dismiss()
-        } else if let command = commands.first {
-            command.action()
+        } else if let command = commands.first(where: { $0.id == id }) {
+            // Close the palette before presenting another sheet.
             dismiss()
+            DispatchQueue.main.async { command.action() }
         }
     }
 }
@@ -1306,7 +1326,7 @@ private struct ComposerView: View {
     @EnvironmentObject private var model: AppModel
     @Binding var draft: String
     var composerFocused: FocusState<Bool>.Binding
-    @State private var attachments: [URL] = []
+    @Binding var attachments: [URL]
     @State private var importing = false
     @StateObject private var dictation = DictationController()
     @State private var dictationBase = ""
@@ -1393,7 +1413,7 @@ private struct ComposerView: View {
                     .foregroundStyle(.red)
                 }
 
-                if let fraction = model.contextUsage.fraction {
+                if let fraction = model.contextUsage.fraction, fraction >= 0.75 {
                     HStack(spacing: 8) {
                         GeometryReader { geometry in
                             ZStack(alignment: .leading) {
@@ -1442,7 +1462,16 @@ private struct ComposerView: View {
                     ModelPickerButton()
                     Divider().frame(height: 12)
                     ReasoningMenu()
-                    SpeedMenu()
+                    Menu {
+                        SpeedMenu()
+                    } label: {
+                        Image(systemName: "ellipsis.circle")
+                            .frame(width: 24, height: 24)
+                    }
+                    .menuIndicator(.hidden)
+                    .menuStyle(.borderlessButton)
+                    .help("Response options")
+                    .accessibilityLabel("Response options")
                     Spacer(minLength: 4)
                     ProviderButton()
                     sendControl
@@ -1458,8 +1487,8 @@ private struct ComposerView: View {
                     .strokeBorder(
                         dropTargeted
                             ? Brand.bronze
-                            : (composerFocused.wrappedValue ? Brand.bronze.opacity(0.55) : Color(nsColor: .separatorColor)),
-                        lineWidth: dropTargeted ? 2 : (composerFocused.wrappedValue ? 1.5 : 1)
+                            : (composerFocused.wrappedValue ? Color.primary.opacity(0.25) : Color(nsColor: .separatorColor)),
+                        lineWidth: dropTargeted ? 2 : 1
                     )
             )
             .shadow(color: reduceTransparency ? .clear : .black.opacity(0.06), radius: 10, y: 4)
@@ -1495,8 +1524,10 @@ private struct ComposerView: View {
                     Text("Cloud · \(model.choice.provider.title)")
                 }
                 Spacer()
-                Text(model.contextLabel)
-                    .foregroundStyle(contextColor)
+                if (model.contextUsage.fraction ?? 0) < 0.75 {
+                    Text(model.contextLabel)
+                        .foregroundStyle(contextColor)
+                }
                 Text("·")
                 Text(LocalizedStringKey(model.isStreaming ? "Return to queue" : "Return to send"))
                 Text("·")
@@ -1616,6 +1647,7 @@ private struct ComposerView: View {
 private struct QueueStrip: View {
     @EnvironmentObject private var model: AppModel
     let session: Session
+    @State private var editing: QueuedPrompt?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
@@ -1635,6 +1667,15 @@ private struct QueueStrip: View {
                         .lineLimit(1)
                     Spacer(minLength: 8)
                     Button {
+                        editing = item
+                    } label: {
+                        Image(systemName: "pencil")
+                            .frame(width: 24, height: 24)
+                    }
+                    .buttonStyle(.borderless)
+                    .help("Edit queued message")
+                    .accessibilityLabel("Edit queued message")
+                    Button {
                         model.removeQueued(item.id)
                     } label: {
                         Image(systemName: "xmark")
@@ -1648,6 +1689,11 @@ private struct QueueStrip: View {
         }
         .padding(.horizontal, 26)
         .padding(.top, 8)
+        .sheet(item: $editing) { item in
+            QueuedMessageEditor(item: item) { text in
+                model.updateQueued(item.id, text: text)
+            }
+        }
     }
 }
 
@@ -1768,6 +1814,9 @@ private struct TaskView: View {
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     let session: Session
     @Binding var draft: String
+    @Binding var attachments: [URL]
+    @State private var followsLatest = true
+    private let bottomID = "transcript-bottom"
     var composerFocused: FocusState<Bool>.Binding
 
     var body: some View {
@@ -1787,9 +1836,6 @@ private struct TaskView: View {
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
                     Spacer()
-                    Text(model.contextLabel)
-                        .font(.caption2.monospacedDigit())
-                        .foregroundStyle(.secondary)
                     Button("Stop") {
                         model.stop()
                     }
@@ -1804,7 +1850,7 @@ private struct TaskView: View {
             }
             AmbientSuggestionBar()
             Divider()
-            ComposerView(draft: $draft, composerFocused: composerFocused)
+            ComposerView(draft: $draft, composerFocused: composerFocused, attachments: $attachments)
         }
         .background(Color(nsColor: .textBackgroundColor))
         .onAppear { composerFocused.wrappedValue = true }
@@ -1819,52 +1865,62 @@ private struct TaskView: View {
     private var transcript: some View {
         ScrollViewReader { proxy in
             ScrollView {
-                LazyVStack(alignment: .leading, spacing: 22) {
-                    if session.messages.isEmpty {
-                        EmptyTask { suggestion in
-                            draft = suggestion
-                            composerFocused.wrappedValue = true
+                VStack(spacing: 0) {
+                    LazyVStack(alignment: .leading, spacing: 22) {
+                        if session.messages.isEmpty {
+                            EmptyTask { suggestion in
+                                draft = suggestion
+                                composerFocused.wrappedValue = true
+                            }
+                        }
+                        ForEach(visibleMessages) { message in
+                            MessageRow(
+                                message: message,
+                                onEdit: message.role == .user ? {
+                                    model.editMessage(session.id, message.id)
+                                } : nil,
+                                onRetry: message.role == .assistant ? {
+                                    Task { _ = await model.retryMessage(session.id, message.id) }
+                                } : nil,
+                                onFork: {
+                                    model.forkMessage(session.id, message.id)
+                                }
+                            )
+                            .id(message.id)
                         }
                     }
-                    ForEach(visibleMessages) { message in
-                        MessageRow(
-                            message: message,
-                            onEdit: message.role == .user ? {
-                                model.editMessage(session.id, message.id)
-                            } : nil,
-                            onRetry: message.role == .assistant ? {
-                                Task { _ = await model.retryMessage(session.id, message.id) }
-                            } : nil,
-                            onFork: {
-                                model.forkMessage(session.id, message.id)
-                            }
-                        )
-                        .id(message.id)
-                    }
+                    .frame(maxWidth: 760, alignment: .leading)
+                    .padding(.horizontal, 32)
+                    .padding(.vertical, 28)
+                    .frame(maxWidth: .infinity, alignment: .center)
+                    Color.clear.frame(height: 1).id(bottomID)
                 }
-                .frame(maxWidth: 760, alignment: .leading)
-                .padding(.horizontal, 32)
-                .padding(.vertical, 28)
-                .frame(maxWidth: .infinity, alignment: .center)
+                .background(TranscriptScrollObserver { atBottom in
+                    followsLatest = atBottom
+                })
             }
-            .background {
-                if session.messages.isEmpty {
-                    RadialGradient(
-                        colors: [Brand.bronze.opacity(0.12), Brand.bronze.opacity(0.03), .clear],
-                        center: UnitPoint(x: 0.12, y: 0.04),
-                        startRadius: 4,
-                        endRadius: 560
-                    )
-                }
-            }
+            .onAppear { proxy.scrollTo(bottomID, anchor: .bottom) }
             .onChange(of: session.messages.last?.text) {
-                guard let id = session.messages.last?.id else { return }
-                if reduceMotion {
-                    proxy.scrollTo(id, anchor: .bottom)
-                } else {
-                    withAnimation(.easeOut(duration: 0.15)) {
-                        proxy.scrollTo(id, anchor: .bottom)
+                if followsLatest { proxy.scrollTo(bottomID, anchor: .bottom) }
+            }
+            .onChange(of: session.messages.last?.id) {
+                if session.messages.last?.role == .user { followsLatest = true }
+                if followsLatest { proxy.scrollTo(bottomID, anchor: .bottom) }
+            }
+            .overlay(alignment: .bottom) {
+                if !followsLatest && !session.messages.isEmpty {
+                    Button {
+                        followsLatest = true
+                        withAnimation(reduceMotion ? nil : .easeOut(duration: 0.2)) {
+                            proxy.scrollTo(bottomID, anchor: .bottom)
+                        }
+                    } label: {
+                        Label("Jump to Latest", systemImage: "arrow.down")
                     }
+                    .buttonStyle(.bordered)
+                    .background(.background, in: Capsule())
+                    .clipShape(Capsule())
+                    .padding(.bottom, 12)
                 }
             }
         }
@@ -1954,7 +2010,7 @@ private struct MessageRow: View {
             ZStack {
                 Circle()
                     .fill(Brand.bronze.opacity(0.12))
-                Image(systemName: "sparkles")
+                Image(systemName: "waveform")
                     .font(.system(size: 11, weight: .semibold))
                     .foregroundStyle(Brand.bronze)
             }
@@ -2009,12 +2065,9 @@ private struct MessageRow: View {
     }
 
     private var messageText: some View {
-        Text(attributedText)
-            .font(.system(size: settings.transcriptFontSize))
-            .lineSpacing(2.5)
-            .textSelection(.enabled)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .accessibilityLabel("\(roleTitle) said: \(message.text)")
+        TranscriptMessageText(text: message.text, fontSize: settings.transcriptFontSize,
+                              speaker: roleTitle, rendersMarkdown: message.role == .assistant)
+            .equatable()
     }
 
     @ViewBuilder
@@ -2030,11 +2083,6 @@ private struct MessageRow: View {
 
     private var roleTitle: String {
         message.role == .user ? String(localized: "You") : (message.model ?? String(localized: "Assistant"))
-    }
-
-    private var attributedText: AttributedString {
-        let options = AttributedString.MarkdownParsingOptions(interpretedSyntax: .inlineOnlyPreservingWhitespace)
-        return (try? AttributedString(markdown: message.text, options: options)) ?? AttributedString(message.text)
     }
 
     private func copy() {
@@ -2281,10 +2329,10 @@ private struct PlanStrip: View {
 private struct EmptyTask: View {
     @EnvironmentObject private var model: AppModel
     let onSuggestion: (String) -> Void
-    @State private var hoveredSuggestion: UUID?
+    @State private var hoveredSuggestion: String?
 
     private struct Suggestion: Identifiable {
-        let id = UUID()
+        var id: String { symbol }
         let symbol: String
         let title: String
         let detail: String
@@ -2293,7 +2341,7 @@ private struct EmptyTask: View {
 
     private let suggestions = [
         Suggestion(
-            symbol: "sparkles",
+            symbol: "folder.badge.gearshape",
             title: String(localized: "Explore the codebase"),
             detail: String(localized: "Map the architecture, entry points, and key files"),
             prompt: "Explore this repository and explain its architecture, entry points, and the most important files."
@@ -2311,7 +2359,7 @@ private struct EmptyTask: View {
             prompt: "Review my uncommitted changes for bugs, regressions, and missing tests."
         ),
         Suggestion(
-            symbol: "wand.and.stars",
+            symbol: "arrow.triangle.2.circlepath",
             title: String(localized: "Automate a workflow"),
             detail: String(localized: "Use shell, files, browser, and MCP tools"),
             prompt: "Look at this project and propose one workflow worth automating, then implement it."
@@ -2334,27 +2382,19 @@ private struct EmptyTask: View {
                 .frame(width: 52, height: 52)
 
                 Text("What would you like to do?")
-                    .font(.system(.largeTitle, design: .rounded).weight(.semibold))
+                    .font(.largeTitle.weight(.semibold))
 
-                Text("Talos gives any model real tools on this Mac: shell, a persistent terminal, files, patches, browser, LSP, MCP, subagents, and the desktop.")
+                Text("Start with a question, or choose a task below.")
                     .font(.body)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
                     .frame(maxWidth: 560, alignment: .leading)
 
-                HStack(spacing: 6) {
-                    capability("terminal")
-                    capability("folder")
-                    capability("globe")
-                    capability("point.3.connected.trianglepath.dotted")
-                    capability("person.2")
-                    Spacer()
-                }
-                .padding(.top, 2)
+
             }
 
             LazyVGrid(
-                columns: [GridItem(.flexible(), spacing: 12), GridItem(.flexible(), spacing: 12)],
+                columns: [GridItem(.adaptive(minimum: 230), spacing: 12)],
                 spacing: 12
             ) {
                 ForEach(suggestions) { suggestion in
@@ -2364,12 +2404,11 @@ private struct EmptyTask: View {
                         HStack(alignment: .top, spacing: 10) {
                             Image(systemName: suggestion.symbol)
                                 .font(.system(size: 14, weight: .medium))
-                                .foregroundStyle(Brand.bronze)
-                                .frame(width: 30, height: 30)
-                                .background(Brand.bronze.opacity(0.12), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                                .foregroundStyle(.secondary)
+                                .frame(width: 24, height: 24)
                             VStack(alignment: .leading, spacing: 2) {
                                 Text(suggestion.title)
-                                    .font(.system(size: 13, weight: .semibold))
+                                    .font(.body.weight(.medium))
                                     .foregroundStyle(.primary)
                                 Text(suggestion.detail)
                                     .font(.caption)
@@ -2409,16 +2448,7 @@ private struct EmptyTask: View {
             }
             .frame(maxWidth: 620)
 
-            HStack(spacing: 8) {
-                Label(model.currentProject?.name ?? String(localized: "Workspace"), systemImage: "folder")
-                Text("·")
-                Text(model.choice.display)
-                Text("·")
-                Text("⌘N new task · / for commands")
-            }
-            .font(.caption)
-            .foregroundStyle(.tertiary)
-            .lineLimit(1)
+
         }
         .frame(maxWidth: 680, alignment: .leading)
         .frame(maxWidth: .infinity, alignment: .center)
@@ -2426,13 +2456,7 @@ private struct EmptyTask: View {
         .padding(.bottom, 20)
     }
 
-    private func capability(_ symbol: String) -> some View {
-        Image(systemName: symbol)
-            .font(.system(size: 10, weight: .medium))
-            .foregroundStyle(.secondary)
-            .frame(width: 22, height: 20)
-            .background(.quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: 5, style: .continuous))
-    }
+
 }
 
 private struct NewWorktreeSheet: View {

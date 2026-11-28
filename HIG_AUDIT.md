@@ -284,3 +284,49 @@ applicable to a single-user, local-first macOS model client.
 
 ## Remaining partial items
 
+
+## Interaction refinement — November 28, 2026
+
+A further pass simplified the welcome screen and composer: removed the welcome
+radial gradient, decorative capability badges, duplicated large New Task row,
+idle Stop toolbar button, and repeated context readouts. Suggestions use stable
+identities and adapt to available width. The inspector starts closed and remembers
+its visibility. The composer uses a quieter focus border and puts response speed
+under Response options.
+
+Quick Switch now supports arrow-key selection, Return to activate, Escape to
+close, visible selection, and scrolling to the selected result. Closing the
+palette precedes presenting another sheet. Live checks confirmed keyboard
+selection and opening Changes from the palette.
+
+Draft text and attachments are kept separately per task within each window;
+live switching confirmed draft restoration without leaking into the other task.
+Drafts are not persisted across app launches. Queued messages can be edited
+without dropping attachments; saving detects a message that already left the
+queue rather than accidentally submitting it again.
+
+The transcript follows new output only while the reader is at the bottom.
+Native live-scroll notifications pause following; Jump to Latest resumes it.
+The programmatic follow path no longer starts an animation for every streamed
+chunk. Live checks confirmed scrolling away exposes Jump to Latest and clicking
+it returns to the bottom. This pass does not provide frame-time profiling.
+
+Assistant fenced code blocks preserve whitespace, allow horizontal scrolling,
+and offer Copy Code with confirmation. The text renderer is an Equatable
+boundary so unchanged messages do not reparse Markdown on unrelated updates.
+Live checks confirmed code rendering and copy feedback. This remains a limited
+Markdown renderer, not a complete CommonMark implementation.
+
+Backend review also pinned queued submissions, hooks, model tool context,
+project instructions, tools, reviewers, and delegated agents to the owning
+task's workspace. Switching the selected task must not change where its tools
+run. Localized default task titles now adopt the first prompt as their title.
+
+Validation: macOS Debug build passed; 15 host-free unit tests passed through
+the direct XCTest runner, including six interaction tests; catalog validation
+and source coverage passed with 754 French entries and zero missing UI literals.
+Xcode's test-manager connection was unavailable in the execution sandbox, so its
+normal test command could not launch the runner. The direct runner executed the
+same built test bundle successfully. Build verification used local compiler
+macro sandbox flags required by this execution environment; app sandbox and
+approval settings were not changed.

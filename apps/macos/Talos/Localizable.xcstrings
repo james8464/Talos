@@ -7380,6 +7380,166 @@
           }
         }
       }
+    },
+    "This removes the task and its messages. You can undo this with Edit > Undo.": {
+      "localizations": {
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "La tâche et ses messages seront supprimés. Vous pouvez annuler cette action via Édition > Annuler."
+          }
+        }
+      }
+    },
+    "↑↓ to navigate": {
+      "localizations": {
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "↑↓ pour naviguer"
+          }
+        }
+      }
+    },
+    "Return to open": {
+      "localizations": {
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Retour pour ouvrir"
+          }
+        }
+      }
+    },
+    "Esc to close": {
+      "localizations": {
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Échap pour fermer"
+          }
+        }
+      }
+    },
+    "Response options": {
+      "localizations": {
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Options de réponse"
+          }
+        }
+      }
+    },
+    "Edit queued message": {
+      "localizations": {
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Modifier le message en attente"
+          }
+        }
+      }
+    },
+    "Jump to Latest": {
+      "localizations": {
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Aller au dernier message"
+          }
+        }
+      }
+    },
+    "Start with a question, or choose a task below.": {
+      "localizations": {
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Posez une question ou choisissez une tâche ci-dessous."
+          }
+        }
+      }
+    },
+    "Edit Queued Message": {
+      "localizations": {
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Modifier le message en attente"
+          }
+        }
+      }
+    },
+    "Queued message": {
+      "localizations": {
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Message en attente"
+          }
+        }
+      }
+    },
+    "Message Already Sent": {
+      "localizations": {
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Message déjà envoyé"
+          }
+        }
+      }
+    },
+    "This message has left the queue. Your changes were not sent.": {
+      "localizations": {
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Ce message n’est plus dans la file d’attente. Vos modifications n’ont pas été envoyées."
+          }
+        }
+      }
+    },
+    "Code": {
+      "localizations": {
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Code source"
+          }
+        }
+      }
+    },
+    "Copied": {
+      "localizations": {
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Copié"
+          }
+        }
+      }
+    },
+    "Copy Code": {
+      "localizations": {
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Copier le code"
+          }
+        }
+      }
+    },
+    "%lld attachments retained": {
+      "localizations": {
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%lld pièces jointes conservées"
+          }
+        }
+      }
     }
   },
   "version": "1.0"

@@ -25,6 +25,11 @@ model that produced them.
   strip, an inspector with semantic-index status, a focused composer with image
   and PDF attachment thumbnails, live context and a working status bar, and
   tool results as compact cards
+- Keyboard navigation in Quick Switch (↑/↓, Return, Escape), task-specific
+  in-window drafts and attachments, editable queued messages, and fenced code
+  blocks with Copy Code
+- Transcript scrolling that pauses follow mode while you read earlier messages,
+  with Jump to Latest to resume; inspector visibility is remembered
 - Project switcher, project-scoped tasks, a file browser with previews, a
   Git changes panel with colored diffs, staging, and commit, plus a worktree
   manager that creates, switches, merges, and cleans up task branches

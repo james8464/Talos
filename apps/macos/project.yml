@@ -85,6 +85,7 @@ targets:
     deploymentTarget: "14.0"
     sources:
       - path: Tests
+      - path: Talos/Interaction/InteractionSupport.swift
     dependencies:
       - target: TalosToolParser
     settings:

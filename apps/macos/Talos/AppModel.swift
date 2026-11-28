@@ -53,7 +53,9 @@ final class AppModel: ObservableObject {
     @Published var error: String?
     @Published var search = ""
     @Published var columnVisibility: NavigationSplitViewVisibility = .all
-    @Published var showInspector = true
+    @Published var showInspector = UserDefaults.standard.bool(forKey: "showInspector") {
+        didSet { UserDefaults.standard.set(showInspector, forKey: "showInspector") }
+    }
 
     @Published var modelCapabilities = ModelCapabilities.none
     @Published var reasoningSelection: String?
@@ -244,6 +246,14 @@ final class AppModel: ObservableObject {
             fileURLWithPath: currentProject?.path ?? settings.workspacePath,
             isDirectory: true
         ).standardizedFileURL
+    }
+
+    private func workspaceURL(for sessionID: UUID?) -> URL {
+        if let sessionID, let session = sessions.first(where: { $0.id == sessionID }),
+           !session.projectPath.isEmpty {
+            return URL(fileURLWithPath: session.projectPath, isDirectory: true).standardizedFileURL
+        }
+        return projectURL
     }
 
     func reloadSkills() {
@@ -1339,7 +1349,7 @@ final class AppModel: ObservableObject {
             let outcome = await HookRunner.run(
                 hook,
                 event: event,
-                workspace: projectURL,
+                workspace: workspaceURL(for: sessionID),
                 sessionID: sessionID,
                 tool: tool,
                 toolResult: toolResult?.output
@@ -1399,8 +1409,8 @@ final class AppModel: ObservableObject {
         hookTrustContinuation = nil
     }
 
-    private func submitWithHooks(_ text: String, attachments: [String] = []) async {
-        let summary = await runHooks(.userPromptSubmit, sessionID: selectedID ?? UUID())
+    private func submitWithHooks(_ text: String, attachments: [String] = [], sessionID: UUID) async {
+        let summary = await runHooks(.userPromptSubmit, sessionID: sessionID)
         if summary.blocked {
             error = summary.reason.map { "Blocked by hook: \($0)" } ?? "Blocked by a hook."
             return
@@ -1409,7 +1419,8 @@ final class AppModel: ObservableObject {
         if !summary.contexts.isEmpty {
             prompt += "\n\nHook context:\n" + summary.contexts.joined(separator: "\n")
         }
-        send(prompt, attachments: attachments)
+        let result = startRun(sessionID: sessionID, text: prompt, attachments: attachments)
+        if case .failure(let failure) = result { error = failure.localizedDescription }
     }
 
     func refreshChoices() async {
@@ -1545,7 +1556,7 @@ final class AppModel: ObservableObject {
 
         let isFirstMessage = !sessions[index].messages.contains { $0.role == .user }
         if isFirstMessage,
-           sessions[index].title == "New Task" || sessions[index].title.isEmpty {
+           sessions[index].title == "New Task" || sessions[index].title == String(localized: "New Task") || sessions[index].title.isEmpty {
             sessions[index].title = String(trimmed.prefix(48))
         }
         let message = ChatMessage(
@@ -1626,7 +1637,8 @@ final class AppModel: ObservableObject {
         } else if isStreaming {
             enqueue(trimmed, attachments: attachments)
         } else {
-            Task { await submitWithHooks(trimmed, attachments: attachments) }
+            guard let sessionID = selectedID else { return }
+            Task { await submitWithHooks(trimmed, attachments: attachments, sessionID: sessionID) }
         }
     }
 
@@ -1644,6 +1656,20 @@ final class AppModel: ObservableObject {
         saveSessions()
     }
 
+    @discardableResult
+    func updateQueued(_ id: UUID, text: String) -> Bool {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+        for index in sessions.indices {
+            if let queuedIndex = sessions[index].queue.firstIndex(where: { $0.id == id }) {
+                sessions[index].queue[queuedIndex].text = trimmed
+                saveSessions()
+                return true
+            }
+        }
+        return false
+    }
+
     func clearQueue() {
         guard let id = selectedID, let index = sessions.firstIndex(where: { $0.id == id }) else { return }
         sessions[index].queue.removeAll()
@@ -1656,7 +1682,7 @@ final class AppModel: ObservableObject {
               !sessions[index].queue.isEmpty else { return }
         let next = sessions[index].queue.removeFirst()
         saveSessions()
-        Task { await submitWithHooks(next.text, attachments: next.attachments) }
+        Task { await submitWithHooks(next.text, attachments: next.attachments, sessionID: sessionID) }
     }
 
     func clearCurrentSession() {
@@ -1897,10 +1923,12 @@ final class AppModel: ObservableObject {
         }
     }
 
-    private var projectInstructions: String? {
+    private var projectInstructions: String? { instructions(in: projectURL) }
+
+    private func instructions(in workspace: URL) -> String? {
         let paths = [
-            projectURL.appendingPathComponent("AGENTS.md"),
-            projectURL.appendingPathComponent(".talos/AGENTS.md"),
+            workspace.appendingPathComponent("AGENTS.md"),
+            workspace.appendingPathComponent(".talos/AGENTS.md"),
             FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first?
                 .appendingPathComponent("Talos/AGENTS.md"),
         ].compactMap { $0 }
@@ -1947,12 +1975,13 @@ final class AppModel: ObservableObject {
         }
     }
 
-    private func systemPrompt() -> String {
-        var prompt = ToolPrompt.system(context: toolContext())
+    private func systemPrompt(sessionID: UUID? = nil) -> String {
+        let targetID = sessionID ?? selectedID
+        var prompt = ToolPrompt.system(context: toolContext(sessionID: targetID))
         if let memory = memories.contextSection {
             prompt += "\n\n" + memory
         }
-        if let projectInstructions {
+        if let projectInstructions = instructions(in: workspaceURL(for: targetID)) {
             prompt += "\n\n" + projectInstructions
         }
         return prompt
@@ -2002,8 +2031,10 @@ final class AppModel: ObservableObject {
             error = "Stop the current response before starting a review."
             return
         }
+        guard let sessionID = selectedID else { return }
+        let reviewProjectURL = projectURL
         Task {
-            let diff = await GitService.diff(in: projectURL)
+            let diff = await GitService.diff(in: reviewProjectURL)
             guard !diff.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
                   !diff.hasPrefix("No diff") else {
                 appendCommandMessage("No working tree changes to review.")
@@ -2019,7 +2050,7 @@ final class AppModel: ObservableObject {
             \(String(diff.prefix(30_000)))
             ```
             """
-            await submitWithHooks(prompt)
+            await submitWithHooks(prompt, sessionID: sessionID)
         }
     }
 
@@ -2438,7 +2469,7 @@ final class AppModel: ObservableObject {
         assistantID: UUID,
         sessionID: UUID
     ) async throws -> String {
-        let system = ChatMessage(role: .system, text: systemPrompt())
+        let system = ChatMessage(role: .system, text: systemPrompt(sessionID: sessionID))
         let normalized = history
             .filter { $0.role != .system && !($0.role == .assistant && $0.text.isEmpty) }
             .map { message in
@@ -2609,7 +2640,7 @@ final class AppModel: ObservableObject {
     }
 
     private func contextTokens(for session: Session) -> Int {
-        let system = ChatMessage(role: .system, text: systemPrompt())
+        let system = ChatMessage(role: .system, text: systemPrompt(sessionID: session.id))
         let messages = [system] + session.messages.filter {
             $0.role != .system && !($0.role == .assistant && $0.text.isEmpty)
         }
@@ -2673,12 +2704,12 @@ final class AppModel: ObservableObject {
         sessionID: UUID,
         choice reviewChoice: ModelChoice
     ) async {
-        let diff = await GitService.diff(in: projectURL)
+        let diff = await GitService.diff(in: workspaceURL(for: sessionID))
         if Task.isCancelled { return }
         var generation = settings.generation(reasoning: reasoningSelection)
         generation.allowImages = modelCapabilities.supportsVision
         let reviewerContext = ToolContext(
-            workspace: projectURL.path,
+            workspace: workspaceURL(for: sessionID).path,
             sandbox: .readOnly,
             network: false,
             enabledShell: false,
@@ -2695,7 +2726,7 @@ final class AppModel: ObservableObject {
             model: reviewChoice.id,
             maxSteps: 4,
             context: reviewerContext,
-            projectInstructions: projectInstructions
+            projectInstructions: instructions(in: workspaceURL(for: sessionID))
         ) { messages in
             let (raw, used) = try await self.streamCompletion(
                 choice: reviewChoice,
@@ -2794,7 +2825,7 @@ final class AppModel: ObservableObject {
                 return .fail(error.localizedDescription)
             }
         }
-        return await ToolRunner(context: toolContext()).run(call)
+        return await ToolRunner(context: toolContext(sessionID: sessionID)).run(call)
     }
 
     private func remember(_ call: ToolCall) -> ToolResult {
@@ -2858,7 +2889,7 @@ final class AppModel: ObservableObject {
         generation.allowImages = modelCapabilities.supportsVision
 
         let context = ToolContext(
-            workspace: projectURL.path,
+            workspace: workspaceURL(for: sessionID).path,
             sandbox: .readOnly,
             network: settings.networkAccess,
             enabledShell: false,
@@ -2878,7 +2909,7 @@ final class AppModel: ObservableObject {
             task: task,
             maxSteps: maxSteps,
             context: context,
-            projectInstructions: projectInstructions,
+            projectInstructions: instructions(in: workspaceURL(for: sessionID)),
             depth: depth,
             maxDepth: maxDepth,
             nestedRunner: { [weak self] nestedCall, nextDepth in
@@ -2934,7 +2965,7 @@ final class AppModel: ObservableObject {
         var generation = settings.generation(reasoning: reasoningSelection)
         generation.allowImages = modelCapabilities.supportsVision
         let context = ToolContext(
-            workspace: projectURL.path,
+            workspace: workspaceURL(for: sessionID).path,
             sandbox: .readOnly,
             network: settings.networkAccess,
             enabledShell: false,
@@ -2952,7 +2983,7 @@ final class AppModel: ObservableObject {
             maxConcurrency: concurrency,
             maxSteps: maxSteps,
             context: context,
-            projectInstructions: projectInstructions
+            projectInstructions: instructions(in: workspaceURL(for: sessionID))
         ) { messages in
             let (raw, used) = try await self.streamCompletion(
                 choice: runChoice,
@@ -2996,8 +3027,8 @@ final class AppModel: ObservableObject {
         return .ok("Plan updated with \(steps.count) steps.")
     }
 
-    private func toolContext() -> ToolContext {
-        let workspace = projectURL.path
+    private func toolContext(sessionID: UUID? = nil) -> ToolContext {
+        let workspace = workspaceURL(for: sessionID ?? selectedID).path
         return ToolContext(
             workspace: workspace,
             sandbox: settings.sandboxMode,
