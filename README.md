@@ -4,6 +4,12 @@ A native macOS agent client for the models you choose. Talos is a wrapper: it
 does not add a persona or system prompt of its own. Answers are labeled with the
 model that produced them.
 
+## Try local and hosted models side by side
+
+[Open the comparison worksheet](comparison.html) by downloading the HTML file and opening it locally. It contains a short financial question, a reference calculation and a separate score for each response. No API keys or network requests are needed by the worksheet.
+
+In Talos, start a fresh task with Ollama and copy the question from the worksheet. Start a second fresh task with a hosted model, using the same prompt and no tools. The hosted request goes to your chosen provider and may incur charges. Copy the model labels and responses back to compare arithmetic and reasoning. The worksheet includes a labelled practice pair for an offline walkthrough.
+
 ## What is included
 
 - See [`PARITY_MATRIX.md`](PARITY_MATRIX.md) for the cross-tool feature audit
