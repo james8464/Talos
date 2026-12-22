@@ -13,11 +13,13 @@ tools work regardless of which model is selected.
 
 ## Build and run
 
+Run this from the repository root.
+
 ```sh
 make run
 ```
 
-Or open `Talos.xcodeproj`. After changing `project.yml`, run `make project`.
+Or open `apps/macos/Talos.xcodeproj`. After changing `apps/macos/project.yml`, run `make project`.
 
 ## Layout
 

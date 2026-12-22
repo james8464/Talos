@@ -9,8 +9,9 @@ Native SwiftUI iOS companion for the Talos remote-control daemon.
 3. Build and run `TalosMobile` from `apps/macos/Talos.xcodeproj`.
 4. Enter the daemon URL and token.
 
-The app supports session selection and creation, prompt sending, stop,
-transcript polling, and approval allow/deny. It uses the same HTTP API as the
+From your phone you can open or create a session, send a prompt, stop a task
+and approve or deny tool requests. The app polls for new messages.
+It uses the same HTTP API as the
 daemon's mobile web client.
 
 For local HTTP daemons, `NSAllowsArbitraryLoads` is enabled in the development

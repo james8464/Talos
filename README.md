@@ -10,7 +10,8 @@ Download the [comparison worksheet](comparison.html) and open it locally. It inc
 
 To run your own comparison, start one task with Ollama and a second with a hosted model. Give both the same question with tools off. Copy each response and model label into the worksheet, then score the arithmetic separately from the explanation. Hosted requests go to your provider and may incur charges.
 
-## What is included
+<details>
+<summary>Full list of models, tools and integrations</summary>
 
 - Local models through Ollama, plus OpenCode Go, OpenAI, Anthropic, and Google Gemini
 - OpenCode Go subscription import from the local OpenCode login, with live
@@ -112,6 +113,8 @@ To run your own comparison, start one task with Ollama and a second with a hoste
 - Persisted message lineage with retry, edit, and fork for any selected message
 - Notifications, appearance controls, and a native sidebar Settings window
 
+</details>
+
 ## Build
 
 Requirements: macOS 14+, Xcode 16+, and [Ollama](https://ollama.com) for local
@@ -130,7 +133,7 @@ Open a folder from the folder menu in the toolbar. The project folder becomes
 the workspace for shell commands, file edits, search, documents, and the file
 browser. Tools are provided by Talos, not by the model.
 
-Approvals and the sandbox are real: shell and file tools run under
+Shell and file tools run under
 `sandbox-exec` for read-only and workspace-write modes, and network access is
 denied unless enabled. Computer use requires macOS Accessibility and Screen
 Recording permissions.

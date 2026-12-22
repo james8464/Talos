@@ -1,43 +1,160 @@
-<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Talos · One question, two models</title>
-<style>
-*{box-sizing:border-box}body{max-width:920px;margin:auto;padding:5vw 4%;background:#10141b;color:#f5f6fa;font:16px/1.5 system-ui}h1{font-size:clamp(30px,5vw,52px);letter-spacing:-.045em;line-height:1.1;margin:.5em 0}b,summary,output{color:#8edaca}small{color:#bdc6da}section{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,290px),1fr));gap:18px;margin:20px 0}article,blockquote{background:#1b222e;border:1px solid #354050;border-radius:16px;padding:20px;margin:16px 0}article{margin:0}input[type=text],textarea{display:block;width:100%;margin:5px 0 14px;padding:10px;background:#10141b;border:1px solid #607188;border-radius:6px;color:white;font:inherit}button{background:#9ee6d7;color:#102428;border:0;border-radius:8px;font:inherit;font-weight:600;padding:9px 15px;cursor:pointer;margin:4px}label,output{display:block;margin:8px 0}h2{margin-top:0}summary{cursor:pointer}
-</style>
-<b>TALOS &nbsp; / &nbsp; MODEL COMPARISON</b>
-<h1>One question, two models</h1>
-<p>Copy this prompt into two fresh Talos tasks. Use Ollama locally and a hosted provider for the second task. Hosted requests may cost money.</p>
-<blockquote>Revenue rose from $40m to $46m. A summary says growth was 13%. Is that right? Show the denominator and explain the error in one sentence.</blockquote>
-<button id="sample">Load practice pair</button><button id="clear">Clear both</button>
-<p id="status" role="status">Manual comparison · Nothing is sent or saved by this page.</p>
-<section></section>
-<details><summary>Check the calculation</summary><p>Growth is (46 − 40) ÷ 40 = 15%. Dividing by the ending value instead gives approximately 13%. Score each response independently, one point per check.</p></details>
-<p><small>These ratings are yours. One prompt cannot establish which model is generally better. Model labels and replies stay in the page until you clear it or reload.</small></p>
-<script>
-const grid=document.querySelector('section')
-function reset(practice){
-  grid.replaceChildren()
-  for(const [i,title] of ['Local · Ollama','Hosted · Provider'].entries()){
-    const item=document.createElement('article')
-    item.innerHTML='<h2>'+title+'</h2><label>Model label<input type="text"></label><label>Reply<textarea rows="5"></textarea></label><output aria-live="polite"></output>'
-    if(practice){
-      item.querySelector('input').value='Illustration '+(i?'B':'A')
-      item.querySelector('textarea').value=i?'No. Growth is 6 / 40 = 15%. Using the ending value of 46 gives 13%.':'Yes. Growth is 6 / 46, or about 13%.'
+<!doctype html>
+<html lang="en">
+  <meta charset="utf-8" /><meta
+    name="viewport"
+    content="width=device-width, initial-scale=1"
+  />
+  <title>Talos · One question, two models</title>
+  <style>
+    * {
+      box-sizing: border-box;
     }
-    const score=item.querySelector('output')
-    function update(){score.textContent=item.querySelectorAll(':checked').length+' / 3 checks met'}
-    for(const text of ['Gives 15% growth','Uses the starting value of 40','Explains why 13% appeared']){
-      const label=document.createElement('label')
-      label.innerHTML='<input type="checkbox"> '+text
-      label.onchange=update
-      item.insertBefore(label,score)
+    body {
+      max-width: 920px;
+      margin: auto;
+      padding: 5vw 4%;
+      background: #10141b;
+      color: #f5f6fa;
+      font: 16px/1.5 system-ui;
     }
-    item.oninput=e=>{if(e.target.tagName==='TEXTAREA'){item.querySelectorAll('input[type=checkbox]').forEach(x=>x.checked=false);update()}}
-    update()
-    grid.append(item)
-  }
-  document.querySelector('#status').textContent=practice?'Illustrative replies written for practice. No model was run. Try scoring them below.':'Manual comparison · Nothing is sent or saved by this page.'
-}
-document.querySelector('#sample').onclick=()=>reset(true)
-document.querySelector('#clear').onclick=()=>reset(false)
-reset(false)
-</script></html>
+    h1 {
+      font-size: clamp(30px, 5vw, 52px);
+      letter-spacing: -0.045em;
+      line-height: 1.1;
+      margin: 0.5em 0;
+    }
+    b,
+    summary,
+    output {
+      color: #8edaca;
+    }
+    small {
+      color: #bdc6da;
+    }
+    section {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(min(100%, 290px), 1fr));
+      gap: 18px;
+      margin: 20px 0;
+    }
+    article,
+    blockquote {
+      background: #1b222e;
+      border: 1px solid #354050;
+      border-radius: 16px;
+      padding: 20px;
+      margin: 16px 0;
+    }
+    article {
+      margin: 0;
+    }
+    input[type='text'],
+    textarea {
+      display: block;
+      width: 100%;
+      margin: 5px 0 14px;
+      padding: 10px;
+      background: #10141b;
+      border: 1px solid #607188;
+      border-radius: 6px;
+      color: white;
+      font: inherit;
+    }
+    button {
+      background: #9ee6d7;
+      color: #102428;
+      border: 0;
+      border-radius: 8px;
+      font: inherit;
+      font-weight: 600;
+      padding: 9px 15px;
+      cursor: pointer;
+      margin: 4px;
+    }
+    label,
+    output {
+      display: block;
+      margin: 8px 0;
+    }
+    h2 {
+      margin-top: 0;
+    }
+    summary {
+      cursor: pointer;
+    }
+  </style>
+  <b>TALOS &nbsp; / &nbsp; MODEL COMPARISON</b>
+  <h1>One question, two models</h1>
+  <p>
+    Copy this prompt into two fresh Talos tasks. Use Ollama locally and a hosted provider for
+    the second task. Hosted requests may cost money.
+  </p>
+  <blockquote>
+    Revenue rose from $40m to $46m. A summary says growth was 13%. Is that right? Show the
+    denominator and explain the error in one sentence.
+  </blockquote>
+  <button id="sample">Try sample answers</button
+  ><button id="clear">Clear both</button>
+  <p id="status" role="status">Paste one reply in each box. Nothing leaves this page.</p>
+  <section></section>
+  <details>
+    <summary>Check the calculation</summary>
+    <p>
+      Growth is (46 − 40) ÷ 40 = 15%. Dividing by the ending value instead gives approximately
+      13%. Score each response independently, one point per check.
+    </p>
+  </details>
+  <p>
+    <small
+      >These ratings are yours. One prompt cannot establish which model is generally better.
+      Model labels and replies stay in the page until you clear it or reload.</small
+    >
+  </p>
+  <script>
+    const grid = document.querySelector('section')
+    function reset(practice) {
+      grid.replaceChildren()
+      for (const [i, title] of ['Local · Ollama', 'Hosted · Provider'].entries()) {
+        const item = document.createElement('article')
+        item.innerHTML =
+          '<h2>' +
+          title +
+          '</h2><label>Model label<input type="text"></label><label>Reply<textarea rows="5"></textarea></label><output aria-live="polite"></output>'
+        if (practice) {
+          item.querySelector('input').value = 'Sample ' + (i ? 'B' : 'A')
+          item.querySelector('textarea').value = i
+            ? 'No. Growth is 6 / 40 = 15%. Using the ending value of 46 gives 13%.'
+            : 'Yes. Growth is 6 / 46, or about 13%.'
+        }
+        const score = item.querySelector('output')
+        function update() {
+          score.textContent = item.querySelectorAll(':checked').length + ' / 3 checks met'
+        }
+        for (const text of [
+          'Gives 15% growth',
+          'Uses the starting value of 40',
+          'Explains why 13% appeared',
+        ]) {
+          const label = document.createElement('label')
+          label.innerHTML = '<input type="checkbox"> ' + text
+          label.onchange = update
+          item.insertBefore(label, score)
+        }
+        item.oninput = (e) => {
+          if (e.target.tagName === 'TEXTAREA') {
+            item.querySelectorAll('input[type=checkbox]').forEach((x) => (x.checked = false))
+            update()
+          }
+        }
+        update()
+        grid.append(item)
+      }
+      document.querySelector('#status').textContent = practice
+        ? 'These are sample answers. Score each one using the three checks below.'
+        : 'Paste one reply in each box. Nothing leaves this page.'
+    }
+    document.querySelector('#sample').onclick = () => reset(true)
+    document.querySelector('#clear').onclick = () => reset(false)
+    reset(false)
+  </script>
+</html>
