@@ -1,22 +1,17 @@
 # Talos
 
-A native macOS agent client for the models you choose. Talos is a wrapper: it
-does not add a persona or system prompt of its own. Answers are labeled with the
-model that produced them.
+Talos is a Mac client for Ollama, OpenAI, Anthropic, Gemini and OpenCode Go. Each answer shows which model wrote it. Talos adds no persona or system prompt of its own.
 
-## Try local and hosted models side by side
+[Build on macOS](#build) · [Projects and tools](#projects-and-tools) · [Privacy](#privacy)
 
-[Open the comparison worksheet](comparison.html) by downloading the HTML file and opening it locally. It contains a short financial question, a reference calculation and a separate score for each response. No API keys or network requests are needed by the worksheet.
+## Compare two models
 
-In Talos, start a fresh task with Ollama and copy the question from the worksheet. Start a second fresh task with a hosted model, using the same prompt and no tools. The hosted request goes to your chosen provider and may incur charges. Copy the model labels and responses back to compare arithmetic and reasoning. The worksheet includes a labelled practice pair for an offline walkthrough.
+Download the [comparison worksheet](comparison.html) and open it locally. It includes a financial question, the arithmetic behind the answer and two sample responses. You can score the samples offline without an API key.
+
+To run your own comparison, start one task with Ollama and a second with a hosted model. Give both the same question with tools off. Copy each response and model label into the worksheet, then score the arithmetic separately from the explanation. Hosted requests go to your provider and may incur charges.
 
 ## What is included
 
-- See [`PARITY_MATRIX.md`](PARITY_MATRIX.md) for the cross-tool feature audit
-  and [`HIG_AUDIT.md`](HIG_AUDIT.md) for the Apple Human Interface Guidelines
-  audit (with [`VOICEOVER_AUDIT.md`](VOICEOVER_AUDIT.md) for the spoken pass,
-  [`INCLUSION_AUDIT.md`](INCLUSION_AUDIT.md) for the inclusion review, and
-  [`LOCALIZATION.md`](LOCALIZATION.md) for English/French localization)
 - Local models through Ollama, plus OpenCode Go, OpenAI, Anthropic, and Google Gemini
 - OpenCode Go subscription import from the local OpenCode login, with live
   context, vision, and reasoning metadata; chat-completions, Responses, and
@@ -164,4 +159,6 @@ Local requests go only to the Ollama server configured in Settings. Hosted
 requests go only to the selected provider. Keys stay in the macOS Keychain. The
 repository contains no credentials or prompt history.
 
-See [CODEX_PARITY.md](CODEX_PARITY.md) for the honest feature-by-feature status.
+## Development notes
+
+[Feature coverage](CODEX_PARITY.md) · [Tool comparisons](PARITY_MATRIX.md) · [Mac interface](HIG_AUDIT.md) · [VoiceOver](VOICEOVER_AUDIT.md) · [Accessibility review](INCLUSION_AUDIT.md) · [English and French](LOCALIZATION.md)
