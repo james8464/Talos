@@ -422,6 +422,9 @@ private struct QueueStrip: View {
             }
             ForEach(session.queue) { item in
                 HStack(spacing: 6) {
+                    if item.steeringRunID != nil {
+                        Text("Steer").font(.caption.bold()).foregroundStyle(.secondary)
+                    }
                     Text(item.text)
                         .font(.callout)
                         .lineLimit(1)

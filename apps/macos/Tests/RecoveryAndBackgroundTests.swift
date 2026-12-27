@@ -2,6 +2,23 @@ import XCTest
 import TalosToolParser
 
 final class RecoveryAndBackgroundTests: XCTestCase {
+    func testSteeringRequiresFreshEvidenceAndPreservesUnverifiedWrites() {
+        var checkpoint = RunCheckpoint()
+        let read = ToolCall(name: "read_file", arguments: ["path": .string("first")])
+        checkpoint.record(read, status: .succeeded)
+        XCTAssertNil(checkpoint.verificationGap)
+        checkpoint.beginCorrection()
+        XCTAssertNotNil(checkpoint.verificationGap)
+        checkpoint.record(ToolCall(name: "update_plan", arguments: [:]), status: .succeeded)
+        XCTAssertNotNil(checkpoint.verificationGap)
+        checkpoint.record(read, status: .succeeded)
+        XCTAssertNil(checkpoint.verificationGap)
+        checkpoint.record(ToolCall(name: "write_file", arguments: ["path": .string("other")]), status: .succeeded)
+        checkpoint.beginCorrection()
+        checkpoint.record(read, status: .succeeded)
+        XCTAssertNotNil(checkpoint.verificationGap)
+    }
+
     func testTextOnlyGoalsCannotVerifyUnseenScreenshots() throws {
         var checkpoint = RunCheckpoint()
         let screenshot = ToolCall(name: "computer", arguments: ["action": .string("screenshot")])
@@ -459,6 +476,23 @@ extension RecoveryAndBackgroundTests {
         }
         let old = try JSONDecoder().decode(QueuedPrompt.self, from: Data(#"{"text":"next"}"#.utf8))
         XCTAssertFalse(old.canSendAutomatically(provider: "local", model: "example", destination: expected))
+    }
+
+    func testInterruptedSteeringIsRecoverableButNeverAutomaticallySent() throws {
+        var checkpoint = RunCheckpoint()
+        checkpoint.goalModel = "example"
+        checkpoint.goalLimit = 8
+        var item = QueuedPrompt(text: "correction", provider: "local", model: "example")
+        item.destination = Data([42])
+        item.steeringRunID = checkpoint.id
+        var session = Session(title: "Steering", projectPath: "/tmp", queue: [item])
+        session.runCheckpoint = checkpoint
+        var restored = try JSONDecoder().decode(Session.self, from: JSONEncoder().encode(session))
+        _ = restored.recoverInterruptedRun()
+        XCTAssertEqual(restored.queue.first, item)
+        XCTAssertEqual(restored.runCheckpoint?.resumeAfterRelaunch, false)
+        XCTAssertFalse(try XCTUnwrap(restored.queue.first).canSendAutomatically(
+            provider: "local", model: "example", destination: item.destination))
     }
 
     func testClearRemovesPendingWorkAndRecoveryAcrossReload() throws {

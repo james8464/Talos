@@ -272,6 +272,66 @@ final class ToolExecutionTests: XCTestCase {
         XCTAssertEqual(missing.status, .failed)
     }
 
+    func testReadFileResumesInsideUTF8LineWithoutSplittingScalars() async throws {
+        let fixture = try TestWorkspace()
+        defer { fixture.remove() }
+        let line = String(repeating: "🫛", count: 10_000)
+        try fixture.write("huge", "abc\r\n" + line + "\r\nlast")
+        let tool = runner(fixture.root)
+        func read(_ byte: Int) async -> ToolResult {
+            await tool.run(ToolCall(name: "read_file", arguments: [
+                "path": .string("huge"), "start_line": .number(2), "end_line": .number(2),
+                "start_byte": .number(Double(byte))
+            ]))
+        }
+        let first = await read(1)
+        let head = try XCTUnwrap(first.output.components(separatedBy: "\n").dropFirst().first)
+        let offset = 1 + head.dropFirst(3).utf8.count
+        XCTAssertTrue(first.output.contains("start_byte=\(offset)."))
+        let rest = await read(offset)
+        let tail = try XCTUnwrap(rest.output.components(separatedBy: "\n").last)
+        XCTAssertEqual(String(head.dropFirst(3)) + String(tail.dropFirst(3)), line)
+        for byte in [-1, 0, 2, 40_001] {
+            let invalid = await read(byte)
+            XCTAssertEqual(invalid.status, .failed)
+        }
+    }
+
+    func testGitDiscoveryRespectsNestedIgnoresAndTrackedExceptions() async throws {
+        let fixture = try TestWorkspace()
+        defer { fixture.remove() }
+        _ = try fixture.git(["init", "-b", "main"])
+        try fixture.write(".gitignore", "generated/\n*.tmp\n")
+        try fixture.write("src/.gitignore", "omit*\n!omit-keep.swift\n")
+        for path in ["generated/temp.swift", "src/omit.swift", "src/omit-keep.swift", "src/file.tmp",
+                     "src/active.swift", "src/tracked.tmp", "src/node_modules/vendor.swift"] {
+            try fixture.write(path, "literal[ match\n")
+        }
+        _ = try fixture.git(["add", "-f", "src/tracked.tmp", "src/active.swift"])
+        let tool = runner(fixture.root)
+        let listing = await tool.run(ToolCall(name: "list_files", arguments: ["depth": .number(4)]))
+        let results = await tool.run(ToolCall(name: "search_files", arguments: [
+            "query": .string("LITERAL["), "literal": .bool(true), "ignore_case": .bool(true)
+        ]))
+        for result in [listing, results] {
+            XCTAssertEqual(result.status, .succeeded, result.output)
+            for name in ["src/active.swift", "src/omit-keep.swift", "src/tracked.tmp"] {
+                XCTAssertTrue(result.output.contains(name), result.output)
+            }
+            for name in ["src/omit.swift", "file.tmp", "generated/", "node_modules/"] {
+                XCTAssertFalse(result.output.contains(name), result.output)
+            }
+        }
+        XCTAssertEqual(results.output.split(separator: "\n").count, 3)
+        let scoped = await tool.run(ToolCall(name: "search_files", arguments: [
+            "path": .string("src"), "query": .string("match"), "glob": .string("*.swift")
+        ]))
+        XCTAssertEqual(scoped.output.split(separator: "\n").count, 2, scoped.output)
+        XCTAssertFalse(scoped.output.contains("tracked.tmp"))
+        let limited = await tool.run(ToolCall(name: "list_files", arguments: ["limit": .number(1)]))
+        XCTAssertTrue(limited.output.contains("truncated"))
+    }
+
     func testSearchPrunesIgnoredDirectoriesAndKeepsMatchesMentioningThem() async throws {
         let fixture = try TestWorkspace()
         defer { fixture.remove() }
@@ -331,6 +391,18 @@ final class ToolExecutionTests: XCTestCase {
         let valid = await tools.run(ToolCall(name: "view_image", arguments: ["path": .string("image.png")]))
         XCTAssertEqual(valid.status, .succeeded, valid.output)
         XCTAssertNotNil(valid.attachmentPath)
+    }
+
+    func testCreatingAFileCannotClobberAConcurrentWriter() throws {
+        let fixture = try TestWorkspace()
+        defer { fixture.remove() }
+        let relative = "created.txt"
+        let url = fixture.root.appendingPathComponent(relative)
+        let before = try XCTUnwrap(EditHistory.prepare(file: url, in: fixture.root)?.files[relative])
+        try fixture.write(relative, "user content")
+        let proposed = EditHistory.Snapshot(data: Data("model content".utf8), mode: 0o666)
+        XCTAssertThrowsError(try proposed.restore(relative, in: fixture.root, replacing: before, creating: true))
+        XCTAssertEqual(try String(contentsOf: url, encoding: .utf8), "user content")
     }
 
     func testAtomicWriteDoesNotReplaceSymbolicLinks() async throws {
@@ -472,6 +544,56 @@ final class ToolExecutionTests: XCTestCase {
         history.record(.ok("Untracked edit"), turnID: turn)
         history.record(result, turnID: turn)
         XCTAssertTrue(history.latestPaths.isEmpty)
+    }
+
+    func testMultiTurnUndoValidatesEverySnapshotAndRestoresOnlyRequestedTurns() async throws {
+        let fixture = try TestWorkspace()
+        defer { fixture.remove() }
+        var context = runner(fixture.root).context
+        context.trackFileWrites = true
+        let tool = ToolRunner(context: context)
+        var history = EditHistory()
+        let source = fixture.root.appendingPathComponent("script")
+        try fixture.write("script", "original")
+        try FileManager.default.setAttributes([.posixPermissions: 0o750], ofItemAtPath: source.path)
+        func write(_ name: String, _ content: String, _ turn: UUID) async {
+            let result = await tool.run(ToolCall(name: "write_file", arguments: [
+                "path": .string(name), "content": .string(content)
+            ]))
+            XCTAssertEqual(result.status, .succeeded, result.output)
+            history.record(result, turnID: turn)
+        }
+        await write("earlier", "keep", UUID())
+        let turn = UUID()
+        await write("script", "one", turn)
+        await write("new", "created", turn)
+        await write("script", "two", UUID())
+        XCTAssertTrue(FileManager.default.isExecutableFile(atPath: source.path))
+        let newFile = fixture.root.appendingPathComponent("new")
+        history = try JSONDecoder().decode(EditHistory.self, from: JSONEncoder().encode(history))
+        XCTAssertEqual(try history.previewUndo(turns: 2), ["new", "script"])
+        for n in [-1, 0, 4, Int.max] {
+            XCTAssertThrowsError(try history.previewUndo(turns: n))
+            XCTAssertThrowsError(try history.undo(in: fixture.root, turns: n))
+        }
+        try fixture.write("new", "user change")
+        XCTAssertThrowsError(try history.undo(in: fixture.root, turns: 2))
+        XCTAssertEqual(try String(contentsOf: source, encoding: .utf8), "two")
+        try fixture.write("new", "created")
+        try history.undo(in: fixture.root, turns: 2)
+        XCTAssertEqual(try String(contentsOf: source, encoding: .utf8), "original")
+        XCTAssertTrue(FileManager.default.isExecutableFile(atPath: source.path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: newFile.path))
+        XCTAssertEqual(history.latestPaths, ["earlier"])
+
+        await write("script", "agent", UUID())
+        try fixture.write("script", "intervening")
+        await write("script", "second agent", UUID())
+        XCTAssertThrowsError(try history.previewUndo(turns: 2))
+        XCTAssertThrowsError(try history.undo(in: fixture.root, turns: 2))
+        XCTAssertEqual(try String(contentsOf: source, encoding: .utf8), "second agent")
+        try history.undo(in: fixture.root)
+        XCTAssertEqual(try String(contentsOf: source, encoding: .utf8), "intervening")
     }
 
     func testTurnHistoryRestoresDeletedExecutableAndRejectsCaseAliases() async throws {

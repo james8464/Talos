@@ -29,8 +29,9 @@ enum ProviderTokenCounter {
         isOpenCode: Bool = false,
         openCodeSession: String? = nil
     ) async -> ProviderTokenCount? {
-        guard messages.allSatisfy({
-            $0.attachments.isEmpty && $0.attachmentPath == nil
+        guard !Task.isCancelled, messages.contains(where: { $0.role != .system }),
+              messages.allSatisfy({
+            $0.attachments.isEmpty && $0.attachmentPath == nil && $0.fileReceipt == nil
         }) else {
             return nil
         }
@@ -69,16 +70,12 @@ enum ProviderTokenCounter {
         if root.hasSuffix("/v1") { root.removeLast(3) }
         guard let url = URL(string: root + "/v1/messages/count_tokens") else { return nil }
 
-        let system = messages
-            .filter { $0.role == .system }
-            .map(\.text)
-            .joined(separator: "\n\n")
-        let turns = mergedTurns(messages.filter { $0.role != .system })
-        guard !turns.isEmpty else { return nil }
-
+        let turns = messages.map { ChatTurn(role: $0.role, text: $0.text) }
+        let system = ChatTurn.instructions(turns)
+        let client = AnthropicClient(baseURL: baseURL, apiKey: apiKey)
         var payload: [String: Any] = [
             "model": model,
-            "messages": turns.map { ["role": $0.role, "content": $0.text] },
+            "messages": client.payloadMessages(turns, allowImages: false),
         ]
         if !system.isEmpty { payload["system"] = system }
 
@@ -101,7 +98,7 @@ enum ProviderTokenCounter {
               let http = response as? HTTPURLResponse,
               http.statusCode == 200,
               let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let count = object["input_tokens"] as? Int else {
+              let count = ProviderTransport.nonnegativeInteger(object["input_tokens"]) else {
             return nil
         }
         return ProviderTokenCount(count: count, method: TokenCounterProvider.anthropic.method)
@@ -120,28 +117,11 @@ enum ProviderTokenCounter {
             root += "/v1beta"
         }
         let cleanModel = model.hasPrefix("models/") ? String(model.dropFirst(7)) : model
-        guard let url = URL(string: root + "/models/" + cleanModel + ":countTokens") else {
-            return nil
-        }
-
-        let system = messages
-            .filter { $0.role == .system }
-            .map(\.text)
-            .joined(separator: "\n\n")
-        let turns = mergedTurns(messages.filter { $0.role != .system })
-        guard !turns.isEmpty else { return nil }
-
-        var payload: [String: Any] = [
-            "contents": turns.map { turn in
-                [
-                    "role": turn.role == "assistant" ? "model" : "user",
-                    "parts": [["text": turn.text]],
-                ]
-            },
-        ]
-        if !system.isEmpty {
-            payload["systemInstruction"] = ["parts": [["text": system]]]
-        }
+        guard !cleanModel.isEmpty,
+              cleanModel.rangeOfCharacter(from: CharacterSet(charactersIn: "/\\?#%")) == nil,
+              let url = URL(string: root + "/models/" + cleanModel + ":countTokens"),
+              let payload = GeminiCountRequest.payload(messages: messages, model: cleanModel)
+        else { return nil }
 
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
@@ -155,7 +135,7 @@ enum ProviderTokenCounter {
               let http = response as? HTTPURLResponse,
               http.statusCode == 200,
               let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let count = object["totalTokens"] as? Int else {
+              let count = ProviderTransport.nonnegativeInteger(object["totalTokens"]) else {
             return nil
         }
         return ProviderTokenCount(count: count, method: TokenCounterProvider.gemini.method)
@@ -190,24 +170,9 @@ enum ProviderTokenCounter {
               let http = response as? HTTPURLResponse,
               http.statusCode == 200,
               let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let count = object["prompt_eval_count"] as? Int else {
+              let count = ProviderTransport.nonnegativeInteger(object["prompt_eval_count"]) else {
             return nil
         }
         return ProviderTokenCount(count: count, method: TokenCounterProvider.ollama.method)
-    }
-
-    private static func mergedTurns(_ messages: [ChatMessage]) -> [(role: String, text: String)] {
-        var turns: [(role: String, text: String)] = []
-        for message in messages {
-            let text = message.text.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !text.isEmpty else { continue }
-            let role = message.role == .assistant ? "assistant" : "user"
-            if let last = turns.last, last.role == role {
-                turns[turns.count - 1].text += "\n\n" + text
-            } else {
-                turns.append((role: role, text: text))
-            }
-        }
-        return turns
     }
 }

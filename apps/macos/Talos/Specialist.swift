@@ -66,6 +66,7 @@ struct SpecialistCatalog {
             catalog.read("agents.json", in: userDirectory, personal: true)
         }
         catalog.read(".talos/agents.json", in: workspace, personal: false)
+        catalog.readMarkdownAgents(in: workspace)
         return catalog
     }
 
@@ -110,9 +111,7 @@ struct SpecialistCatalog {
         }
         for profile in profiles {
             let id = profile.name
-            guard id.wholeMatch(of: #/[a-z0-9][a-z0-9_-]{0,39}/#) != nil,
-                  (1...160).contains(profile.description.count), !profile.description.contains(where: \.isNewline),
-                  (1...8_000).contains(profile.instructions.count), entries[id] == nil else {
+            guard acceptable(profile) else {
                 issues.append("Invalid or duplicate specialist in \(path).")
                 continue
             }
@@ -124,6 +123,50 @@ struct SpecialistCatalog {
                 }
             }
             entries[id] = profile
+        }
+    }
+
+    private func acceptable(_ profile: Specialist) -> Bool {
+        profile.name.wholeMatch(of: #/[a-z0-9][a-z0-9_-]{0,39}/#) != nil
+            && (1...160).contains(profile.description.count)
+            && !profile.description.contains(where: \.isNewline)
+            && !profile.description.trimmingCharacters(in: .whitespaces).isEmpty
+            && (1...8_000).contains(profile.instructions.count)
+            && !profile.instructions.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            && entries[profile.name] == nil
+    }
+
+    /// Read a conservative subset of project subagents. Never approximate
+    /// unsupported tool permissions, hooks, external routing or nested agents.
+    private mutating func readMarkdownAgents(in workspace: URL) {
+        guard let root = WorkspacePath.physicalPath(workspace) else { return }
+        let directory = root + "/.claude/agents"
+        let files = InstructionDocument.entries(in: directory).filter { $0.hasSuffix(".md") }
+        guard !files.isEmpty else { return }
+        let supported = ["Read": Specialist.Tool.readFile, "Grep": .searchFiles, "Glob": .listFiles]
+        let keys: Set<String> = ["name", "description", "model", "tools", "color"]
+        var skipped = max(0, files.count - 16)
+        for file in files.prefix(16) {
+            guard let text = InstructionDocument.read(directory + "/" + file),
+                  let doc = InstructionDocument(text), keys.isSuperset(of: doc.fields.keys),
+                  (doc.fields["model"] ?? "inherit") == "inherit",
+                  let name = doc.fields["name"], let description = doc.fields["description"] else {
+                skipped += 1
+                continue
+            }
+            let names = (doc.fields["tools"] ?? "Read, Grep, Glob").components(separatedBy: ",")
+                .map { $0.trimmingCharacters(in: .whitespaces) }
+            let tools = names.compactMap { supported[$0] }
+            let profile = Specialist(name: name, description: description, instructions: doc.body,
+                                     tools: Set(tools), provider: nil, model: nil)
+            guard tools.count == names.count, acceptable(profile) else {
+                skipped += 1
+                continue
+            }
+            entries[name] = profile
+        }
+        if skipped > 0 {
+            issues.append("Skipped \(skipped) incompatible, duplicate or excess .claude/agents profiles. Use inherited models and Read, Grep or Glob.")
         }
     }
 }

@@ -17,7 +17,7 @@ struct EditHistory: Codable, Equatable, Sendable {
             Fingerprint(digest: data.map { Data(SHA256.hash(data: $0)) }, size: data?.count ?? 0, mode: mode)
         }
 
-        func restore(_ path: String, in root: URL, replacing expected: Snapshot) throws {
+        func restore(_ path: String, in root: URL, replacing expected: Snapshot, creating: Bool = false) throws {
             _ = try EditHistory.safeURL(path, in: root)
             let base = open(root.path, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
             guard base >= 0 else { throw POSIXError(.EACCES) }
@@ -51,7 +51,10 @@ struct EditHistory: Codable, Equatable, Sendable {
                 // Stage contents and permissions together. A failed write or
                 // chmod must leave the original file intact for rollback.
                 let temporary = ".talos-undo-" + UUID().uuidString
-                let fd = openat(directory, temporary, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0o600)
+                // Let the process umask restrict new files. Only an existing
+                // snapshot carries permissions that should be restored exactly.
+                let fd = openat(directory, temporary, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC,
+                                creating ? mode_t(mode) : 0o600)
                 guard fd >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
                 let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
                 defer {
@@ -59,7 +62,7 @@ struct EditHistory: Codable, Equatable, Sendable {
                     unlinkat(directory, temporary, 0)
                 }
                 try handle.write(contentsOf: data)
-                guard fchmod(fd, mode_t(mode)) == 0 else { throw POSIXError(.EACCES) }
+                guard creating || fchmod(fd, mode_t(mode)) == 0 else { throw POSIXError(.EACCES) }
                 try checkCurrent()
                 let flags = expected.data == nil ? UInt32(RENAME_EXCL) : 0
                 guard renameatx_np(directory, temporary, directory, filename, flags) == 0 else {
@@ -86,9 +89,11 @@ struct EditHistory: Codable, Equatable, Sendable {
         let workspace: String
         let files: [String: Snapshot]
 
-        func finish(in root: URL) -> Changes? {
+        func finish(in root: URL, written: Data? = nil) -> Changes? {
             guard let current = try? EditHistory.capture(paths: Array(files.keys), in: root),
                   current.workspace == workspace else { return nil }
+            // Never treat an intervening user edit as the model's own output.
+            if let written, current.files.count != 1 || current.files.values.first?.data != written { return nil }
             return Changes(workspace: workspace, before: files, after: current.files.mapValues(\.fingerprint))
         }
     }
@@ -251,13 +256,54 @@ struct EditHistory: Codable, Equatable, Sendable {
         }
     }
 
-    mutating func undo(in root: URL) throws {
-        guard let changes = turns.last?.changes, changes.workspace == WorkspacePath.canonical(root).path else {
+    /// Walk backwards, retaining the latest expected state and the earliest
+    /// original state of each path. Intermediate snapshots must chain exactly.
+    private func combinedChanges(_ count: Int) throws -> Changes {
+        guard let newest = turns.last else {
+            throw ToolError.message("No edit turns are available to restore.")
+        }
+        guard count > 0, count <= turns.count else {
+            throw ToolError.message("Choose between 1 and \(turns.count) available edit turns.")
+        }
+        var combined = Changes(workspace: newest.changes.workspace, before: [:], after: [:])
+        for turn in turns.suffix(count).reversed() {
+            let change = turn.changes
+            guard change.workspace == combined.workspace, !change.before.isEmpty,
+                  change.after.values.allSatisfy({ (0...Self.fileLimit).contains($0.size) }),
+                  Set(change.before.keys) == Set(change.after.keys) else {
+                throw ToolError.message("Missing snapshots or different workspaces. Restore fewer turns.")
+            }
+            for (path, previous) in change.before {
+                if let next = combined.before[path] {
+                    guard change.after[path] == next.fingerprint else {
+                        throw ToolError.message("File changed between edit turns: \(path). Restore fewer turns.")
+                    }
+                } else {
+                    combined.after[path] = change.after[path]
+                }
+                combined.before[path] = previous
+            }
+        }
+        guard combined.before.count <= Self.pathLimit, combined.size <= Self.turnLimit,
+              combined.after.values.reduce(0, { $0 + $1.size }) <= Self.turnLimit,
+              Set(combined.before.keys.map { $0.lowercased() }).count == combined.before.count else {
+            throw ToolError.message("This restore exceeds the edit limits or has ambiguous paths. Restore fewer turns.")
+        }
+        return combined
+    }
+
+    func previewUndo(turns count: Int) throws -> [String] {
+        try combinedChanges(count).before.keys.sorted()
+    }
+
+    mutating func undo(in root: URL, turns count: Int = 1) throws {
+        let changes = try combinedChanges(count)
+        guard changes.workspace == WorkspacePath.canonical(root).path else {
             throw ToolError.message("No turn can be restored in this workspace.")
         }
         // Check every path before touching any file. Keep the current bytes
         // temporarily for rollback if the filesystem fails partway through.
-        let paths = latestPaths
+        let paths = changes.before.keys.sorted()
         let current = try Self.capture(paths: paths, in: root)
         guard current.files.mapValues(\.fingerprint) == changes.after else {
             throw ToolError.message("Files changed since this turn. No files were restored.")
@@ -281,6 +327,6 @@ struct EditHistory: Codable, Equatable, Sendable {
             }
             throw error
         }
-        turns.removeLast()
+        turns.removeLast(count)
     }
 }

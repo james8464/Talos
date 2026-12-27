@@ -43,6 +43,7 @@ struct ActiveChatRun {
     let skills: [Skill]
     let choice: ModelChoice
     let generation: GenerationSettings
+    let advertisesLocalTools: Bool
     let budget: ConversationBudget
     var worktrees: [URL] = []
     let task: Task<Void, Never>

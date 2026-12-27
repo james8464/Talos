@@ -86,10 +86,10 @@ The [worksheet](comparison.html) runs offline. To check its scoring and export b
   automatic and manual conversation compaction
 - Token usage history with a 12-week heatmap and per-model totals
 - Slash commands including `/new`, `/clear`, `/compact`, `/stop`, `/retry`,
-  `/fork`, `/archive`, `/rename`, `/model`, `/queue`, `/context`, `/status`,
+  `/fork`, `/branch`, `/archive`, `/rename`, `/model`, `/queue`, `/steer`, `/context`, `/status`,
   `/usage`, `/cost`, `/diff`, `/review`, `/security-review`, `/rewind`,
   `/export`, `/doctor`, `/init`, `/memory`, `/resume`, `/permissions`,
-  `/providers`, `/models`, `/skills`, `/plugins`, `/profiles`, `/hooks`,
+  `/providers`, `/models`, `/skills`, `/skill`, `/plugins`, `/profiles`, `/hooks`,
   `/mcp`, `/remote`, `/browser`, `/worktree`, `/worktrees`, `/merge`, `/subagent`, `/fanout`,
   `/todos`, `/help`
 - A plugin marketplace with local or signed remote catalogs, dependency
@@ -152,6 +152,12 @@ random increment from a second specification file. All three tasks run
 even if one fails. The target fails if any task fails. The temporary
 settings disable background token counting and request a five-second
 model keep-alive to reduce competition for memory.
+
+`make agent-workflows` checks staged review, planning, a manual project skill,
+a question and answer, mid-run steering and goal verification. `make agent-transports`
+streams the same kind of randomized task through the Chat Completions, Responses
+and Messages interfaces exposed by local Ollama. Both use `LIVE_MODEL` and run
+in isolated temporary homes. They do not authenticate to hosted model services.
 
 The live checks depend on model behavior and run separately from `make check`.
 See the [validation report](apps/macos/Validation.md) for observed failures.
@@ -226,10 +232,27 @@ Talos drops remembered approvals for its tools and checks pending calls
 against the connection that advertised them. Overlapping workspace roots cannot run
 simultaneous Agent tasks. Chat-only conversations can run alongside them.
 
+During a run, plain follow-ups and `/queue <message>` wait until completion.
+Use `/steer <instruction>` for a text correction within the current run.
+Talos finishes the current model request or tool, drops any unstarted actions
+from that reply and checks prompt hooks before continuing. A pending correction
+can be edited or removed. If the run stops before delivery, inspect the queue
+and send it manually. A correction cannot cancel a side effect already in progress.
+
+Use `/review` for tracked working changes, `/review --staged` for the index,
+`/review --base main` for the diff from a merge base, or `/review --commit HEAD`
+for one commit. `/code-review` and `/security-review` accept the same options.
+The selected provider receives the scoped diff in an isolated, read-only
+request. Review excludes untracked files. Use `/compact <focus>` to indicate
+what should be preserved when summarizing older messages.
+
 Use `/undo-turn` to preview the latest tracked set of native writes, text
 patches and supported language-server edits. Review the paths before typing `/undo-turn confirm`. This restores
 prior contents and permissions and removes unchanged files created by that
-turn. It preserves the conversation. Use `/rewind` to remove the latest
+turn. To restore several tracked turns, preview with `/undo-turn 3` and
+confirm with `/undo-turn 3 confirm`. The preview must still match the history
+and count. A combined restore is limited to 32 paths and 1 MiB of snapshots.
+Undo preserves the conversation. Use `/rewind` to remove the latest
 conversation turn instead. Rewinding, editing or retrying older messages
 discards prior undo checkpoints.
 
@@ -242,10 +265,12 @@ separate review. Use Git to protect work outside these limits.
 
 ## Project instructions and attachments
 
-In Agent mode, `/instructions` opens the active guide. Talos uses the first
-nonempty file in this order — `AGENTS.override.md`, `AGENTS.md`,
-`.talos/AGENTS.md`, `CLAUDE.md`, then `.claude/CLAUDE.md`. The existing
-Application Support guide remains a fallback. File reads and directory listings
+In Agent mode, `/instructions` lists active guides. A personal
+`AGENTS.override.md` or `AGENTS.md` in `~/Library/Application Support/Talos`
+precedes the first nonempty workspace guide in this order — `AGENTS.override.md`,
+`AGENTS.md`, `.talos/AGENTS.md`, `CLAUDE.md`, then `.claude/CLAUDE.md`.
+Workspace instructions take priority within a shared 30,000-character budget.
+File reads and directory listings
 also return nested guides for the inspected path. Direct writes and shell
 commands do not automatically discover nested guides.
 
@@ -307,7 +332,15 @@ a background job for completion is exempt.
 ## Skills, plugins, and MCP
 
 - Skills live in `~/Library/Application Support/Talos/skills` and the current
-  project's `.talos/skills` folder. Each skill is a folder with `SKILL.md`.
+  project's `.talos/skills`, `.agents/skills` and `.claude/skills` folders.
+  Each skill is a folder with `SKILL.md`. Single Markdown commands directly in
+  `.claude/commands` are also supported. Use `/skills` to list available names
+  and `/skill "name with spaces" task` to invoke one. Task text replaces
+  literal `$ARGUMENTS` or follows the instructions. Discovery never executes
+  scripts. The scalar fields `user-invocable` and `disable-model-invocation`
+  control visibility. This importer supports a subset of YAML front matter.
+- Simple project specialists in `.claude/agents/*.md` inherit the active model
+  and are limited to supported read-only tools.
 - Plugins live in `~/Library/Application Support/Talos/plugins`. A `plugin.json`
   can bundle skills and declare stdio MCP servers; plugin-bundled MCP is still
   experimental.

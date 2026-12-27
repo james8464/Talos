@@ -191,6 +191,34 @@ struct AgentSmoke {
         await model.refreshCapabilities()
         model.newSession()
         print("PASS native schema scope, read-only planning, question answer/skip/stop, resume search")
+        model.settings.enableFileEdits = false
+        guard model.submit("/review --staged"), !model.hasActiveRuns,
+              model.error?.contains("File reads and edits") == true else {
+            throw Failure("Review ignored the file access control")
+        }
+        model.settings.enableFileEdits = true
+        try await checkSkillsAndUndo(model: model, home: home, personal: personal)
+        model.newSession()
+        guard !model.submit("/steer idle"), model.setMode(.agent),
+              let steeringID = model.selectedID, await model.submitWithHooks("steering", sessionID: steeringID)
+        else { throw Failure("Steering accepted without a run or fixture failed to start") }
+        try await wait("active response") { FileManager.default.fileExists(atPath: home.appendingPathComponent("steering").path) }
+        guard let generation = model.selected?.runCheckpoint?.id, model.submit("/queue later"),
+              !model.submit("/steer invalid", attachments: ["unavailable.txt"]),
+              await model.submitFromComposer("/steer replace", attachments: [], sessionID: steeringID),
+              !model.submit("/steer duplicate"), model.selected?.queue.map(\.text) == ["replace", "later"],
+              model.selected?.queue.first?.steeringRunID == generation,
+              let later = model.selected?.queue.last else { throw Failure("Invalid steering queue") }
+        model.removeQueued(later.id)
+        try Data().write(to: home.appendingPathComponent("redirected"))
+        try await wait("steering") { !model.isStreaming || model.pendingApproval != nil }
+        guard model.pendingApproval == nil, model.selected?.runCheckpoint?.id == generation,
+              model.selected?.runCheckpoint?.status == .completed, model.selected?.runCheckpoint?.completedSteps == 0,
+              model.selected?.queue.isEmpty == true, model.selected?.messages.last?.text == "corrected",
+              !FileManager.default.fileExists(atPath: home.appendingPathComponent("stale.txt").path)
+        else { throw Failure("Steering did not suppress stale tools and redirect the same run") }
+        print("PASS mid-run correction, queue priority and stale tool suppression")
+        model.newSession()
         guard let emptyID = model.selectedID, await model.submitWithHooks("empty reply", sessionID: emptyID)
         else { throw Failure("Cannot submit empty response fixture") }
         try await wait("empty reply retry") { !model.isStreaming }
@@ -369,5 +397,99 @@ struct AgentSmoke {
         guard model.saveSessions() else { throw Failure("Unable to persist interrupted approval") }
         // Leave this approval pending as the process exits. The next invocation
         // opens this exact store and verifies that no write was replayed.
+    }
+
+    @MainActor
+    private static func checkSkillsAndUndo(model: AppModel, home: URL, personal: URL) async throws {
+        func write(_ path: String, _ body: String) throws {
+            let url = home.appendingPathComponent(path)
+            try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try body.write(to: url, atomically: true, encoding: .utf8)
+        }
+        func wait(_ label: String, until ready: () -> Bool) async throws {
+            let deadline = ContinuousClock.now + .seconds(15)
+            while !ready() {
+                guard ContinuousClock.now < deadline else { throw Failure("Timeout waiting for \(label)") }
+                try await Task.sleep(for: .milliseconds(20))
+            }
+        }
+        try "personal-marker".write(to: personal.appendingPathComponent("AGENTS.md"), atomically: true, encoding: .utf8)
+        try write("nested/AGENTS.md", "subtree-marker")
+        try write("nested/fixture.txt", "nested-file-marker")
+        try write(".claude/commands/inspect.md", """
+        ---
+        name: Manual Check
+        description: private-manual-marker
+        disable-model-invocation: true
+        ---
+        Inspect $ARGUMENTS
+        """)
+        try write(".agents/skills/helper/SKILL.md", """
+        ---
+        user-invocable: false
+        description: advertised-helper-marker
+        ---
+        loaded-helper-marker
+        """)
+        model.reloadSkills()
+        guard let skillID = model.selectedID,
+              let manual = model.skills.skills.first(where: { $0.name == "Manual Check" }) else {
+            throw Failure("Did not discover project commands")
+        }
+        let command = "/skill \"Manual Check\" task-$HOME"
+        model.skills.setEnabled(manual, false)
+        for rejected in [command, "/skill missing", "/skill helper"] {
+            guard !(await model.submitFromComposer(rejected, attachments: [], sessionID: skillID)),
+                  !model.hasActiveRuns, model.selected?.messages.isEmpty == true else {
+                throw Failure("Unavailable skill started a run or changed the transcript")
+            }
+        }
+        model.skills.setEnabled(manual, true)
+        guard await model.submitFromComposer(command, attachments: [], sessionID: skillID) else {
+            throw Failure("Explicit skill invocation rejected")
+        }
+        try await wait("skill round trip") { !model.hasActiveRuns }
+        guard model.selected?.runCheckpoint?.status == .completed,
+              model.selected?.messages.last?.text == "skill context verified",
+              model.selected?.messages.filter({ $0.toolStatus == .succeeded }).compactMap(\.toolName) == ["read_skill", "read_file"]
+        else { throw Failure("Skill controls or layered instructions failed") }
+        print("PASS explicit skill invocation, disabled and unknown skills, personal and nested guides")
+
+        model.newSession()
+        guard let undoID = model.selectedID else { throw Failure("Missing undo session") }
+        try write("history.txt", "original")
+        let edited = home.appendingPathComponent("history.txt")
+        let created = home.appendingPathComponent("created.txt")
+        for (step, path) in ["history.txt", "created.txt", "history.txt"].enumerated() {
+            let task = "history step \(step)"
+            guard await model.submitWithHooks(task, sessionID: undoID) else { throw Failure("Cannot submit \(task)") }
+            try await wait("edit approval") { model.pendingApproval != nil || !model.hasActiveRuns }
+            guard let proposed = model.pendingApproval?.proposedWrite,
+                  proposed.path == path, proposed.content == task else { throw Failure("Unexpected undo fixture edit") }
+            model.resolveApproval(.allowOnce)
+            try await wait("approved edit") { !model.hasActiveRuns && !model.submitting }
+            guard model.selected?.runCheckpoint?.status == .completed,
+                  try String(contentsOf: home.appendingPathComponent(path), encoding: .utf8) == task else {
+                throw Failure("Approved edit missing")
+            }
+        }
+        // A mismatched confirmation must only show a fresh preview.
+        for preview in ["/undo-turn 3", "/undo-turn 2 confirm", "/undo-turn 3"] {
+            guard model.submit(preview), let text = model.selected?.messages.last?.text,
+                  text.contains("history.txt"), text.contains("created.txt"),
+                  try String(contentsOf: edited, encoding: .utf8) == "history step 2",
+                  try String(contentsOf: created, encoding: .utf8) == "history step 1" else {
+                throw Failure("Undo preview changed files or omitted a path")
+            }
+        }
+        var persistence = SessionPersistence()
+        guard model.submit("/undo-turn 3 confirm"),
+              try String(contentsOf: edited, encoding: .utf8) == "original",
+              !FileManager.default.fileExists(atPath: created.path),
+              let saved = try persistence.load()?.sessions.first(where: { $0.id == undoID }),
+              saved.editHistory.latestPaths.isEmpty, saved.messages.filter({ $0.role == .user }).count == 3 else {
+            throw Failure("Multi-turn undo did not restore files, preserve the transcript and persist history")
+        }
+        print("PASS three-turn undo preview, mismatched confirmation and durable restore")
     }
 }

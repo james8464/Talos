@@ -1,5 +1,6 @@
-"""Opt-in AppModel smoke test using an already installed local Ollama model."""
+"""Opt-in workflow and transport tests using an already installed local Ollama model."""
 from pathlib import Path
+import shutil
 import subprocess
 import tempfile
 import sys
@@ -9,12 +10,21 @@ binaries = products / "Talos.app/Contents/MacOS"
 with tempfile.TemporaryDirectory() as temp:
     root = Path(temp).resolve()
     binary = root / "TalosLiveAgent"
+    # Pin one app build for every case. An incremental Xcode rebuild between
+    # processes can otherwise swap out the dylib used by the compiled driver.
+    library = root / "Talos.debug.dylib"
+    shutil.copyfile(binaries / library.name, library)
     subprocess.run(["swiftc", "-parse-as-library", "-I", products, Path(__file__).with_name("main.swift"),
-                    binaries / "Talos.debug.dylib", "-Xlinker", "-rpath", "-Xlinker", binaries,
+                    library, "-Xlinker", "-rpath", "-Xlinker", root,
                     "-o", binary], check=True)
     # Build once, then give every case an independent home, defaults and process.
-    cases = (["plain", "edit", "project"] if sys.argv[1:2] == ["suite"]
-             else [sys.argv[1] if len(sys.argv) > 1 else "read"])
+    groups = {
+        "suite": ["plain", "edit", "project"],
+        "transports": ["chat-api", "responses-api", "messages-api"],
+        "workflows": ["review", "plan", "skill", "ask", "steer", "goal"],
+    }
+    target = sys.argv[1] if len(sys.argv) > 1 else "read"
+    cases = [case for group in groups.values() for case in group] if target == "all" else groups.get(target, [target])
     failed = False
     for index, case in enumerate(cases):
         home = root / str(index)

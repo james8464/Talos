@@ -101,6 +101,14 @@ struct ModelChoice: Identifiable, Hashable {
 
 /// Prompts, attachments and provider keys must stay at the configured endpoint.
 final class ProviderTransport: NSObject, URLSessionTaskDelegate {
+    /// Foundation bridges JSON true and false to 1 and 0. They are not
+    /// valid stream indexes or token counts.
+    static func nonnegativeInteger(_ value: Any?) -> Int? {
+        guard let value, let number = value as? Int, number >= 0,
+              CFGetTypeID(value as CFTypeRef) != CFBooleanGetTypeID() else { return nil }
+        return number
+    }
+
     /// Only the OpenCode catalog can supply an inference route. Never forward a
     /// subscription key to a different origin supplied by a catalog entry.
     static func openCodeRoute(_ raw: String?) -> String? {
@@ -144,6 +152,29 @@ struct ChatTurn {
     }
 }
 
+enum GeminiCountRequest {
+    static func payload(messages: [ChatMessage], model: String) -> [String: Any]? {
+        let system = messages.filter { $0.role == .system && !$0.text.isEmpty }.map(\.text).joined(separator: "\n\n")
+        var turns: [(role: String, parts: [[String: String]])] = []
+        for message in messages where message.role != .system && !message.text.isEmpty {
+            let role = message.role == .assistant ? "model" : "user"
+            if turns.last?.role != role { turns.append((role, [])) }
+            turns[turns.count - 1].parts.append(["text": message.text])
+        }
+        guard !turns.isEmpty else { return nil }
+        let contents: [[String: Any]] = turns.map { ["role": $0.role, "parts": $0.parts] }
+        guard !system.isEmpty else { return ["contents": contents] }
+        // The native countTokens API accepts either contents or a complete
+        // generateContentRequest. Only the latter supports system instructions.
+        let request: [String: Any] = [
+            "model": "models/" + model,
+            "contents": contents,
+            "systemInstruction": ["parts": [["text": system]]],
+        ]
+        return ["generateContentRequest": request]
+    }
+}
+
 enum ProviderError: LocalizedError {
     case message(String)
 
@@ -156,8 +187,21 @@ enum ProviderError: LocalizedError {
 
 /// Native calls use the same names, argument keys and approval path as fenced
 /// calls. Only agent requests opt in, and a read-only run never advertises edits.
-enum NativeFileTools: Sendable {
-    case disabled, readOnly, readWrite
+struct NativeFileTools: Equatable, Sendable {
+    static let disabled = Self(reads: false, writes: false)
+    static let readOnly = Self(reads: true, writes: false)
+    static let readWrite = Self(reads: true, writes: true)
+    private let reads: Bool
+    private let writes: Bool
+    private var asks = false
+    private var plans = false
+
+    func interactive(enablePlan: Bool) -> Self {
+        var result = self
+        result.asks = true
+        result.plans = enablePlan
+        return result
+    }
 
     private struct Function {
         let name: String
@@ -166,8 +210,22 @@ enum NativeFileTools: Sendable {
         let required: [String]
 
         func schema(_ format: HostedResponseStream.Format) -> [String: Any] {
+            let properties: [String: Any] = fields.mapValues { field -> [String: Any] in
+                switch field {
+                case "options":
+                    return ["type": "array", "items": ["type": "string"], "maxItems": 6]
+                case "steps":
+                    let item: [String: Any] = [
+                        "type": "object", "required": ["title"], "additionalProperties": false,
+                        "properties": ["title": ["type": "string"],
+                                       "status": ["type": "string", "enum": ["pending", "in_progress", "completed"]]]
+                    ]
+                    return ["type": "array", "items": item, "minItems": 1]
+                default: return ["type": field]
+                }
+            }
             let parameters: [String: Any] = [
-                "type": "object", "properties": fields.mapValues { ["type": $0] },
+                "type": "object", "properties": properties,
                 "required": required, "additionalProperties": false,
             ]
             switch format {
@@ -185,8 +243,9 @@ enum NativeFileTools: Sendable {
     }
 
     private static let readers = [
-        Function(name: "read_file", description: "Read a workspace text file, optionally by inclusive line range.",
-                 fields: ["path": "string", "start_line": "integer", "end_line": "integer"], required: ["path"]),
+        Function(name: "read_file", description: "Read a workspace text file by inclusive line range. To resume a long line, pass the reported 1-based UTF-8 start_byte within start_line.",
+                 fields: ["path": "string", "start_line": "integer", "end_line": "integer", "start_byte": "integer"],
+                 required: ["path"]),
         Function(name: "list_files", description: "List workspace files. The default path is the project root.",
                  fields: ["path": "string", "depth": "integer", "limit": "integer"], required: []),
         Function(name: "search_files", description: "Search workspace text files. Use literal=true for plain text.",
@@ -201,11 +260,17 @@ enum NativeFileTools: Sendable {
     ]
 
     private var functions: [Function] {
-        switch self {
-        case .disabled: return []
-        case .readOnly: return Self.readers
-        case .readWrite: return Self.readers + Self.editors
+        var functions = reads ? Self.readers : []
+        if writes { functions += Self.editors }
+        if asks {
+            functions.append(Function(name: "ask_user", description: "Ask one necessary clarification and wait for the answer. Never request secrets or permissions.",
+                                      fields: ["question": "string", "options": "options"], required: ["question"]))
         }
+        if plans {
+            functions.append(Function(name: "update_plan", description: "Replace this conversation's plan with the supplied steps.",
+                                      fields: ["steps": "steps"], required: ["steps"]))
+        }
+        return functions
     }
 
     func attach(to payload: inout [String: Any], format: HostedResponseStream.Format) {
@@ -219,6 +284,10 @@ enum NativeFileTools: Sendable {
         return arguments.allSatisfy { key, value in
             switch function.fields[key] {
             case "string": return value is String
+            case "options":
+                guard let options = value as? [String] else { return false }
+                return options.count <= 6
+            case "steps": return PlanStep.replacement(value) != nil
             case "integer": return value is Int && CFGetTypeID(value as CFTypeRef) != CFBooleanGetTypeID()
             case "boolean": return CFGetTypeID(value as CFTypeRef) == CFBooleanGetTypeID()
             default: return false
@@ -381,7 +450,7 @@ struct OpenAICompatibleClient {
 struct OpenAIResponsesClient {
     let baseURL: String
     let apiKey: String
-    var session: String? = nil
+    var openCodeSession: String? = nil
 
     func stream(model: String, messages: [ChatTurn], settings: GenerationSettings) -> AsyncThrowingStream<ModelStreamEvent, Error> {
         AsyncThrowingStream { continuation in
@@ -396,10 +465,12 @@ struct OpenAIResponsesClient {
                     request.setValue("application/json", forHTTPHeaderField: "Content-Type")
                     request.setValue("text/event-stream", forHTTPHeaderField: "Accept")
                     request.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
-                    request.setValue("opencode/2.4.0", forHTTPHeaderField: "User-Agent")
-                    request.setValue("https://opencode.ai", forHTTPHeaderField: "Origin")
-                    request.setValue("https://opencode.ai/", forHTTPHeaderField: "Referer")
-                    request.setValue(session ?? UUID().uuidString, forHTTPHeaderField: "x-opencode-session")
+                    if let openCodeSession {
+                        request.setValue("opencode/2.4.0", forHTTPHeaderField: "User-Agent")
+                        request.setValue("https://opencode.ai", forHTTPHeaderField: "Origin")
+                        request.setValue("https://opencode.ai/", forHTTPHeaderField: "Referer")
+                        request.setValue(openCodeSession, forHTTPHeaderField: "x-opencode-session")
+                    }
 
                     let instructions = ChatTurn.instructions(messages)
                     var input: [[String: Any]] = []
@@ -443,10 +514,10 @@ struct OpenAIResponsesClient {
 
                     let (bytes, response) = try await ProviderTransport.session.bytes(for: request)
                     guard let http = response as? HTTPURLResponse else {
-                        throw ProviderError.message("OpenCode returned no response.")
+                        throw ProviderError.message("The Responses API returned no response.")
                     }
                     guard http.statusCode == 200 else {
-                        throw ProviderHTTPFailure(http, detail: "OpenCode answered \(http.statusCode).")
+                        throw ProviderHTTPFailure(http, detail: "The Responses API answered \(http.statusCode).")
                     }
 
                     try await consumeHostedStream(bytes, format: .responses, tools: settings.fileTools, into: continuation)

@@ -1,6 +1,66 @@
 {
   "sourceLanguage" : "en",
   "strings" : {
+    "Correction changed during a hook. Check the queue before continuing." : {
+      "localizations" : {
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "La correction a changé pendant un hook. Vérifiez la file d’attente avant de continuer."
+          }
+        }
+      }
+    },
+    "Steer" : {
+      "localizations" : {
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Réorienter"
+          }
+        }
+      }
+    },
+    "Disabled by skill metadata" : {
+      "localizations" : {
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Désactivée par les métadonnées de la compétence"
+          }
+        }
+      }
+    },
+    "Response superseded by your correction." : {
+      "localizations" : {
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Réponse remplacée par votre correction."
+          }
+        }
+      }
+    },
+    "Model invocation only" : {
+      "localizations" : {
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Invocation par le modèle uniquement"
+          }
+        }
+      }
+    },
+    "Manual invocation only" : {
+      "localizations" : {
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Invocation manuelle uniquement"
+          }
+        }
+      }
+    },
     "Empty content" : {
       "localizations" : {
         "fr" : {
@@ -9226,12 +9286,12 @@
         }
       }
     },
-    "Skills are reusable instructions. Every model sees their names and descriptions, and can load one with the read_skill tool." : {
+    "Use /skill followed by a name and task. Models can load enabled skills that allow automatic use." : {
       "localizations" : {
         "fr" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Les compétences sont des instructions réutilisables. Chaque modèle voit leur nom et leur description, et peut en charger une avec l’outil read_skill."
+            "value" : "Utilisez /skill suivi d’un nom et d’une tâche. Les modèles peuvent charger les compétences activées qui autorisent l’utilisation automatique."
           }
         }
       }

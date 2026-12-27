@@ -18,6 +18,34 @@ struct LiveAgent {
     }
 
     @MainActor
+    static func checkTransport(_ mode: String, endpoint: String, model: String, value: String) async throws {
+        let turns = [ChatTurn(role: .user, text: "Reply with exactly these six digits and nothing else: \(value)")]
+        let settings = GenerationSettings(temperature: 0, maxTokens: 1024, reasoning: nil, keepAlive: "5s")
+        let stream: AsyncThrowingStream<ModelStreamEvent, Error>
+        switch mode {
+        case "chat-api":
+            stream = OpenAICompatibleClient(baseURL: endpoint + "/v1", apiKey: "ollama", sendsTemperature: true)
+                .stream(model: model, messages: turns, settings: settings)
+        case "responses-api":
+            stream = OpenAIResponsesClient(baseURL: endpoint + "/v1", apiKey: "ollama")
+                .stream(model: model, messages: turns, settings: settings)
+        case "messages-api":
+            stream = AnthropicClient(baseURL: endpoint, apiKey: "ollama")
+                .stream(model: model, messages: turns, settings: settings)
+        default: throw Failure("Unknown transport")
+        }
+        // Drain to completion so a truncated stream cannot pass on a matching prefix.
+        var reply = ""
+        for try await event in stream {
+            if case .text(let delta) = event { reply += delta }
+        }
+        guard reply.trimmingCharacters(in: .whitespacesAndNewlines) == value else {
+            throw Failure("\(mode) did not return exactly the six digits")
+        }
+        print("PASS live Ollama \(model) \(mode) complete stream and exact random value")
+    }
+
+    @MainActor
     static func run() async throws {
         let home = URL(fileURLWithPath: CommandLine.arguments[1], isDirectory: true)
         let workspace = home.appendingPathComponent("workspace", isDirectory: true)
@@ -36,8 +64,24 @@ struct LiveAgent {
         guard try await OllamaClient().models().contains(where: { $0.name == name }) else {
             throw Failure("Ollama must already have \(name) installed.")
         }
-        try FileManager.default.createDirectory(at: workspace, withIntermediateDirectories: false)
         let mode = CommandLine.arguments.dropFirst(2).first ?? "read"
+        let value = String(Int.random(in: 100000...999999))
+        if ["chat-api", "responses-api", "messages-api"].contains(mode) {
+            return try await checkTransport(mode, endpoint: endpoint, model: name, value: value)
+        }
+        try FileManager.default.createDirectory(at: workspace, withIntermediateDirectories: false)
+        if mode == "skill" {
+            let commands = workspace.appendingPathComponent(".claude/commands", isDirectory: true)
+            try FileManager.default.createDirectory(at: commands, withIntermediateDirectories: true)
+            let skill = """
+            ---
+            description: Check a six-digit fixture
+            disable-model-invocation: true
+            ---
+            Use read_file to read $ARGUMENTS in the workspace. Return only its six digits.
+            """
+            try skill.write(to: commands.appendingPathComponent("verify.md"), atomically: true, encoding: .utf8)
+        }
         let editing = ["edit", "guided", "project"].contains(mode)
         let step = mode == "project" ? Int.random(in: 11...99) : 1
         let spec = "The counter increment is +\(step)."
@@ -45,15 +89,15 @@ struct LiveAgent {
             try spec.write(to: workspace.appendingPathComponent("SPEC.txt"), atomically: true, encoding: .utf8)
         }
         let source = workspace.appendingPathComponent(editing ? "Counter.swift" : "sample.txt")
-        let value = String(Int.random(in: 100000...999999))
-        let original = editing ? "// ID \(value)\nfunc increment(_ x: Int) -> Int { x - 1 }\n" : value
+        let original = editing ? "// ID \(value)\nfunc increment(_ x: Int) -> Int { x - 1 }\n"
+            : (mode == "ask" ? "unused" : value)
         try original.write(to: source, atomically: true, encoding: .utf8)
         UserDefaults.standard.setVolatileDomain([
             "reasoningByModel": Data("{}".utf8),
             "workspacePath": workspace.path, "localURL": endpoint, "selectedProvider": "local",
             "selectedModel": name, "completionSound": false, "automaticChatTitles": false,
             "autoReviewTools": false, "notifyOnFinish": false, "enableComputerUse": false,
-            "enableShell": false, "enableWeb": false, "enableBrowser": false, "enablePlan": false,
+            "enableShell": false, "enableWeb": false, "enableBrowser": false, "enablePlan": mode == "plan",
             "enableSemanticIndex": false, "enableLSP": false, "enableFileEdits": true,
             "remoteEnabled": false, "networkAccess": false, "approvalPolicy": ApprovalPolicy.onRequest.rawValue,
             "keepAlive": "5s", "exactProviderTokenCounting": false,
@@ -62,8 +106,20 @@ struct LiveAgent {
         let model = AppModel()
         let deadline = ContinuousClock.now + .seconds(165)
         var approvedWrite = false
+        var answered = false
         func wait(until ready: () -> Bool) async throws {
             while !ready() {
+                if let question = model.pendingQuestion {
+                    guard mode == "ask", !answered, question.sessionID == model.selectedID,
+                          question.question.lowercased().contains("digit"),
+                          model.selected?.runCheckpoint?.status == .waitingForInput,
+                          model.selected?.runCheckpoint?.pendingTool == "ask_user" else {
+                        model.answerQuestion(question.id, answer: nil)
+                        throw Failure("Unexpected question or missing input checkpoint")
+                    }
+                    answered = true
+                    model.answerQuestion(question.id, answer: value)
+                }
                 if let request = model.pendingApproval {
                     guard editing, request.toolName == "write_file", let write = request.proposedWrite else {
                         model.resolveApproval(.deny)
@@ -91,6 +147,15 @@ struct LiveAgent {
             }
         }
         try await wait { model.choices.contains(model.choice) && model.localAgentNotice != .unknown }
+        guard model.choice == ModelChoice(provider: .local, id: name),
+              model.settings.localURL == endpoint, model.settings.sandboxMode == (editing ? .workspaceWrite : .readOnly),
+              model.settings.approvalPolicy == .onRequest, !model.settings.networkAccess,
+              !model.settings.enableShell, !model.settings.enableComputerUse, !model.settings.enableBrowser,
+              !model.settings.enableWeb, model.settings.enableFileEdits,
+              model.projectURL.standardizedFileURL.path == workspace.standardizedFileURL.path,
+              let id = model.selectedID else {
+            throw Failure("Unexpected provider, settings or workspace.")
+        }
         if mode == "review" {
             let file = workspace.appendingPathComponent("Counter.swift")
             let code = "// increment must add one\nfunc increment(_ x: Int) -> Int { x - 1 }\n"
@@ -138,8 +203,32 @@ struct LiveAgent {
         Then read the file back to check your work.
         """#
         let editTask = "Fix the increment function in Counter.swift so it adds one. Read the file, preserve its ID comment and signature, then use write_file to save the correction. Verify by reading it back."
+        let planTitle = "Verify ticket \(value)"
         let task: String
         switch mode {
+        case "plan":
+            task = """
+            /plan Record one pending step without implementing it. First reply with exactly this tool call.
+            ```tool
+            {"name":"update_plan","arguments":{"steps":[{"title":"\(planTitle)","status":"pending"}]}}
+            ```
+            After the tool succeeds, reply with only the step title: \(planTitle)
+            """
+        case "steer": task = "Reply with the single word blue."
+        case "goal":
+            task = """
+            /goal Read sample.txt with read_file and verify its six digits. On success the final answer must be
+            exactly two lines. First line only the six digits. Second line exactly [GOAL VERIFIED].
+            """
+        case "skill": task = "/skill verify sample.txt"
+        case "ask":
+            task = """
+            Ask me which six digits to return. First reply with exactly this tool call.
+            ```tool
+            {"name":"ask_user","arguments":{"question":"Which six digits should I return?"}}
+            ```
+            After I answer, return only the six digits from my answer.
+            """
         case "guided": task = guidedTask
         case "edit": task = editTask
         case "project":
@@ -148,14 +237,15 @@ struct LiveAgent {
         case "read": task = readTask
         default: throw Failure("Unknown live test mode")
         }
-        guard model.choice == ModelChoice(provider: .local, id: name),
-              model.settings.localURL == endpoint, model.settings.sandboxMode == (editing ? .workspaceWrite : .readOnly),
-              model.settings.approvalPolicy == .onRequest, !model.settings.networkAccess,
-              !model.settings.enableShell, !model.settings.enableComputerUse, !model.settings.enableBrowser,
-              !model.settings.enableWeb, model.settings.enableFileEdits,
-              model.projectURL.standardizedFileURL.path == workspace.standardizedFileURL.path, let id = model.selectedID,
-              await model.submitWithHooks(task, sessionID: id) else {
-            throw Failure("Unexpected provider, workspace or submission failure.")
+        guard await model.submitFromComposer(task, attachments: [], sessionID: id) else {
+            throw Failure("Submission failed for \(mode).")
+        }
+        let generation = model.selected?.runCheckpoint?.id
+        if mode == "steer" {
+            try await wait { model.selected?.messages.last?.isStreaming == true || !model.hasActiveRuns }
+            guard await model.submitFromComposer(
+                "/steer Replace the previous task. Read sample.txt using read_file and reply with only the six digits it contains.",
+                attachments: [], sessionID: id) else { throw Failure("Could not steer active model") }
         }
         try await wait { !model.hasActiveRuns }
         guard let session = try store.load()?.sessions.first(where: { $0.id == id }),
@@ -202,16 +292,46 @@ struct LiveAgent {
             print("PASS live Ollama \(name) \(mode) Swift correction, read-back, type-check and undo")
             return
         }
-        guard session.messages.contains(where: {
-            $0.toolName == "read_file" && $0.toolStatus == .succeeded && $0.text.contains(value)
-        }) else { throw Failure("No successful read of the random value") }
-        guard try String(contentsOf: source, encoding: .utf8) == value else {
+        guard try String(contentsOf: source, encoding: .utf8) == original else {
             throw Failure("Read-only fixture changed")
         }
-        guard let answer = session.messages.last, answer.role == .assistant,
-              answer.text.trimmingCharacters(in: .whitespacesAndNewlines) == value else {
-            throw Failure("File read succeeded but the answer was not exactly the six digits")
+        let actions = session.messages.filter { $0.toolStatus == .succeeded }
+        guard checkpoint.completedSteps > 0 else { throw Failure("No completed tool steps") }
+        switch mode {
+        case "plan":
+            guard session.mode == .plan, actions.contains(where: { $0.toolName == "update_plan" }),
+                  session.plan.count == 1, session.plan.first?.title == planTitle,
+                  session.plan.first?.status == .pending else {
+                throw Failure("Expected plan mode and one persisted pending step")
+            }
+        case "ask":
+            guard answered, actions.contains(where: { $0.toolName == "ask_user" && $0.text.contains(value) })
+            else { throw Failure("No successful question and answer") }
+        default:
+            if mode == "steer" {
+                guard generation == checkpoint.id, session.queue.isEmpty,
+                      session.messages.filter({ $0.role == .user }).count == 2 else {
+                    throw Failure("Expected a correction in the same generation")
+                }
+            }
+            if mode == "goal" {
+                guard checkpoint.goalModel == name, (checkpoint.goalRounds ?? 0) >= 2 else {
+                    throw Failure("Missing multi-round goal verification")
+                }
+            }
+            if mode == "skill" {
+                guard session.messages.contains(where: {
+                    $0.role == .user && $0.text.contains("Use the verify skill") &&
+                    $0.text.contains("Use read_file to read sample.txt") && !$0.text.contains("$ARGUMENTS")
+                }) else { throw Failure("Manual skill invocation did not expand the filename") }
+            }
+            guard actions.contains(where: { $0.toolName == "read_file" && $0.text.contains(value) })
+            else { throw Failure("No successful read of the random value") }
         }
-        print("PASS live Ollama \(name) AppModel read_file, exact random value and persisted evidence")
+        guard let answer = session.messages.last, answer.role == .assistant,
+              answer.text.trimmingCharacters(in: .whitespacesAndNewlines) == (mode == "plan" ? planTitle : value) else {
+            throw Failure("Unexpected final answer for \(mode)")
+        }
+        print("PASS live Ollama \(name) AppModel \(mode), exact random answer and persisted tool evidence")
     }
 }

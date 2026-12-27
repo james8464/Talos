@@ -196,8 +196,8 @@ enum ToolPrompt {
             lines.append("- terminal: {\"action\":\"run\"|\"send\"|\"read\"|\"interrupt\"|\"close\", ...} Use a persistent interactive zsh session. run takes command and timeout_seconds and keeps cwd, environment, and shell state between calls; send writes raw input for REPLs; read returns unread output; interrupt sends Ctrl-C; close ends the session.")
         }
         if context.enabledFileEdits {
-            lines.append("- read_file: {\"path\":\"...\",\"start_line\":1,\"end_line\":200} Read a text file.")
-            lines.append("- list_files: {\"path\":\".\",\"depth\":2,\"limit\":200} List files in the workspace.")
+            lines.append("- read_file: {\"path\":\"...\",\"start_line\":1,\"end_line\":200} Read text. For long lines use the returned start_line and start_byte (1-based UTF-8 offset in that line).")
+            lines.append("- list_files: {\"path\":\".\",\"depth\":2,\"limit\":200} List workspace files. Directory listings and text searches respect Git ignores inside repositories.")
             if context.readOnly || context.sandbox == .readOnly {
                 lines.append("- search_files: {\"query\":\"...\",\"path\":\".\",\"glob\":\"*.swift\",\"limit\":100} Search text files using a basic regular expression. Set literal=true for exact text or ignore_case=true to ignore case.")
                 lines.append("- view_image: {\"path\":\"...\"} Attach an image or PDF from disk for viewing.")
@@ -239,12 +239,15 @@ enum ToolPrompt {
         if !context.readOnly {
             lines.append("- fanout: {\"tasks\":[{\"task\":\"...\",\"label\":\"...\"}],\"max_concurrency\":3,\"max_steps\":6} Run independent read-only research tasks in parallel and return one report per task. Use it only when tasks do not depend on each other.")
         }
-        if !context.skills.isEmpty {
+        let skills = context.skills.filter(\.modelInvocable)
+        if !skills.isEmpty {
             lines.append("")
             lines.append("Skills (load the full instructions before applying one):")
-            for skill in context.skills {
+            let groups = Dictionary(grouping: skills, by: { $0.name.lowercased() })
+            for skill in skills {
                 let detail = skill.description.isEmpty ? skill.name : "\(skill.name): \(skill.description)"
-                lines.append("- \(detail)")
+                let selector = groups[skill.name.lowercased()]?.count == 1 ? "" : " (use id: \(skill.id))"
+                lines.append("- \(detail)\(selector)")
             }
             lines.append("- read_skill: {\"name\":\"...\"} Load a skill's full instructions.")
         }
@@ -390,6 +393,9 @@ struct ToolRunner: Sendable {
         if context.readOnly && Self.requiresApproval(call) {
             return .denied("This research task is read-only.")
         }
+        if ["path", "file"].contains(where: { call.string($0)?.contains("\0") == true }) {
+            return .fail("File paths must not contain null bytes.")
+        }
         // The prompt only advertises enabled tools, but any model can still
         // send a call by name. Apply the same scope to parent and child runs.
         switch call.name {
@@ -411,7 +417,7 @@ struct ToolRunner: Sendable {
         case "read_file":
             return readFile(call)
         case "list_files":
-            return listFiles(call)
+            return await listFiles(call)
         case "write_file":
             return writeFile(call)
         case "create_document":
@@ -506,20 +512,24 @@ struct ToolRunner: Sendable {
             return .fail("read_file requires a path.")
         }
         let url = resolve(path)
-        guard let values = try? url.resolvingSymlinksInPath().resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]),
-              values.isRegularFile == true else {
+        let fd = open(url.path, O_RDONLY | O_CLOEXEC | O_NONBLOCK)
+        guard fd >= 0 else { return .fail("Could not read \(url.path).") }
+        let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        defer { try? handle.close() }
+        var values = stat()
+        guard fstat(fd, &values) == 0, values.st_mode & S_IFMT == S_IFREG else {
             return .fail("Could not read \(url.path) as a regular file.")
         }
-        guard (values.fileSize ?? 0) <= 2_000_000 else {
+        guard values.st_size <= 2_000_000 else {
             return .fail("File is larger than 2 MB.")
         }
-        guard let data = try? Data(contentsOf: url) else {
-            return .fail("Could not read \(url.path).")
-        }
+        let data: Data
+        do { data = try handle.read(upToCount: 2_000_001) ?? Data() }
+        catch { return .fail("Could not read \(url.path).") }
         guard data.count <= 2_000_000 else {
             return .fail("File is larger than 2 MB.")
         }
-        guard let content = String(data: data, encoding: .utf8) else {
+        guard !data.contains(0), let content = String(data: data, encoding: .utf8) else {
             return .fail("File is not UTF-8 text.")
         }
         let guidance = ProjectInstructions.nested(in: url.resolvingSymlinksInPath().deletingLastPathComponent(),
@@ -530,7 +540,14 @@ struct ToolRunner: Sendable {
         let total = bytes.reduce(into: bytes.last == 10 || bytes.isEmpty ? 0 : 1) {
             if $1 == 10 { $0 += 1 }
         }
-        if total == 0 { return .ok("\(url.path) (0 lines)" + guidance, attachment: url.path) }
+        let byte = call.int("start_byte") ?? 1
+        guard byte >= 1, call.arguments["start_byte"] == nil || call.int("start_byte") != nil else {
+            return .fail("start_byte must be a positive 1-based byte offset in start_line.")
+        }
+        if total == 0 {
+            guard byte == 1 else { return .fail("The file is empty.") }
+            return .ok("\(url.path) (0 lines)" + guidance, attachment: url.path)
+        }
         let start = call.int("start_line") ?? 1
         guard (1...total).contains(start) else {
             return .fail("start_line must be between 1 and \(total).")
@@ -538,6 +555,7 @@ struct ToolRunner: Sendable {
         let end = min(call.int("end_line") ?? start + 199, total)
         guard end >= start else { return .fail("end_line must be at least start_line.") }
         var output = "\(url.path) (\(total) lines)"
+        let budget = context.maxOutputCharacters - guidance.count - 100
         var line = 1
         var cursor = bytes.startIndex
         while cursor < bytes.endIndex && line <= end {
@@ -545,12 +563,23 @@ struct ToolRunner: Sendable {
             if line >= start {
                 var value = bytes[cursor..<next]
                 if next < bytes.endIndex && value.last == 13 { value = value.dropLast() }
+                if line == start, byte > 1 {
+                    guard byte <= value.count else { return .fail("start_byte exceeds the line length.") }
+                    value = value.dropFirst(byte - 1)
+                    guard let first = value.first, first & 0xc0 != 0x80 else {
+                        return .fail("start_byte falls inside a UTF-8 character.")
+                    }
+                }
                 let prefix = "\n\(line)| "
-                let remaining = context.maxOutputCharacters - output.utf8.count - prefix.utf8.count
+                let remaining = budget - output.utf8.count - prefix.utf8.count
                 if value.count > remaining {
                     if line == start && remaining > 0 {
-                        output += prefix + String(decoding: value.prefix(remaining), as: UTF8.self)
-                        output += "\n… line truncated …"
+                        var take = remaining
+                        while take > 0 && value[value.index(value.startIndex, offsetBy: take)] & 0xc0 == 0x80 {
+                            take -= 1
+                        }
+                        output += prefix + String(decoding: value.prefix(take), as: UTF8.self)
+                        output += "\n… line truncated. Continue with start_line=\(line), start_byte=\(byte + take)."
                     } else {
                         output += "\n… output truncated. Continue with start_line=\(line)."
                     }
@@ -565,13 +594,30 @@ struct ToolRunner: Sendable {
         return .ok(output + guidance, attachment: url.path)
     }
 
-    private func listFiles(_ call: ToolCall) -> ToolResult {
+    private func listFiles(_ call: ToolCall) async -> ToolResult {
         let relativePath = call.string("path") ?? "."
         let root = resolve(relativePath)
         let depth = min(max(call.int("depth") ?? 2, 1), 5)
         let limit = min(max(call.int("limit") ?? 200, 1), 1000)
         guard WorkspacePath.isAvailable(root) else { return .fail("Could not list \(root.path).") }
 
+        // Ask Git once, including nested rules, info/exclude, worktrees and
+        // tracked exceptions. Do not walk an ignored tree to filter it later.
+        var ignored = Set<String>()
+        if Self.hasRepository(at: root) {
+            let args = Self.gitOptions + ["ls-files", "-z", "--others", "--ignored",
+                                         "--exclude-standard", "--directory", "--", "."]
+            let result = await runProcess("/usr/bin/git", args, directory: root, timeout: 15)
+            guard result.code == 0, result.text.isEmpty || result.text.last == "\0" else {
+                return .fail("Could not determine Git ignores for this directory. Try a narrower path.")
+            }
+            ignored = Set(result.text.split(separator: "\0").map { String($0) })
+            if ignored.contains("./") { return .ok("Directory ignored by Git.") }
+        }
+        return directoryListing(root: root, depth: depth, limit: limit, ignored: ignored)
+    }
+
+    private func directoryListing(root: URL, depth: Int, limit: Int, ignored: Set<String>) -> ToolResult {
         guard let enumerator = FileManager.default.enumerator(
             at: root,
             includingPropertiesForKeys: [.isDirectoryKey, .fileSizeKey],
@@ -581,12 +627,20 @@ struct ToolRunner: Sendable {
         }
 
         var entries: [String] = []
+        var remaining = context.maxOutputCharacters - 100
+        var truncated = false
         for case let url as URL in enumerator {
+            if Task.isCancelled { return .fail("Cancelled.") }
             if Self.ignoredDirectories.contains(url.lastPathComponent) || url.lastPathComponent == ".DS_Store" {
                 enumerator.skipDescendants()
                 continue
             }
             let relative = url.pathComponents.suffix(enumerator.level).joined(separator: "/")
+            if ignored.contains(relative) || ignored.contains(relative + "/") {
+                enumerator.skipDescendants()
+                continue
+            }
+            guard entries.count < limit else { truncated = true; break }
             let values = try? url.resourceValues(forKeys: [.isDirectoryKey, .fileSizeKey])
             if values?.isDirectory == true {
                 if enumerator.level >= depth { enumerator.skipDescendants() }
@@ -595,10 +649,12 @@ struct ToolRunner: Sendable {
                 let size = values?.fileSize.map { " (\($0) bytes)" } ?? ""
                 entries.append(relative + size)
             }
-            if entries.count >= limit { break }
+            remaining -= (entries.last?.utf8.count ?? 0) + 1
+            if remaining < 0 { entries.removeLast(); truncated = true; break }
         }
-        return .ok(entries.sorted().joined(separator: "\n")
-            + ProjectInstructions.nested(in: root, workspace: workspaceURL))
+        let notice = truncated ? "\n… listing truncated. Narrow the path or increase limit." : ""
+        return .ok(truncate(entries.sorted().joined(separator: "\n") + notice
+            + ProjectInstructions.nested(in: root, workspace: workspaceURL)))
     }
 
     private func writeFile(_ call: ToolCall) -> ToolResult {
@@ -636,20 +692,27 @@ struct ToolRunner: Sendable {
                 try edit.commit(data)
                 var result = ToolResult.ok("Replaced one match in \(url.path).", attachment: url.path)
                 result.fileWriteCheckpoint = checkpoint
-                if context.trackFileWrites { result.editChanges = edit.capture.finish(in: workspaceURL) }
+                if context.trackFileWrites { result.editChanges = edit.capture.finish(in: workspaceURL, written: data) }
                 return result
             }
             let data = Data(content.utf8)
-            let capture = context.trackFileWrites ? EditHistory.prepare(file: url, in: workspaceURL) : nil
+            let capture = EditHistory.prepare(file: url, in: workspaceURL)
             let checkpoint = context.trackFileWrites ? FileWriteCheckpoint.capture(file: url, root: workspaceURL, written: data) : nil
-            try FileManager.default.createDirectory(
-                at: url.deletingLastPathComponent(),
-                withIntermediateDirectories: true
-            )
-            try data.write(to: url, options: .atomic)
+            try Task.checkCancellation()
+            if let capture, let (relative, before) = capture.files.first {
+                // New paths must still be absent at the atomic rename. Rewrites
+                // preserve permissions and skip touching identical bytes.
+                if before.data != data {
+                    try EditHistory.Snapshot(data: data, mode: before.mode ?? 0o666)
+                        .restore(relative, in: workspaceURL, replacing: before, creating: before.data == nil)
+                }
+            } else {
+                try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+                try data.write(to: url, options: .atomic)
+            }
             var result = ToolResult.ok("Wrote \(data.count) bytes to \(url.path).", attachment: url.path)
             result.fileWriteCheckpoint = checkpoint
-            result.editChanges = capture?.finish(in: workspaceURL)
+            if context.trackFileWrites { result.editChanges = capture?.finish(in: workspaceURL, written: data) }
             return result
         } catch {
             return .fail(error.localizedDescription)
@@ -684,13 +747,27 @@ struct ToolRunner: Sendable {
     }
 
     private static let ignoredDirectories = [".git", ".build", "node_modules", "DerivedData"]
+    private static let gitOptions = ["-c", "core.fsmonitor=false", "-c", "core.quotePath=false"]
+
+    private static func hasRepository(at directory: URL) -> Bool {
+        var candidate = directory.resolvingSymlinksInPath()
+        while candidate.path != "/" {
+            if FileManager.default.fileExists(atPath: candidate.appendingPathComponent(".git").path) { return true }
+            candidate.deleteLastPathComponent()
+        }
+        return false
+    }
 
     private func searchFiles(_ call: ToolCall) async -> ToolResult {
-        guard let query = call.string("query"), !query.isEmpty else {
+        guard let query = call.string("query"), !query.isEmpty, !query.contains("\0"),
+              call.string("glob")?.contains("\0") != true else {
             return .fail("search_files requires a query.")
         }
         let root = resolve(call.string("path") ?? ".")
         let limit = min(max(call.int("limit") ?? 100, 1), 500)
+        if WorkspacePath.isAvailable(root), Self.hasRepository(at: root) {
+            return await searchRepository(call, root: root, query: query, limit: limit)
+        }
         // BSD grep's -p skips symlinks. Prune before capture so ignored
         // files cannot exhaust the output budget or hide actual matches.
         var arguments = ["-R", "-p", "-n", "-H", "--binary-files=without-match"]
@@ -713,19 +790,57 @@ struct ToolRunner: Sendable {
         guard result.code == 0 else {
             return .fail(result.text.isEmpty ? "Search failed." : result.text)
         }
-        let lines = result.text.split(separator: "\n").prefix(limit)
-        return .ok(lines.joined(separator: "\n"))
+        let lines = result.text.split(separator: "\n")
+        let notice = lines.count > limit ? "\n… more matches. Narrow the query or increase limit." : ""
+        return .ok(lines.prefix(limit).joined(separator: "\n") + notice)
+    }
+
+    private func searchRepository(_ call: ToolCall, root: URL, query: String, limit: Int) async -> ToolResult {
+        var scope = "."
+        if let glob = call.string("glob"), !glob.isEmpty {
+            guard !glob.hasPrefix("/"), !glob.split(separator: "/").contains("..") else {
+                return .fail("Use a glob relative to the search path.")
+            }
+            scope = ":(glob)" + (glob.contains("/") ? glob : "**/" + glob)
+        }
+        let exclusions = Self.ignoredDirectories.map { ":(exclude,glob)**/\($0)/**" }
+        var options = Self.gitOptions + ["-c", "grep.column=false", "-c", "grep.fullName=false",
+            "grep", "-I", "-H", "-n", "--no-color", "--no-textconv", "--threads=2"]
+        options.append(call.bool("literal") == true ? "-F" : "-G")
+        if call.bool("ignore_case") == true { options.append("-i") }
+        var seen = Set<Substring>()
+        var lines = [String]()
+        var remaining = context.maxOutputCharacters - 100
+        // The --untracked mode alone omits tracked paths matching an ignore
+        // rule. Prefer tracked code, then include newly created files.
+        for extra in [[], ["--untracked", "--exclude-standard"]] {
+            let arguments = options + extra + ["-e", query, "--", scope] + exclusions
+            let result = await runProcess("/usr/bin/git", arguments, directory: root, timeout: 15)
+            if result.code == 1 { continue }
+            guard result.code == 0 else {
+                return .fail(result.timedOut ? "Search timed out." : (result.text.isEmpty ? "Search failed." : result.text))
+            }
+            for line in result.text.split(separator: "\n") where seen.insert(line).inserted {
+                let entry = "\(root.path)/\(line)"
+                if lines.count >= limit || entry.utf8.count > remaining || line == "… output truncated …" {
+                    if lines.isEmpty { lines.append(String(entry.prefix(remaining))) }
+                    lines.append("… search truncated. Narrow the path or query, or increase limit.")
+                    return .ok(lines.joined(separator: "\n"))
+                }
+                lines.append(entry)
+                remaining -= entry.utf8.count + 1
+            }
+        }
+        return .ok(lines.isEmpty ? "No matches for \(query)." : lines.joined(separator: "\n"))
     }
 
     private func readSkill(_ call: ToolCall) -> ToolResult {
         guard let name = call.string("name"), !name.isEmpty else {
             return .fail("read_skill requires a name.")
         }
-        guard let skill = context.skills.first(where: {
-            $0.name.caseInsensitiveCompare(name) == .orderedSame || $0.id == name
-        }) else {
-            return .fail("No enabled skill matches '\(name)'.")
-        }
+        let skill: Skill
+        do { skill = try Skill.resolve(name, in: context.skills) }
+        catch { return .fail(error.localizedDescription) }
         guard let text = skill.read() else {
             return .fail("Could not read \(skill.path).")
         }
@@ -872,7 +987,7 @@ struct ToolRunner: Sendable {
                         "\(offset + 1). \(hit.path):\(hit.startLine)-\(hit.endLine) · score \(String(format: "%.2f", hit.score))\n\(text)"
                     )
                 }
-                return .ok(blocks.joined(separator: "\n\n"))
+                return .ok(truncate(blocks.joined(separator: "\n\n")))
             } catch {
                 return .fail(error.localizedDescription)
             }

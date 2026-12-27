@@ -56,6 +56,27 @@ struct PlanStep: Identifiable, Codable, Equatable {
         case id, title, status
     }
 
+    /// Reject the whole replacement on a malformed step. A partial plan
+    /// silently deletes previously accepted tasks.
+    static func replacement(_ raw: Any?) -> [PlanStep]? {
+        guard let items = raw as? [[String: String]], !items.isEmpty else { return nil }
+        var result: [PlanStep] = []
+        for item in items {
+            guard item.keys.allSatisfy({ $0 == "title" || $0 == "status" }),
+                  let title = item["title"]?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !title.isEmpty else { return nil }
+            let status: PlanStatus
+            switch item["status"]?.lowercased() ?? "pending" {
+            case "pending": status = .pending
+            case "in_progress", "in-progress", "active": status = .inProgress
+            case "completed", "done": status = .completed
+            default: return nil
+            }
+            result.append(PlanStep(title: title, status: status))
+        }
+        return result
+    }
+
     init(id: UUID = UUID(), title: String, status: PlanStatus = .pending) {
         self.id = id
         self.title = title
@@ -84,7 +105,7 @@ struct NativeFileReceipt: Equatable, Sendable {
     }
 
     init?(id: UUID, call: ToolCall, failed: Bool) {
-        guard ["read_file", "list_files", "search_files", "write_file", "apply_patch"].contains(call.name),
+        guard ["read_file", "list_files", "search_files", "write_file", "apply_patch", "ask_user", "update_plan"].contains(call.name),
               let data = try? JSONSerialization.data(withJSONObject: call.arguments.mapValues(\.anyValue),
                                                       options: [.sortedKeys, .withoutEscapingSlashes]),
               data.count <= 64 * 1024 else { return nil }
@@ -93,7 +114,7 @@ struct NativeFileReceipt: Equatable, Sendable {
         argumentsJSON = String(decoding: data, as: UTF8.self)
         self.failed = failed
         cost = 32 + (data.count + 2) / 3
-        guard NativeFileTools.readWrite.accepts(name, arguments: arguments) else { return nil }
+        guard NativeFileTools.readWrite.interactive(enablePlan: true).accepts(name, arguments: arguments) else { return nil }
     }
 }
 
@@ -183,13 +204,17 @@ struct QueuedPrompt: Identifiable, Codable, Equatable {
     var model: String?
 
     var destination: Data?
+    // A correction belongs to exactly one generation. On interruption the user
+    // may inspect, edit or explicitly send it as a new request.
+    var steeringRunID: UUID?
 
     func canSendAutomatically(provider: String, model: String, destination: Data?) -> Bool {
-        destination != nil && self.destination == destination && self.provider == provider && self.model == model
+        steeringRunID == nil && destination != nil && self.destination == destination
+            && self.provider == provider && self.model == model
     }
 
     private enum CodingKeys: String, CodingKey {
-        case id, text, attachments, attachmentText, mediaFingerprints, createdAt, provider, model, destination
+        case id, text, attachments, attachmentText, mediaFingerprints, createdAt, provider, model, destination, steeringRunID
     }
 
     init(id: UUID = UUID(), text: String, attachments: [String] = [], createdAt: Date = Date(),
@@ -210,6 +235,7 @@ struct QueuedPrompt: Identifiable, Codable, Equatable {
         mediaFingerprints = try container.decodeIfPresent([String: Data].self, forKey: .mediaFingerprints)
         attachments = try container.decodeIfPresent([String].self, forKey: .attachments) ?? []
         destination = try container.decodeIfPresent(Data.self, forKey: .destination)
+        steeringRunID = try container.decodeIfPresent(UUID.self, forKey: .steeringRunID)
         provider = try container.decodeIfPresent(String.self, forKey: .provider)
         model = try container.decodeIfPresent(String.self, forKey: .model)
         createdAt = try container.decodeIfPresent(Date.self, forKey: .createdAt) ?? Date()
@@ -364,12 +390,14 @@ struct ConversationBudget {
         var remaining = input - 4 * messages.count
         var results = 0
         for message in messages {
-            if message.role == .tool { results += 1 }
+            if message.role == .tool && message.toolName != "ask_user" { results += 1 }
             else { remaining -= TokenEstimator.estimate(message.text) }
         }
         guard remaining >= 0 else { throw overflow }
         var turns = messages
-        for i in turns.indices where turns[i].role == .tool {
+        // Answers are user instructions, even though the provider receives
+        // them as the result of the ask_user tool.
+        for i in turns.indices where turns[i].role == .tool && turns[i].toolName != "ask_user" {
             let allowance = remaining / results
             let text = turns[i].text
             if TokenEstimator.estimate(text) > allowance {
@@ -661,7 +689,7 @@ enum TokenEstimator {
 
 struct SlashCommand: Identifiable {
     var requiresInput: Bool {
-        ["/goal", "/goal-run", "/rename", "/merge", "/implement-parallel", "/subagent", "/fanout"].contains(id)
+        ["/goal", "/goal-run", "/rename", "/merge", "/skill", "/steer", "/implement-parallel", "/subagent", "/fanout"].contains(id)
     }
 
     let id: String
@@ -679,6 +707,7 @@ enum SlashCommands {
         SlashCommand(id: "/archive", detail: String(localized: "Archive this task")),
         SlashCommand(id: "/rename", detail: String(localized: "Rename this task")),
         SlashCommand(id: "/model", detail: "Open the model picker"),
+        SlashCommand(id: "/steer", detail: "Redirect this run before the next action"),
         SlashCommand(id: "/queue", detail: "Show or add to the queue"),
         SlashCommand(id: "/context", detail: "Break down context usage"),
         SlashCommand(id: "/status", detail: "Show model and tool state"),
@@ -689,7 +718,7 @@ enum SlashCommands {
         SlashCommand(id: "/merge", detail: "Merge a managed branch"),
         SlashCommand(id: "/diff", detail: "Open the changes panel"),
         SlashCommand(id: "/pr", detail: "Create or review a GitHub pull request"),
-        SlashCommand(id: "/review", detail: "Review working tree changes"),
+        SlashCommand(id: "/review", detail: "Review a diff, --staged, --base branch or --commit revision"),
         SlashCommand(id: "/subagent", detail: "Delegate a read-only research task"),
         SlashCommand(id: "/implement-parallel", detail: "Run two or three coding tasks in separate local worktrees"),
         SlashCommand(id: "/fanout", detail: "Run parallel read-only research tasks"),
@@ -701,7 +730,7 @@ enum SlashCommands {
         SlashCommand(id: "/security-review", detail: "Review changes for security risks"),
         SlashCommand(id: "/rewind", detail: "Remove the last turn"),
         SlashCommand(id: "/undo-patch", detail: "Preview or reverse the latest native patch"),
-        SlashCommand(id: "/undo-turn", detail: "Review and undo file edits from the latest tracked turn"),
+        SlashCommand(id: "/undo-turn", detail: "Preview and undo the last N tracked edit turns"),
         SlashCommand(id: "/agents", detail: "List configured specialists"),
         SlashCommand(id: "/undo-edit", detail: "Review or undo the latest native file write"),
         SlashCommand(id: "/export", detail: "Export this task as Markdown"),
@@ -715,6 +744,7 @@ enum SlashCommands {
         SlashCommand(id: "/config", detail: "Open Settings"),
         SlashCommand(id: "/providers", detail: "Configure providers"),
         SlashCommand(id: "/models", detail: "Configure models"),
+        SlashCommand(id: "/skill", detail: "Run an enabled skill by name with optional task text"),
         SlashCommand(id: "/skills", detail: "List local skills"),
         SlashCommand(id: "/plugins", detail: "List local plugins"),
         SlashCommand(id: "/marketplace", detail: "Browse the plugin marketplace"),
@@ -821,7 +851,8 @@ private struct NativeCalls {
     mutating func append(_ name: String, arguments: [String: Any], invalid: ToolError) throws {
         guard calls.count < 8, !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { throw invalid }
         let encoded = try JSONSerialization.data(withJSONObject: ["name": name, "arguments": arguments],
-                                                 options: [.sortedKeys])
+                                                 options: [.sortedKeys, .withoutEscapingSlashes])
+        guard encoded.count <= 1_048_576 else { throw invalid }
         let json = String(decoding: encoded, as: UTF8.self)
         guard !calls.contains(json) else { throw invalid }
         calls.append(json)
@@ -847,9 +878,11 @@ private struct NativeCalls {
 /// Keep them out of the visible transcript until the provider confirms success.
 private struct HostedCalls {
     struct Fragment {
-        var name: String
-        var id: String
+        let name: String
+        let id: String
+        var itemID: String?
         var arguments = ""
+        var argumentsDone = false
         var closed = false
     }
     let tools: NativeFileTools
@@ -860,30 +893,55 @@ private struct HostedCalls {
 
     init(_ tools: NativeFileTools) { self.tools = tools }
 
-    mutating func start(_ index: Int?, name: Any?, id: Any?) throws {
+    mutating func start(_ index: Int?, name: Any?, id: Any?, itemID: Any? = nil) throws {
         guard tools != .disabled, let index, index >= 0, fragments.count < 8,
               fragments[index] == nil, let name = name as? String, !name.isEmpty,
               let id = id as? String, !id.isEmpty, ids.insert(id).inserted else { throw invalid }
         fragments[index] = Fragment(name: name, id: id)
+        try bind(itemID, to: index)
     }
 
-    mutating func add(_ value: Any?, at index: Int?) throws {
+    // A Responses item ID is distinct from its call ID. A fragment with
+    // a matching output index but a different item must never be spliced in.
+    private mutating func bind(_ itemID: Any?, to index: Int) throws {
+        guard let itemID else { return }
+        guard let id = itemID as? String, !id.isEmpty,
+              !fragments.contains(where: { $0.key != index && $0.value.itemID == id }) else { throw invalid }
+        if let known = fragments[index]?.itemID, known != id { throw invalid }
+        fragments[index]?.itemID = id
+    }
+
+    mutating func add(_ value: Any?, at index: Int?, itemID: Any? = nil) throws {
         guard let index, let delta = value as? String, fragments[index]?.closed == false,
+              fragments[index]?.argumentsDone == false,
               let count = fragments[index]?.arguments.utf8.count, count + delta.utf8.count <= 1_048_576
         else { throw invalid }
+        try bind(itemID, to: index)
         fragments[index]?.arguments += delta
+    }
+
+    mutating func confirmArguments(_ value: Any?, at index: Int?, itemID: Any?) throws {
+        guard let index, let json = value as? String, !json.isEmpty, json.utf8.count <= 1_048_576,
+              let prior = fragments[index], !prior.closed,
+              prior.arguments.isEmpty || prior.arguments.utf8.elementsEqual(json.utf8) else { throw invalid }
+        try bind(itemID, to: index)
+        fragments[index]?.arguments = json
+        fragments[index]?.argumentsDone = true
     }
 
     mutating func chat(_ value: Any) throws {
         guard let calls = value as? [[String: Any]] else { throw invalid }
         for call in calls {
-            guard let index = call["index"] as? Int, (0..<8).contains(index),
+            guard let index = ProviderTransport.nonnegativeInteger(call["index"]), index < 8,
                   let function = call["function"] as? [String: Any] else { throw invalid }
             if fragments[index] == nil {
                 guard call["type"] as? String == "function" else { throw invalid }
                 try start(index, name: function["name"], id: call["id"])
-            } else if call["id"] != nil || function["name"] != nil {
-                throw invalid
+            } else {
+                // Some compatible endpoints serialize absent repeated fields as null.
+                if let id = call["id"], !(id is NSNull) { throw invalid }
+                if let name = function["name"], !(name is NSNull) { throw invalid }
+                if let type = call["type"], !(type is NSNull), type as? String != "function" { throw invalid }
             }
             if let arguments = function["arguments"] { try add(arguments, at: index) }
         }
@@ -900,20 +958,22 @@ private struct HostedCalls {
         fragments[index]?.closed = true
     }
 
-    // Responses supplies the complete, ordered output at response.completed.
-    // Use it once, checking any earlier argument deltas against that snapshot.
+    mutating func confirmItem(_ item: [String: Any], at index: Int?) throws {
+        guard let index, item["status"] as? String == "completed" else { throw invalid }
+        if let prior = fragments[index] {
+            guard prior.name == item["name"] as? String, prior.id == item["call_id"] as? String else { throw invalid }
+        } else {
+            try start(index, name: item["name"], id: item["call_id"], itemID: item["id"])
+        }
+        try confirmArguments(item["arguments"], at: index, itemID: item["id"])
+    }
+
+    // A done event only confirms a fragment. Close calls exclusively against
+    // the complete, ordered output at response.completed.
     mutating func snapshot(_ response: [String: Any]) throws {
         let output = response["output"] as? [[String: Any]] ?? []
         for (index, item) in output.enumerated() where item["type"] as? String == "function_call" {
-            guard item["status"] as? String == "completed", let json = item["arguments"] as? String else { throw invalid }
-            if let prior = fragments[index] {
-                guard prior.name == item["name"] as? String, prior.id == item["call_id"] as? String,
-                      prior.arguments.isEmpty || prior.arguments.utf8.elementsEqual(json.utf8) else { throw invalid }
-                fragments[index]?.arguments = ""
-            } else {
-                try start(index, name: item["name"], id: item["call_id"])
-            }
-            try add(json, at: index)
+            try confirmItem(item, at: index)
             try close(index)
         }
     }
@@ -939,6 +999,7 @@ struct HostedResponseStream {
     private var prompt: Int?
     private var responseText = ""
     private var calls: HostedCalls
+    private var activeAnthropicCall: Int?
     private(set) var finished = false
     private(set) var usage: TokenUsage?
 
@@ -976,12 +1037,17 @@ struct HostedResponseStream {
         switch format {
         case .chat:
             if let counts = event["usage"] as? [String: Any] {
-                record(counts["prompt_tokens"] as? Int, counts["completion_tokens"] as? Int)
+                record(ProviderTransport.nonnegativeInteger(counts["prompt_tokens"]),
+                       ProviderTransport.nonnegativeInteger(counts["completion_tokens"]))
             }
-            guard let choices = event["choices"] as? [[String: Any]] else { throw invalid }
+            // Talos requests one completion. Never join separate alternatives
+            // into a single executable command or set of tool arguments.
+            guard let choices = event["choices"] as? [[String: Any]], choices.count <= 1 else { throw invalid }
             guard let choice = choices.first else { return nil }
-            guard !stopped else { throw invalid }
+            guard !stopped, choice["index"] == nil || ProviderTransport.nonnegativeInteger(choice["index"]) == 0
+            else { throw invalid }
             let delta = choice["delta"] as? [String: Any]
+            if let role = delta?["role"], !(role is NSNull), role as? String != "assistant" { throw invalid }
             if let tools = delta?["tool_calls"], !(tools is NSNull) { try calls.chat(tools) }
             if let reason = choice["finish_reason"], !(reason is NSNull) {
                 guard reason as? String == (calls.isEmpty ? "stop" : "tool_calls") else { throw incomplete }
@@ -997,13 +1063,21 @@ struct HostedResponseStream {
             return text
         case .responses:
             guard let type else { throw invalid }
+            let index = ProviderTransport.nonnegativeInteger(event["output_index"])
             switch type {
             case "response.output_item.added":
                 if let item = event["item"] as? [String: Any], item["type"] as? String == "function_call" {
-                    try calls.start(event["output_index"] as? Int, name: item["name"], id: item["call_id"])
+                    try calls.start(index, name: item["name"], id: item["call_id"], itemID: item["id"])
+                    if let arguments = item["arguments"] { try calls.add(arguments, at: index) }
                 }
             case "response.function_call_arguments.delta":
-                try calls.add(event["delta"], at: event["output_index"] as? Int)
+                try calls.add(event["delta"], at: index, itemID: event["item_id"])
+            case "response.function_call_arguments.done":
+                try calls.confirmArguments(event["arguments"], at: index, itemID: event["item_id"])
+            case "response.output_item.done":
+                if let item = event["item"] as? [String: Any], item["type"] as? String == "function_call" {
+                    try calls.confirmItem(item, at: index)
+                }
             case "response.output_text.delta":
                 guard let text = event["delta"] as? String else { throw invalid }
                 responseText += text
@@ -1020,7 +1094,8 @@ struct HostedResponseStream {
                     throw incomplete
                 }
                 if let counts = response["usage"] as? [String: Any] {
-                    record(counts["input_tokens"] as? Int, counts["output_tokens"] as? Int)
+                    record(ProviderTransport.nonnegativeInteger(counts["input_tokens"]),
+                           ProviderTransport.nonnegativeInteger(counts["output_tokens"]))
                 }
                 try calls.snapshot(response)
                 let suffix = try calls.suffix(after: snapshot ?? responseText)
@@ -1032,45 +1107,54 @@ struct HostedResponseStream {
             }
         case .anthropic:
             guard let type else { throw invalid }
+            let index = ProviderTransport.nonnegativeInteger(event["index"])
             switch type {
             case "message_start":
+                guard !stopped, calls.isEmpty else { throw invalid }
                 let message = event["message"] as? [String: Any]
                 let counts = message?["usage"] as? [String: Any]
                 prompt = counts.flatMap(Self.anthropicInput)
             case "content_block_start":
-                guard let block = event["content_block"] as? [String: Any] else { throw invalid }
+                guard !stopped, activeAnthropicCall == nil,
+                      let block = event["content_block"] as? [String: Any] else { throw invalid }
                 if block["type"] as? String == "text" {
                     guard let text = block["text"] as? String else { throw invalid }
                     if calls.tools != .disabled { responseText += text }
                     return text.isEmpty ? nil : text
                 }
                 if block["type"] as? String == "tool_use" {
-                    guard !stopped, let input = block["input"] as? [String: Any], input.isEmpty else { throw invalid }
-                    try calls.start(event["index"] as? Int, name: block["name"], id: block["id"])
+                    guard let input = block["input"] as? [String: Any], input.isEmpty else { throw invalid }
+                    try calls.start(index, name: block["name"], id: block["id"])
+                    activeAnthropicCall = index
                 }
             case "content_block_delta":
-                guard let delta = event["delta"] as? [String: Any],
+                guard !stopped, let delta = event["delta"] as? [String: Any],
                       let kind = delta["type"] as? String else { throw invalid }
+                if let activeAnthropicCall, kind != "input_json_delta" || index != activeAnthropicCall { throw invalid }
                 if kind == "text_delta" {
                     guard let text = delta["text"] as? String else { throw invalid }
                     if calls.tools != .disabled { responseText += text }
                     return text
                 }
                 if kind == "input_json_delta" {
-                    guard !stopped else { throw invalid }
-                    try calls.add(delta["partial_json"], at: event["index"] as? Int)
+                    try calls.add(delta["partial_json"], at: index)
                 }
             case "content_block_stop":
-                try calls.close(event["index"] as? Int, allowEmptyInput: true)
+                guard !stopped else { throw invalid }
+                if let activeAnthropicCall, index != activeAnthropicCall { throw invalid }
+                try calls.close(index, allowEmptyInput: true)
+                activeAnthropicCall = nil
             case "message_delta":
+                guard activeAnthropicCall == nil else { throw incomplete }
                 let delta = event["delta"] as? [String: Any]
-                if let reason = delta?["stop_reason"] as? String {
-                    guard !stopped, calls.isEmpty ? ["end_turn", "stop_sequence"].contains(reason) : reason == "tool_use"
+                if let reason = delta?["stop_reason"], !(reason is NSNull) {
+                    guard let reason = reason as? String, !stopped,
+                          calls.isEmpty ? ["end_turn", "stop_sequence"].contains(reason) : reason == "tool_use"
                     else { throw incomplete }
                     stopped = true
                 }
                 let counts = event["usage"] as? [String: Any]
-                record(prompt, counts?["output_tokens"] as? Int)
+                record(prompt, ProviderTransport.nonnegativeInteger(counts?["output_tokens"]))
             case "message_stop":
                 guard calls.isEmpty || stopped else { throw incomplete }
                 let suffix = try calls.suffix(after: responseText)
@@ -1100,10 +1184,10 @@ struct HostedResponseStream {
 
     // Anthropic reports cache reads and writes separately from uncached input.
     private static func anthropicInput(_ counts: [String: Any]) -> Int? {
-        guard var total = counts["input_tokens"] as? Int, total >= 0 else { return nil }
+        guard var total = ProviderTransport.nonnegativeInteger(counts["input_tokens"]) else { return nil }
         for key in ["cache_read_input_tokens", "cache_creation_input_tokens"] {
-            guard let count = counts[key] as? Int else { continue }
-            guard count >= 0, total <= Int.max - count else { return nil }
+            guard let raw = counts[key] else { continue }
+            guard let count = ProviderTransport.nonnegativeInteger(raw), total <= Int.max - count else { return nil }
             total += count
         }
         return total
@@ -1124,6 +1208,7 @@ struct LocalResponseStream {
     private struct Event: Decodable {
         struct Message: Decodable {
             struct NativeCall: Decodable {}
+            let role: String?
             let content: String?
             let tool_calls: [NativeCall]?
         }
@@ -1139,7 +1224,7 @@ struct LocalResponseStream {
     private let tools: NativeFileTools
     private var pending = ""
     private var insideReasoning = false
-    private var visibleText = ""
+    private var visibleSegments = [""]
     private var nativeCalls = NativeCalls()
     private(set) var finished = false
     private(set) var usage: TokenUsage?
@@ -1147,7 +1232,8 @@ struct LocalResponseStream {
     init(tools: NativeFileTools = .disabled) { self.tools = tools }
 
     mutating func receive(_ data: Data) throws -> String {
-        guard !finished, let event = try? decoder.decode(Event.self, from: data) else {
+        guard !finished, let event = try? decoder.decode(Event.self, from: data),
+              event.message?.role == nil || event.message?.role == "assistant" else {
             throw ToolError.message(String(localized: "The local model returned an invalid response."))
         }
         if let message = event.error { throw ToolError.message(message) }
@@ -1155,7 +1241,6 @@ struct LocalResponseStream {
             try collectNativeCalls(data)
         }
         let visible = filter(event.message?.content ?? "")
-        visibleText += visible
         guard event.done == true else { return visible }
         if event.done_reason == "length" {
             throw ToolError.message(String(localized: "The local model reached its output limit. Try a larger response budget."))
@@ -1168,8 +1253,20 @@ struct LocalResponseStream {
             usage = TokenUsage(prompt: prompt, completion: completion, estimated: false)
         }
         let tail = insideReasoning ? "" : pending
-        let suffix = try nativeCalls.suffix(after: visibleText + tail,
-            invalid: .message(String(localized: "The local model returned an invalid response.")))
+        visibleSegments[visibleSegments.count - 1] += tail
+        let text = visibleSegments.joined()
+        let invalid = ToolError.message(String(localized: "The local model returned an invalid response."))
+        if visibleSegments.count > 1 {
+            // Removing a reasoning block can silently change a path, file body
+            // or command. Only accept calls that were intact in visible text.
+            let calls = ToolParser.extractAll(from: text).calls
+            if !calls.isEmpty {
+                let intact = visibleSegments.flatMap { ToolParser.extractAll(from: $0).calls }
+                guard calls.elementsEqual(intact, by: { $0.name == $1.name && $0.arguments == $1.arguments })
+                else { throw invalid }
+            }
+        }
+        let suffix = try nativeCalls.suffix(after: text, invalid: invalid)
         finished = true
         return visible + tail + suffix
     }
@@ -1210,10 +1307,17 @@ struct LocalResponseStream {
         var rest = (pending + text)[...]
         pending = ""
         var result = ""
+        func emit(_ part: Substring) {
+            result += part
+            visibleSegments[visibleSegments.count - 1] += part
+        }
         while !rest.isEmpty {
             let tag = insideReasoning ? "</think>" : "<think>"
             if let range = rest.range(of: tag) {
-                if !insideReasoning { result += rest[..<range.lowerBound] }
+                if !insideReasoning {
+                    emit(rest[..<range.lowerBound])
+                    if visibleSegments.last?.isEmpty == false { visibleSegments.append("") }
+                }
                 rest = rest[range.upperBound...]
                 insideReasoning.toggle()
                 continue
@@ -1221,7 +1325,7 @@ struct LocalResponseStream {
             var suffix = rest.suffix(tag.count - 1)
             while !suffix.isEmpty && !tag.hasPrefix(suffix) { suffix = suffix.dropFirst() }
             pending = String(suffix)
-            if !insideReasoning { result += rest[..<suffix.startIndex] }
+            if !insideReasoning { emit(rest[..<suffix.startIndex]) }
             break
         }
         return result

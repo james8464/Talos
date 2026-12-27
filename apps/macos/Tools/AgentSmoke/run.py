@@ -43,6 +43,32 @@ class Fixture(BaseHTTPRequestHandler):
         contents = [message["content"] for message in messages]
         assert "fixture-guide" in contents[0]
         last = contents[-1]
+        if contents[1].startswith("Use the Manual Check skill"):
+            instructions = contents[0]
+            assert instructions.index("personal-marker") < instructions.index("fixture-guide")
+            assert instructions.count("fixture-guide") == 1 and "subtree-marker" not in instructions
+            assert "advertised-helper-marker" in instructions and "loaded-helper-marker" not in instructions
+            assert "private-manual-marker" not in instructions and "Manual Check" not in instructions
+            assert contents[1].endswith("Inspect task-$HOME") and "disable-model-invocation" not in contents[1]
+            if last == contents[1]:
+                call = {"name": "read_skill", "arguments": {"name": "helper"}}
+            elif "Tool result (read_skill)" in last:
+                assert "loaded-helper-marker" in last
+                call = {"name": "read_file", "arguments": {"path": "nested/fixture.txt"}}
+            else:
+                assert "Tool result (read_file)" in last and "nested-file-marker" in last
+                assert "subtree-marker" in last and "personal-marker" not in last and "fixture-guide" not in last
+                return self.respond({"message": {"content": "skill context verified"}, "done": True})
+            return self.respond({"message": {"content": "```tool\n" + json.dumps(call) + "\n```"}, "done": True})
+        if contents[1] == "history step 0":
+            if last.startswith("history step "):
+                path = "created.txt" if last == "history step 1" else "history.txt"
+                call = {"name": "write_file", "arguments": {"path": path, "content": last}}
+                text = "```tool\n" + json.dumps(call) + "\n```"
+            else:
+                assert "Tool result (write_file): succeeded" in last
+                text = "revision complete"
+            return self.respond({"message": {"content": text}, "done": True})
         if last == "targeted preview":
             call = {"name": "write_file", "arguments": {
                 "path": "source.swift", "old_text": "42", "content": "43"}}
@@ -61,14 +87,18 @@ class Fixture(BaseHTTPRequestHandler):
             return self.respond({"message": {"content": "native result verified"}, "done": True})
         if contents[1] in ("plan check", "skip question", "stop question"):
             names = {item["function"]["name"] for item in request["tools"]}
-            assert "read_file" in names
+            assert "read_file" in names and "ask_user" in names
             assert ("write_file" in names) == (contents[1] == "stop question")
             if "Tool result (ask_user)" in last:
                 assert "User answer: Two" in last
+                assert messages[-2]["tool_calls"][0]["function"]["name"] == "ask_user"
+                assert messages[-1]["role"] == "tool" and messages[-1]["tool_name"] == "ask_user"
                 calls = [{"name": "read_file", "arguments": {"path": "source.swift"}},
                          {"name": "write_file", "arguments": {"path": "result.txt", "content": "blocked"}}]
             else:
                 calls = [{"name": "ask_user", "arguments": {"question": "Which?", "options": ["One", "Two"]}}]
+                if contents[1] == "plan check":
+                    return self.respond({"message": {"content": "", "tool_calls": [{"function": calls[0]}]}, "done": True})
             text = "\n".join("```tool\n" + json.dumps(call) + "\n```" for call in calls)
             return self.respond({"message": {"content": text}, "done": True})
         if contents[1] == "empty after action":
@@ -111,6 +141,20 @@ class Fixture(BaseHTTPRequestHandler):
                 assert "Tool result (write_file)" in last
                 text = "project complete"
             return self.respond({"message": {"content": text}, "done": True})
+        if contents[1] == "steering":
+            if last == "steering":
+                (self.server.home / "steering").touch()
+                for _ in range(500):
+                    if (self.server.home / "redirected").exists():
+                        break
+                    time.sleep(0.02)
+                else:
+                    raise AssertionError("No steering correction received")
+                stale = {"name": "write_file", "arguments": {"path": "stale.txt", "content": "unexpected"}}
+                return self.respond({"message": {"content": "```tool\n" + json.dumps(stale) + "\n```"}, "done": True})
+            assert last == "replace" and messages[-1]["role"] == "user"
+            assert "stale.txt" not in "".join(contents)
+            return self.respond({"message": {"content": "corrected"}, "done": True})
         if last in ("waiting", "alpha", "beta"):
             if last == "waiting":
                 (self.server.home / "waiting").touch()

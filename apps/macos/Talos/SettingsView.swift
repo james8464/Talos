@@ -874,11 +874,24 @@ private struct SkillsSettingsView: View {
                 } else {
                     ForEach(model.skills.skills) { skill in
                         Toggle(isOn: Binding(
-                            get: { !model.skills.disabled.contains(skill.path) },
+                            get: { (skill.modelInvocable || skill.userInvocable) && !model.skills.disabled.contains(skill.path) },
                             set: { model.skills.setEnabled(skill, $0) }
                         )) {
                             VStack(alignment: .leading, spacing: 2) {
                                 Text(skill.name)
+                                Text(verbatim: skill.path)
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
+                                    .help(skill.path)
+                                if !skill.modelInvocable && !skill.userInvocable {
+                                    Text("Disabled by skill metadata").font(.caption)
+                                } else if !skill.modelInvocable {
+                                    Text("Manual invocation only").font(.caption)
+                                } else if !skill.userInvocable {
+                                    Text("Model invocation only").font(.caption)
+                                }
                                 if !skill.description.isEmpty {
                                     Text(skill.description)
                                         .font(.caption)
@@ -887,6 +900,7 @@ private struct SkillsSettingsView: View {
                                 }
                             }
                         }
+                        .disabled(!skill.modelInvocable && !skill.userInvocable)
                     }
                 }
 
@@ -897,7 +911,7 @@ private struct SkillsSettingsView: View {
             } header: {
                 Text("Local skills")
             } footer: {
-                Text("Skills are reusable instructions. Every model sees their names and descriptions, and can load one with the read_skill tool.")
+                Text("Use /skill followed by a name and task. Models can load enabled skills that allow automatic use.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }

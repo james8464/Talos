@@ -13,7 +13,7 @@ Several differences still affect a daily switch.
 | Reference workflow | Talos coverage |
 | --- | --- |
 | [Codex parallel worktrees](https://learn.chatgpt.com/docs/environments/git-worktrees) | `/implement-parallel` starts two or three editing tasks from committed HEAD. Each gets a worktree with file tools. Agent chats run concurrently in separate workspaces. Overlapping roots wait for the other run to finish. |
-| [Codex project instructions](https://developers.openai.com/codex/guides/agents-md) | Workspace overrides and nested guides on reads and listings. Discovery stops at the selected workspace. |
+| [Codex project instructions](https://developers.openai.com/codex/guides/agents-md) | Personal and workspace overrides plus nested guides on reads and listings. Discovery stops at the selected workspace. |
 | [Claude Code subagents](https://code.claude.com/docs/en/sub-agents) | Named read-only specialists with tool lists, instructions, cancellation, fan-out and personal model overrides. Editing tasks use the worktree workflow. |
 | [Claude Code checkpointing](https://code.claude.com/docs/en/checkpointing) | Conversation rewind and multi-file undo for up to ten tracked edit turns. Shell commands, external tools, and unsupported patches are outside the snapshot history. |
 
@@ -27,15 +27,15 @@ Several differences still affect a daily switch.
 | Reasoning effort | Only options reported or supported by the selected model |
 | Response speed | Fast / Balanced / Thorough output budgets |
 | Chat | Streaming, stop, per-message model labels, copy, retry, edit-and-resend |
-| Message queue | Send while streaming; queue strip, remove, clear, auto-consume |
+| Message queue | Edit, remove, clear and automatically send queued follow-ups. `/steer` redirects the same run before its next action. Interrupted corrections require manual delivery. |
 | Attachments | Bounded UTF-8 snapshots, file picker, file/image chips, inline image previews, native image blocks sent to vision models |
 | Projects | Project switcher, recent projects, project-scoped tasks |
 | File browser | Lazy project tree, text/image preview, open/reveal, new file |
-| Git review | Branch/status, changed files, colored diff, stage all, commit |
+| Git review | Branch/status, changed files, colored diff, stage all, commit and read-only model reviews scoped to tracked changes, staged changes, a base branch or a commit |
 | Git worktrees | Create, list, switch, merge, and clean up worktrees from a manager panel, `/worktree`, `/worktrees`, `/merge`, or Settings prefix; merges require a clean tree and roll back on conflict |
 | Documents | `create_document` for md, txt, html, csv, json, rtf, docx |
 | Shell | Sandboxed zsh commands under workspace root |
-| Files | Read with line ranges, write, list, search |
+| Files | Line ranges, UTF-8 byte continuations, write, Git-aware directory listing, text and semantic search, and previewed undo across multiple tracked turns |
 | Patches | Unified diff through `git apply` |
 | Computer use | Screenshot, frontmost app, windows, click, type, keys, scroll, activate app, open URL |
 | Browser CDP | `browser_cdp` talks to Chrome's DevTools Protocol for status, page read with selectors, navigation, JavaScript evaluation, click by selector/text, typing, and PNG screenshots; endpoint configurable, mutating actions approval-gated |
@@ -50,7 +50,7 @@ Several differences still affect a daily switch.
 | Context | Capability/model/override window, live usage meter, exact tokenizer counts for supported families |
 | Compaction | Automatic threshold + `/compact`, same-model summarization |
 | Usage | Reported provider tokens, exact cl100k/o200k BPE fallback for supported OpenAI/OpenCode GPT families, character estimate elsewhere, 12-week heatmap, per-model totals |
-| Slash commands | `/plan`, `/agent`, `/chat`, `/goal`, `/goal-run`, `/new`, `/clear`, `/compact`, `/stop`, `/retry`, `/rewind`, `/undo-turn`, `/undo-edit`, `/undo-patch`, `/fork`, `/archive`, `/rename`, `/model`, `/queue`, `/context`, `/status`, `/usage`, `/cost`, `/diff`, `/review`, `/security-review`, `/export`, `/doctor`, `/init`, `/instructions`, `/memory`, `/resume`, `/permissions`, `/config`, `/providers`, `/models`, `/skills`, `/plugins`, `/profiles`, `/policy`, `/hooks`, `/mcp`, `/remote`, `/browser`, `/worktree`, `/worktrees`, `/merge`, `/agents`, `/subagent`, `/fanout`, `/implement-parallel`, `/todos`, `/help` |
+| Slash commands | `/plan`, `/agent`, `/chat`, `/goal`, `/goal-run`, `/new`, `/clear`, `/compact`, `/stop`, `/retry`, `/rewind`, `/undo-turn`, `/undo-edit`, `/undo-patch`, `/fork`, `/branch`, `/archive`, `/rename`, `/model`, `/queue`, `/steer`, `/context`, `/status`, `/usage`, `/cost`, `/diff`, `/review`, `/code-review`, `/security-review`, `/export`, `/doctor`, `/init`, `/instructions`, `/memory`, `/resume`, `/permissions`, `/config`, `/providers`, `/models`, `/skills`, `/skill`, `/plugins`, `/profiles`, `/policy`, `/hooks`, `/mcp`, `/remote`, `/browser`, `/worktree`, `/worktrees`, `/merge`, `/agents`, `/subagent`, `/fanout`, `/implement-parallel`, `/todos`, `/help` |
 | Subagents | `subagent` tool and `/subagent` run a read-only child task in a fresh context and return a report with tool trace; read-only enforcement blocks writes and shell |
 | Nested subagents | Children can delegate again while under an explicit depth limit of 2 (parent → child → grandchild); deeper calls are blocked, every level keeps its own read-only context, and nested delegation is only advertised while allowed |
 | Fan-out | `fanout` tool and `/fanout` run multiple isolated read-only tasks concurrently with a configurable cap, up to 32 tasks, independent failures, and one bounded report per task |
@@ -58,7 +58,7 @@ Several differences still affect a daily switch.
 | Hooks | Typed `session_start`, `session_end`, `user_prompt_submit`, `pre_tool_use`, and `post_tool_use` hooks with JSON/env payloads, tool matchers, block decisions, additional context, timeouts, activity log, and per-hook trust confirmation |
 | Profiles | Named profiles switch provider, model, reasoning, sandbox, approval, network, speed, and tool toggles; persisted with the active profile shown in status |
 | Managed policy | Loads MDM/managed preferences (AnyUser/CurrentHost), an Ed25519-signed envelope, or a local policy; managed preferences override the file field by field and accept wrapped or flat keys; locks provider, model, reasoning, sandbox, approval, network, tool toggles, hook list, and MCP server list; read-only Policy pane with source, signature status, and locked values |
-| Skills | `SKILL.md` discovery, enable/disable, prompt exposure, `read_skill` |
+| Skills | Personal, plugin and workspace `SKILL.md`, project `.claude/commands/*.md`, manual `/skill` invocation, literal `$ARGUMENTS`, independent user/model visibility and `read_skill` |
 | Plugins | Local `plugin.json` bundles; skills are verified, declared stdio MCP servers are supported experimentally |
 | Plugin marketplace | Local JSON catalogs plus signed remote catalogs over HTTPS/localhost; Ed25519 envelope verification, SHA-256 zip downloads, plugin dependency resolution with cycle/missing checks, install/update/remove, numeric version ordering, a persisted installed registry, safe plugin IDs, and dependency-aware uninstall guards |
 | MCP | Real stdio and Streamable HTTP MCP client: initialize, tools/list, tools/call, resources/list, resources/templates/list, resources/read, enable/disable, elicitation forms, OAuth discovery + dynamic registration + PKCE + refresh |
@@ -78,8 +78,9 @@ Several differences still affect a daily switch.
 
 | Area | Current scope |
 | --- | --- |
-| Function calling | Native file schemas on supported endpoints. Recent file results can be paired with calls on Ollama, OpenAI Chat and Anthropic. Text fallback for unsupported formats and older history. Other actions use fenced JSON. |
+| Function calling | Native file, question and plan schemas on supported endpoints. Recent results can be paired with calls on Ollama, OpenAI Chat and Anthropic. Text fallback for unsupported formats and older history. Other actions use fenced JSON. |
 | MCP | stdio and Streamable HTTP; elicitation, OAuth, sampling, standalone resource browsing, and tool-linked MCP apps are implemented; app launch remains tool-linked |
+| Project imports | Scalar command metadata and simple inherited-model, read-only Markdown specialists. Arbitrary YAML, scripts and full agent configuration are unsupported. |
 | Plugins | Local skill bundles and signed remote catalogs with installation UI. Plugin MCP is experimental. |
 | OpenCode Go | all advertised models with a chat-completions, Responses, or Anthropic Messages endpoint are routed; other transports are filtered out |
 | Computer use | Native CGEvent/AppKit actions, accessibility/OCR, optional Chrome CDP and a context-saving extension. Desktop control depends on macOS grants. |

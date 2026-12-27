@@ -13,19 +13,36 @@ enum ProjectInstructions {
         var prompt: String { "Project instructions from \(source.path):\n\(text)" }
     }
 
-    static func load(in workspace: URL) -> String? {
-        guide(in: workspace)?.prompt
+    private static var supportDirectory: URL? {
+        FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+    }
+
+    static func load(in workspace: URL, support: URL? = supportDirectory) -> String? {
+        let prompts = guides(in: workspace, support: support).map(\.prompt)
+        guard !prompts.isEmpty else { return nil }
+        return prompts.joined(separator: "\n\nThe following workspace instructions take precedence within this project.\n")
     }
 
     static func source(in workspace: URL) -> URL? {
-        guide(in: workspace)?.source
+        sources(in: workspace).last
     }
 
-    private static func guide(in workspace: URL) -> Guide? {
-        if let local = first(in: workspace, names: names) { return local }
-        guard let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
-        else { return nil }
-        return first(in: support, names: ["Talos/AGENTS.md"])
+    static func sources(in workspace: URL, support: URL? = supportDirectory) -> [URL] {
+        guides(in: workspace, support: support).map(\.source)
+    }
+
+    /// Keep the original 30,000-character budget for the combined guide text.
+    /// Never walk above a selected folder to look for parent repositories.
+    private static func guides(in workspace: URL, support: URL?) -> [Guide] {
+        let local = first(in: workspace, names: names)
+        let remaining = 30_000 - (local?.text.count ?? 0)
+        guard remaining > 2, let support,
+              let personal = first(in: support, names: ["Talos/AGENTS.override.md", "Talos/AGENTS.md"]),
+              personal.text != local?.text else { return [local].compactMap { $0 } }
+        guard let local else { return [personal] }
+        let text = personal.text.count <= remaining ? personal.text
+            : String(personal.text.prefix(remaining - 2)) + "\n…"
+        return [Guide(source: personal.source, text: text), local]
     }
 
     /// The root guide is already in the prompt. Only include instructions for
@@ -37,10 +54,12 @@ enum ProjectInstructions {
         var components = Array(target.pathComponents.dropFirst(root.pathComponents.count))
         var remaining = 8_000
         var prompts = [String]()
+        var seen = Set<String>()
         // Prefer the closest instructions when clipping a deep tree.
         while !components.isEmpty && remaining > 0 {
             let prefix = components.joined(separator: "/") + "/"
-            if let guide = first(in: root, names: names.map({ prefix + $0 })) {
+            if let guide = first(in: root, names: names.map({ prefix + $0 })),
+               seen.insert(guide.text).inserted {
                 let prompt = guide.prompt
                 prompts.append(String(prompt.prefix(remaining)) + (prompt.count > remaining ? "\n…" : ""))
                 remaining -= prompt.count

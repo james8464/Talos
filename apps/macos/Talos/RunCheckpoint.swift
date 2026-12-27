@@ -5,11 +5,12 @@ import TalosToolParser
 /// A recovery marker, never an instruction to replay a side effect.
 struct RunCheckpoint: Codable, Equatable {
     enum PauseReason: String, Codable {
-        case planRestriction, questionSkipped, hookBlocked
+        case planRestriction, questionSkipped, hookBlocked, correctionChanged
         case unchangedReads, destinationChanged, goalUnverified, goalRoundLimit, toolStepLimit, repeatedFailure, approvalDenied, unverifiedAction, missingFileAction
 
         var message: String {
             switch self {
+            case .correctionChanged: return String(localized: "Correction changed during a hook. Check the queue before continuing.")
             case .planRestriction: return String(localized: "Plan mode blocked an action. Switch to Agent to make changes.")
             case .questionSkipped: return String(localized: "Question skipped. Send more details when you’re ready.")
             case .hookBlocked: return String(localized: "A hook stopped the run after the last action.")
@@ -84,6 +85,12 @@ struct RunCheckpoint: Codable, Equatable {
         if call.name == "verification" { requestedVerification = true }
         if evidence == nil { evidence = RunEvidence() }
         evidence?.record(call, status: status, workspace: workspace, allowImages: allowImages)
+    }
+
+    mutating func beginCorrection() {
+        lastToolStatus = nil
+        requestedVerification = nil
+        evidence?.requireNewObservation()
     }
 
     var verificationGap: String? {
@@ -170,6 +177,12 @@ struct RunEvidence: Codable, Equatable {
     private(set) var successes = 0
     private(set) var failures = 0
     private(set) var observations = 0
+
+    // Earlier changes still need verification after a change of direction,
+    // but old observations cannot establish that the new request succeeded.
+    mutating func requireNewObservation() {
+        observations = 0
+    }
 
     mutating func record(_ call: ToolCall, status: ToolStatus, workspace: URL? = nil, allowImages: Bool = true) {
         guard !Self.bookkeeping.contains(call.name) else { return }
@@ -348,7 +361,9 @@ extension Session {
             checkpoint.evidence = nil
         }
         if uncertainTool != nil { checkpoint.lastToolStatus = .failed }
-        checkpoint.resumeAfterRelaunch = checkpoint.goalModel != nil && checkpoint.status == .running && checkpoint.pendingTool == nil && checkpoint.remainingRounds > 0
+        checkpoint.resumeAfterRelaunch = checkpoint.goalModel != nil && checkpoint.status == .running
+            && checkpoint.pendingTool == nil && checkpoint.remainingRounds > 0
+            && !queue.contains { $0.steeringRunID == checkpoint.id }
         checkpoint.transition(to: .interrupted, tool: uncertainTool)
         runCheckpoint = checkpoint
         for index in messages.indices where messages[index].isStreaming {

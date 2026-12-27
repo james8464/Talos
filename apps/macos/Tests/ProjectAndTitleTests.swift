@@ -147,3 +147,127 @@ final class ProjectAndTitleTests: XCTestCase {
         XCTAssertEqual(restored.projects.first(where: { $0.id == first.id })?.name, "Client application")
     }
 }
+
+extension ProjectAndTitleTests {
+    func testPersonalAndWorkspaceGuidesAreOrderedBoundedAndDistinct() throws {
+        let fixture = try TestWorkspace()
+        defer { fixture.remove() }
+        let support = fixture.root.appendingPathComponent("support")
+        let workspace = fixture.root.appendingPathComponent("project")
+        try fixture.write("AGENTS.md", "outside selected project")
+        try fixture.write("support/Talos/AGENTS.md", "fallback")
+        try fixture.write("support/Talos/AGENTS.override.md", "personal override")
+        try fixture.write("project/AGENTS.md", "project rule")
+        let prompt = try XCTUnwrap(ProjectInstructions.load(in: workspace, support: support))
+        XCTAssertTrue(prompt.contains("personal override"))
+        XCTAssertTrue(prompt.hasSuffix("project rule"))
+        XCTAssertFalse(prompt.contains("fallback"))
+        XCTAssertFalse(prompt.contains("outside selected project"))
+        XCTAssertEqual(ProjectInstructions.sources(in: workspace, support: support).map(\.lastPathComponent),
+                       ["AGENTS.override.md", "AGENTS.md"])
+        try fixture.write("project/AGENTS.md", "personal override")
+        XCTAssertEqual(ProjectInstructions.sources(in: workspace, support: support).map(\.lastPathComponent), ["AGENTS.md"])
+        try fixture.write("project/AGENTS.md", String(repeating: "a", count: 30_000))
+        XCTAssertFalse(try XCTUnwrap(ProjectInstructions.load(in: workspace, support: support)).contains("personal override"))
+        try fixture.write("project/source/AGENTS.md", "shared guide")
+        try fixture.write("project/source/core/AGENTS.md", "shared guide")
+        let nested = ProjectInstructions.nested(in: workspace.appendingPathComponent("source/core"), workspace: workspace)
+        XCTAssertEqual(nested.components(separatedBy: "shared guide").count, 2)
+        XCTAssertTrue(nested.contains("source/core/AGENTS.md"))
+    }
+
+    @MainActor
+    func testSkillInvocationRespectsUserAndModelVisibilityAndLiteralArguments() throws {
+        let fixture = try TestWorkspace()
+        defer { fixture.remove() }
+        let suite = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let directory = fixture.root.appendingPathComponent("personal")
+        try fixture.write(".claude/commands/check.md", """
+        ---
+        name: 'Check Work'
+        description: >-
+          Review --- text
+          with: context
+        disable-model-invocation: true
+        ---
+        Check $ARGUMENTS then $ARGUMENTS
+        """.replacingOccurrences(of: "\n", with: "\r\n"))
+        try fixture.write(".claude/skills/details/SKILL.md", "---\nuser-invocable: false\n---\nDeep context")
+        try fixture.write(".agents/skills/prepare/SKILL.md", "Plan the changes")
+        try fixture.write(".agents/skills/prepare/agents/openai.yaml", "policy:\n  allow_implicit_invocation: false")
+        try fixture.write(".talos/skills/normal/SKILL.md", "Inspect the diff")
+        let store = SkillStore(directory: directory, defaults: defaults)
+        store.reload(workspace: fixture.root)
+        XCTAssertEqual(store.skills.count, 4)
+        XCTAssertEqual(Set(store.enabled.map(\.name)), ["normal", "details"])
+        let manual = try XCTUnwrap(store.skills.first { $0.name == "Check Work" })
+        XCTAssertEqual(manual.description, "Review --- text with: context")
+        XCTAssertNil(manual.read())
+        XCTAssertThrowsError(try Skill.resolve(manual.path, in: store.skills))
+        XCTAssertThrowsError(try store.invocation("details"))
+        XCTAssertThrowsError(try store.invocation("\"Check Work"))
+        let prompt = try store.invocation("\"check work\" $HOME !value")
+        XCTAssertTrue(prompt.hasSuffix("Check $HOME !value then $HOME !value"))
+        XCTAssertFalse(prompt.contains("disable-model-invocation"))
+        XCTAssertTrue(try store.invocation("prepare updates").contains("Plan the changes\n\nTask:\nupdates"))
+        XCTAssertThrowsError(try store.invocation("\"Check Work\" " + String(repeating: "x", count: 160_000)))
+        store.setEnabled(manual, false)
+        let restored = SkillStore(directory: directory, defaults: defaults)
+        restored.reload(workspace: fixture.root)
+        XCTAssertThrowsError(try restored.invocation("\"Check Work\""))
+    }
+
+    @MainActor
+    func testSkillAmbiguitySymlinkAndStaleControlHandling() throws {
+        let fixture = try TestWorkspace()
+        defer { fixture.remove() }
+        try fixture.write("personal/inspect/SKILL.md", "Personal")
+        try fixture.write("workspace/.agents/skills/Inspect/SKILL.md", "Project")
+        try fixture.write("workspace/.claude/commands/broken.md", "---\nmissing: closing delimiter")
+        try fixture.write("outside/private/SKILL.md", "Private")
+        let project = fixture.root.appendingPathComponent("workspace")
+        try FileManager.default.createSymbolicLink(at: project.appendingPathComponent(".claude/skills"),
+                                                   withDestinationURL: fixture.root.appendingPathComponent("outside"))
+        let personal = fixture.root.appendingPathComponent("personal")
+        let store = SkillStore(directory: personal)
+        store.reload(workspace: project, extraDirectories: [personal])
+        XCTAssertEqual(store.skills.count, 2)
+        XCTAssertThrowsError(try Skill.resolve("INSPECT", in: store.enabled))
+        XCTAssertThrowsError(try store.invocation("inspect"))
+        let skill = try XCTUnwrap(store.skills.first { $0.name == "Inspect" })
+        XCTAssertEqual(try Skill.resolve(skill.path, in: store.enabled).read(), "Project")
+        XCTAssertTrue(try store.invocation("\"\(skill.path)\"").hasSuffix("Project"))
+        try fixture.write("workspace/.agents/skills/Inspect/agents/openai.yaml", "policy:\n  allow_implicit_invocation: false")
+        XCTAssertNil(skill.read())
+        store.reload(workspace: project)
+        XCTAssertEqual(try Skill.resolve("inspect", in: store.enabled).read(), "Personal")
+    }
+
+    func testMarkdownSpecialistsRespectReadOnlyScopeAndRejectUnsupportedRoutes() throws {
+        let fixture = try TestWorkspace()
+        defer { fixture.remove() }
+        func write(_ name: String, _ fields: String) throws {
+            try fixture.write(".claude/agents/\(name).md",
+                              "---\nname: \(name)\ndescription: Inspect code\n\(fields)\n---\nReview changes")
+        }
+        try write("reviewer", "tools: Read, Grep\nmodel: inherit")
+        try write("editor", "tools: Read, Edit")
+        try write("remote", "model: other")
+        try write("hidden", "hooks:\n  Stop: []")
+        try write("inventory", "tools: Glob")
+        try FileManager.default.createSymbolicLink(at: fixture.root.appendingPathComponent(".claude/agents/alias.md"),
+                                                   withDestinationURL: fixture.root.appendingPathComponent(".claude/agents/reviewer.md"))
+        let catalog = SpecialistCatalog.load(in: fixture.root, userDirectory: nil)
+        let agent = try XCTUnwrap(catalog.resolve("reviewer"))
+        XCTAssertNil(agent.provider)
+        XCTAssertEqual(agent.instructions, "Review changes")
+        XCTAssertEqual(agent.tools, [.readFile, .searchFiles])
+        XCTAssertEqual(try catalog.resolve("inventory")?.tools, [.listFiles])
+        XCTAssertFalse(catalog.prompt.contains("Review changes"))
+        for id in ["editor", "remote", "hidden", "alias"] {
+            XCTAssertThrowsError(try catalog.resolve(id))
+        }
+    }
+}

@@ -108,10 +108,10 @@ final class AppModel: ObservableObject {
     }
 
     private func enabledSkills(for id: UUID) -> [Skill] {
-        if let run = runs[id] { return run.skills.filter { !skills.disabled.contains($0.path) } }
+        if let run = runs[id] { return run.skills.filter { $0.modelInvocable && !skills.disabled.contains($0.path) } }
         if currentProject?.path == workspaceURL(for: id).path { return skills.enabled }
         return skills.discover(workspace: workspaceURL(for: id), extraDirectories: plugins.enabledSkillDirectories)
-            .filter { !skills.disabled.contains($0.path) }
+            .filter { $0.modelInvocable && !skills.disabled.contains($0.path) }
     }
 
     private func launch(_ sessionID: UUID, _ runID: UUID,
@@ -131,9 +131,12 @@ final class AppModel: ObservableObject {
             await operation(self)
             if self.runs[sessionID]?.id == runID { self.runs[sessionID] = nil }
         }
+        let advertisesLocalTools = localMetadata?.choice == choice && localMetadata?.endpoint == settings.localURL
+            && localMetadata?.info.capabilities.contains("tools") == true
         runs[sessionID] = ActiveChatRun(id: runID, workspace: workspace,
                                         skills: enabledSkills(for: sessionID), choice: choice,
-                                        generation: generation, budget: budget, task: task)
+                                        generation: generation, advertisesLocalTools: advertisesLocalTools,
+                                        budget: budget, task: task)
     }
     @Published var error: String?
     @Published var search = ""
@@ -151,7 +154,7 @@ final class AppModel: ObservableObject {
         return LocalAgentNotice.resolve(choice: choice, chatOnly: selected?.chatOnly ?? true,
                                         info: matching ? localMetadata?.info : nil)
     }
-    private var undoPreview: (session: UUID, history: EditHistory)?
+    private var undoPreview: (session: UUID, history: EditHistory, count: Int)?
     @Published private(set) var pendingApproval: ApprovalRequest?
     @Published private(set) var pendingQuestion: AgentQuestion?
     private var questionContinuation: CheckedContinuation<String?, Never>?
@@ -1818,6 +1821,38 @@ final class AppModel: ObservableObject {
             let command = parts[0].lowercased()
             let body = parts.count > 1 ? String(parts[1]).trimmingCharacters(in: .whitespacesAndNewlines) : ""
             if command == "/queue", !body.isEmpty { return .handled(enqueue(body, attachments: attachments)) }
+            if command == "/steer" {
+                guard !body.isEmpty, attachments.isEmpty else {
+                    error = "Use /steer followed by a text instruction without attachments."
+                    return .handled(false)
+                }
+                guard let session = selected, let run = runs[session.id], run.choice == choice,
+                      let active = session.runCheckpoint, active.id == run.id,
+                      active.status == .running || active.status == .executingTool,
+                      active.goalDestination != nil, active.goalDestination == destination(for: session.id, choice: choice) else {
+                    error = "Steering requires a running conversation with no pending question or approval."
+                    return .handled(false)
+                }
+                guard !session.queue.contains(where: { $0.steeringRunID == run.id }) else {
+                    error = "Edit or remove the pending correction before adding another."
+                    return .handled(false)
+                }
+                return .handled(enqueue(body, steeringRunID: run.id))
+            }
+            if command == "/skill" {
+                guard let id = selectedID, available(id) else {
+                    error = "Finish the current run before invoking a skill."
+                    return .handled(false)
+                }
+                activateProject(for: id)
+                reloadSkills()
+                do {
+                    return .prompt(try skills.invocation(body), id, false)
+                } catch {
+                    self.error = error.localizedDescription
+                    return .handled(false)
+                }
+            }
             let modes: [String: ConversationMode] = ["/plan": .plan, "/agent": .agent, "/chat": .chat]
             let goal = command == "/goal" || command == "/goal-run"
             if let mode = modes[command] {
@@ -1842,7 +1877,7 @@ final class AppModel: ObservableObject {
     }
 
     @discardableResult
-    func enqueue(_ text: String, attachments: [String] = []) -> Bool {
+    func enqueue(_ text: String, attachments: [String] = [], steeringRunID: UUID? = nil) -> Bool {
         guard let id = selectedID, let index = sessions.firstIndex(where: { $0.id == id }) else { return false }
         var candidate = sessions[index]
         var item = QueuedPrompt(text: text, attachments: attachments,
@@ -1850,7 +1885,12 @@ final class AppModel: ObservableObject {
         item.destination = destination(for: id, choice: choice)
         item.attachmentText = TextAttachments.capture(attachments)
         if !attachments.isEmpty { item.mediaFingerprints = ImageLoader.fingerprints(attachments) }
-        candidate.queue.append(item)
+        if let steeringRunID {
+            item.steeringRunID = steeringRunID
+            candidate.queue.insert(item, at: 0)
+        } else {
+            candidate.queue.append(item)
+        }
         candidate.updatedAt = Date()
         return commitSession(candidate, at: index)
     }
@@ -2048,7 +2088,7 @@ final class AppModel: ObservableObject {
         case "/rewind":
             rewindLastTurn()
         case "/undo-turn", "/undo":
-            undoEditedTurn(confirmed: remainder == "confirm")
+            undoEditedTurn(remainder)
         case "/undo-patch":
             undoLatestPatch(confirmed: remainder == "confirm")
         case "/undo-edit":
@@ -2097,11 +2137,14 @@ final class AppModel: ObservableObject {
                 }.joined(separator: "\n"))
             }
         case "/skills":
-            if skills.skills.isEmpty {
+            activateProject(for: selectedID)
+            reloadSkills()
+            let visible = skills.skills.filter { $0.userInvocable && !skills.disabled.contains($0.path) }
+            if visible.isEmpty {
                 appendCommandMessage("No skills found. Add a folder with SKILL.md under \(skills.directory.path).")
             } else {
-                appendCommandMessage("Skills:\n" + skills.skills.map {
-                    "- \($0.name)\($0.description.isEmpty ? "" : ": \($0.description)")"
+                appendCommandMessage("Use /skill <name> [task]. Quote names containing spaces.\n" + visible.map {
+                    "- \($0.name)\($0.modelInvocable ? "" : " (manual)")\($0.description.isEmpty ? "" : ": \($0.description)")"
                 }.joined(separator: "\n"))
             }
         case "/usage":
@@ -2237,6 +2280,10 @@ final class AppModel: ObservableObject {
     }
 
     private func reviewChanges(focus: ReviewFocus, selection: String) {
+        guard settings.enableFileEdits else {
+            error = "Git review requires File reads and edits in Settings."
+            return
+        }
         guard let id = selectedID, available(id), let expected = destination(for: id, choice: choice),
               let session = selected, !session.chatOnly else {
             error = "Open the project in an idle Agent or Plan session to review changes."
@@ -2251,6 +2298,9 @@ final class AppModel: ObservableObject {
         launch(id, runID) { model in
             @MainActor func checkDestination() throws {
                 try Task.checkCancellation()
+                guard model.settings.enableFileEdits else {
+                    throw ToolError.message("Git review requires File reads and edits in Settings.")
+                }
                 guard model.runs[id]?.id == runID, model.choices.contains(target),
                       model.managedPolicy?.allows(choice: target) != false,
                       model.destination(for: id, choice: target) == expected,
@@ -2309,7 +2359,15 @@ final class AppModel: ObservableObject {
         }
     }
 
-    private func undoEditedTurn(confirmed: Bool) {
+    private func undoEditedTurn(_ arguments: String) {
+        var fields = arguments.split(whereSeparator: \.isWhitespace)
+        let confirmed = fields.last == "confirm"
+        if confirmed { fields.removeLast() }
+        guard fields.count <= 1, let count = Int(fields.first ?? "1"), count > 0 else {
+            undoPreview = nil
+            appendCommandMessage("Usage: /undo-turn [count] [confirm]")
+            return
+        }
         guard let id = selectedID, available(id), !submitting, settings.enableFileEdits,
               settings.sandboxMode != .readOnly, let index = sessions.firstIndex(where: { $0.id == id }),
               sessions[index].mode == .agent, !sessions[index].editHistory.latestPaths.isEmpty else {
@@ -2317,16 +2375,25 @@ final class AppModel: ObservableObject {
             return
         }
         let history = sessions[index].editHistory
-        let paths = history.latestPaths.joined(separator: "\n")
-        guard confirmed, undoPreview?.session == id, undoPreview?.history == history else {
-            undoPreview = (id, history)
-            appendCommandMessage("Restore prior contents and remove files created by this turn? Only native writes and text patches are tracked. Shell changes and chat history remain. Run /undo-turn confirm to restore these paths.\n\n" + paths)
+        let paths: String
+        do {
+            paths = try history.previewUndo(turns: count).joined(separator: "\n")
+        } catch {
+            undoPreview = nil
+            appendCommandMessage(error.localizedDescription, in: id)
+            return
+        }
+        guard confirmed, undoPreview?.session == id, undoPreview?.history == history,
+              undoPreview?.count == count else {
+            undoPreview = (id, history, count)
+            let confirmation = count == 1 ? "/undo-turn confirm" : "/undo-turn \(count) confirm"
+            appendCommandMessage("Restore \(count) tracked edit turn(s)? Files created by those edits may be removed. Shell changes and chat history remain. Run \(confirmation) to restore these paths.\n\n" + paths)
             return
         }
         undoPreview = nil
         do {
             var restored = history
-            try restored.undo(in: workspaceURL(for: id))
+            try restored.undo(in: workspaceURL(for: id), turns: count)
             sessions[index].discardEditCheckpoints()
             sessions[index].editHistory = restored
             appendCommandMessage("Restored native file edits.\n\n" + paths, in: id)
@@ -2470,12 +2537,14 @@ final class AppModel: ObservableObject {
     }
 
     private func showProjectMemory() {
-        guard let target = ProjectInstructions.source(in: projectURL) else {
+        let sources = ProjectInstructions.sources(in: workspaceURL(for: selectedID))
+        guard let target = sources.last else {
             appendCommandMessage("No project instructions found. Run /init to create AGENTS.md.")
             return
         }
         NSWorkspace.shared.open(target)
-        appendCommandMessage("Opened \(target.path). Talos includes this file in the system prompt.")
+        appendCommandMessage("Opened \(target.path). Project instructions in order of increasing priority:\n" +
+                             sources.map(\.path).joined(separator: "\n"))
     }
 
     private func initializeAgentsFile() {
@@ -2715,6 +2784,51 @@ final class AppModel: ObservableObject {
         }
     }
 
+    // Keep the correction recoverable until the prompt hooks finish and the new
+    // user turn and queue removal can be persisted in a single write.
+    private func applySteering(_ item: QueuedPrompt, sessionID: UUID, runID: UUID, target: ModelChoice) async -> Bool {
+        let summary = await runHooks(.userPromptSubmit, sessionID: sessionID)
+        guard !Task.isCancelled, runs[sessionID]?.id == runID,
+              let index = sessions.firstIndex(where: { $0.id == sessionID }),
+              sessions[index].runCheckpoint?.id == runID else { return false }
+        if summary.blocked {
+            error = summary.reason ?? "Blocked by a hook."
+            checkpointRun(sessionID, status: .paused, pauseReason: .hookBlocked)
+            return false
+        }
+        var candidate = sessions[index]
+        guard candidate.queue.first == item else {
+            // Hooks may have side effects. Do not rerun them automatically for
+            // text the user replaced or removed while the hook was running.
+            checkpointRun(sessionID, status: .paused, pauseReason: .correctionChanged)
+            return false
+        }
+        guard item.steeringRunID == runID, item.destination != nil,
+              item.provider == target.provider.rawValue, item.model == target.id,
+              item.destination == candidate.runCheckpoint?.goalDestination,
+              item.destination == destination(for: sessionID, choice: target) else {
+            checkpointRun(sessionID, status: .paused, pauseReason: .destinationChanged)
+            return false
+        }
+        var prompt = item.text
+        if !summary.contexts.isEmpty {
+            prompt += "\n\nHook context:\n" + summary.contexts.joined(separator: "\n")
+        }
+        candidate.queue.removeFirst()
+        candidate.messages.append(ChatMessage(role: .user, text: prompt, parentID: candidate.messages.last?.id))
+        candidate.updatedAt = Date()
+        candidate.runCheckpoint?.transition(to: .running)
+        candidate.runCheckpoint?.beginCorrection()
+        if let anchor = candidate.compactionAnchor {
+            candidate.compactionAnchor = String((anchor + "\nCorrection: " + item.text).suffix(8_000))
+        }
+        guard commitSession(candidate, at: index) else {
+            sessions[index].runCheckpoint?.transition(to: .paused, detail: error)
+            return false
+        }
+        return true
+    }
+
     private func runLoop(sessionID: UUID, choice runChoice: ModelChoice, runID: UUID, retryOf: UUID? = nil) async {
         var pendingAssistantRetryOf = retryOf
         var runFailed = false
@@ -2757,6 +2871,7 @@ final class AppModel: ObservableObject {
         let remaining = goalMode
             ? (checkpoint?.remainingRounds ?? 0)
             : settings.maxToolSteps
+        var stepsBeforePrompt = checkpoint?.completedSteps ?? 0
         var retriedEmptyReply = false
         var requestedFileRead = false
         var requestedCorrection = false
@@ -2773,8 +2888,24 @@ final class AppModel: ObservableObject {
             }
             return true
         }
+        func steering() -> QueuedPrompt? {
+            guard let item = sessions.first(where: { $0.id == sessionID })?.queue.first,
+                  item.steeringRunID == runID else { return nil }
+            return item
+        }
         for round in 0..<remaining {
             guard destinationIsCurrent() else { return }
+            if let correction = steering() {
+                guard await applySteering(correction, sessionID: sessionID, runID: runID, target: runChoice),
+                      destinationIsCurrent() else { return }
+                stepsBeforePrompt = sessions.first(where: { $0.id == sessionID })?.runCheckpoint?.completedSteps ?? 0
+                requestedCorrection = false
+                requestedFileRead = false
+                retriedEmptyReply = false
+                failures = ToolFailureTracker()
+                reads = UnchangedReadTracker()
+                pendingAssistantRetryOf = nil
+            }
             if Task.isCancelled { return }
             guard var index = sessions.firstIndex(where: { $0.id == sessionID }) else { return }
 
@@ -2794,6 +2925,7 @@ final class AppModel: ObservableObject {
             }
 
             guard destinationIsCurrent() else { return }
+            if steering() != nil { continue }
             if goalMode {
                 sessions[index].runCheckpoint?.goalRounds = (sessions[index].runCheckpoint?.goalRounds ?? 0) + 1
                 guard checkpointRun(sessionID, status: .running) else { return }
@@ -2830,6 +2962,10 @@ final class AppModel: ObservableObject {
                       current.runCheckpoint?.permitsReply(for: runID) == true else { return }
                 finishMessage(sessionID, assistantID)
                 guard destinationIsCurrent() else { return }
+                if steering() != nil {
+                    setMessageText(sessionID, assistantID, String(localized: "Response superseded by your correction."))
+                    continue
+                }
                 let parsed = ToolParser.extractAll(from: raw, toolsEnabled: toolsEnabled)
                 setMessageText(sessionID, assistantID, parsed.cleaned)
                 let feedback = parsed.calls.count > 1 && parsed.calls.contains(where: { $0.name == "ask_user" })
@@ -2840,14 +2976,14 @@ final class AppModel: ObservableObject {
                         // Retry only a truly empty local completion. Never replay a call or
                         // repeat a turn after a tool has already run.
                         if runChoice.provider == .local, raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-                           !retriedEmptyReply, round + 1 < remaining, current.runCheckpoint?.completedSteps == 0 {
+                           !retriedEmptyReply, round + 1 < remaining, current.runCheckpoint?.completedSteps == stepsBeforePrompt {
                             retriedEmptyReply = true
                             continue
                         }
                         throw ToolError.message("The provider ended the turn without a reply.")
                     }
                     if runChoice.provider == .local, toolsEnabled, settings.enableFileEdits,
-                       current.runCheckpoint?.completedSteps == 0,
+                       current.runCheckpoint?.completedSteps == stepsBeforePrompt,
                        requestedFileRead || GoalRunReply.missingFileAction(
                            request: history.last(where: { $0.role == .user })?.text ?? "", reply: parsed.cleaned
                        ) {
@@ -2921,11 +3057,13 @@ final class AppModel: ObservableObject {
                 }
                 for (offset, call) in parsed.calls.enumerated() {
                     guard !Task.isCancelled, destinationIsCurrent() else { return }
+                    if steering() != nil { break }
                     let mcpTarget = MCPCallTarget(call.name, in: catalog, revision: catalogRevision)
                     var pre = HookSummary()
                     if !hooks.matching(event: .preToolUse, toolName: call.name).isEmpty {
                         guard checkpointRun(sessionID, status: .executingTool, tool: "pre-tool hook for " + call.name) else { return }
                         pre = await runHooks(.preToolUse, tool: call, sessionID: sessionID)
+                        if steering() != nil { break }
                     }
                     guard !Task.isCancelled, destinationIsCurrent() else { return }
                     if pre.blocked {
@@ -3166,13 +3304,13 @@ final class AppModel: ObservableObject {
             }
         guard var generation = runs[sessionID]?.generation else { throw CancellationError() }
         generation.maxTokens = budget.output
-        if let session = sessions.first(where: { $0.id == sessionID }), !session.chatOnly, settings.enableFileEdits {
-            let advertised = localMetadata?.choice == choice && localMetadata?.endpoint == settings.localURL
-                && localMetadata?.info.capabilities.contains("tools") == true
-            let native = choice.provider == .local ? advertised :
+        if let session = sessions.first(where: { $0.id == sessionID }), !session.chatOnly {
+            let native = choice.provider == .local ? runs[sessionID]?.advertisesLocalTools == true :
                 choice.provider != .openCode && providerEndpoint(for: choice) == choice.provider.defaultBaseURL
             if native {
-                generation.fileTools = session.mode == .plan || settings.sandboxMode == .readOnly ? .readOnly : .readWrite
+                let files: NativeFileTools = !settings.enableFileEdits ? .disabled
+                    : (session.mode == .plan || settings.sandboxMode == .readOnly ? .readOnly : .readWrite)
+                generation.fileTools = files.interactive(enablePlan: settings.enablePlan)
             }
         }
         let turns = try budget.request([system] + normalized,
@@ -3286,7 +3424,7 @@ final class AppModel: ObservableObject {
                 stream = OpenAIResponsesClient(
                     baseURL: endpoint,
                     apiKey: settings.key(for: .openCode) ?? "",
-                    session: openCodeSessionID
+                    openCodeSession: openCodeSessionID
                 ).stream(model: choice.id, messages: chatTurns, settings: generation)
             case "messages":
                 stream = AnthropicClient(
@@ -3959,27 +4097,9 @@ final class AppModel: ObservableObject {
 
     private func updatePlan(_ call: ToolCall, sessionID: UUID) -> ToolResult {
         guard settings.enablePlan else { return .fail("Plan updates are disabled in Settings.") }
-        guard let rawSteps = call.array("steps") else {
-            return .fail("update_plan requires a steps array.")
+        guard call.arguments.count == 1, let steps = PlanStep.replacement(call.arguments["steps"]?.anyValue) else {
+            return .fail("Plan unchanged. Supply a nonempty steps array with a title and optional pending, in_progress or completed status for each step.")
         }
-        var steps: [PlanStep] = []
-        for raw in rawSteps {
-            guard let object = raw.object, let title = object["title"]?.string, !title.isEmpty else {
-                continue
-            }
-            let rawStatus = object["status"]?.string ?? "pending"
-            let status: PlanStatus
-            switch rawStatus.lowercased() {
-            case "in_progress", "in-progress", "active":
-                status = .inProgress
-            case "completed", "done":
-                status = .completed
-            default:
-                status = .pending
-            }
-            steps.append(PlanStep(title: title, status: status))
-        }
-        guard !steps.isEmpty else { return .fail("No valid plan steps were provided.") }
         if let index = sessions.firstIndex(where: { $0.id == sessionID }) {
             sessions[index].plan = steps
             sessions[index].updatedAt = Date()
