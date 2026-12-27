@@ -91,6 +91,33 @@ struct LiveAgent {
             }
         }
         try await wait { model.choices.contains(model.choice) && model.localAgentNotice != .unknown }
+        if mode == "review" {
+            let file = workspace.appendingPathComponent("Counter.swift")
+            let code = "// increment must add one\nfunc increment(_ x: Int) -> Int { x - 1 }\n"
+            try code.write(to: file, atomically: true, encoding: .utf8)
+            for args in [["init", "--quiet", "--template="], ["add", "--", "Counter.swift"]] {
+                let git = Process()
+                git.executableURL = URL(fileURLWithPath: "/usr/bin/git")
+                git.arguments = args
+                git.environment = ["HOME": home.path, "PATH": "/usr/bin:/bin", "GIT_CONFIG_NOSYSTEM": "1"]
+                git.currentDirectoryURL = workspace
+                try git.run()
+                git.waitUntilExit()
+                guard git.terminationStatus == 0 else { throw Failure("Review fixture setup failed") }
+            }
+            guard model.submit("/review --staged"), model.hasActiveRuns else {
+                throw Failure("The review did not start")
+            }
+            try await wait { !model.hasActiveRuns }
+            guard let message = model.selected?.messages.last, message.text.hasPrefix("Review · Staged changes"),
+                  message.text.contains("increment"),
+                  ["subtract", "decrement", "minus", "x - 1", "x-1"].contains(where: message.text.lowercased().contains),
+                  !approvedWrite, try String(contentsOf: file, encoding: .utf8) == code else {
+                throw Failure("Expected a review identifying the incorrect increment without editing")
+            }
+            print("PASS live Ollama \(name) staged Git review identified the incorrect increment")
+            return
+        }
         let readTask = """
         Read sample.txt from the workspace and return its six digits. First reply with exactly this tool call. The app will run it.
         ```tool

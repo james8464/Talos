@@ -55,7 +55,73 @@ struct GitWorktreeInfo: Identifiable, Hashable, Sendable {
     var isMain: Bool { isCurrent }
 }
 
+enum GitReviewScope: Equatable, Sendable {
+    case working, staged, base(String), commit(String)
+
+    init(_ text: String) throws {
+        let parts = text.split(whereSeparator: \.isWhitespace).map(String.init)
+        switch parts {
+        case [], ["--working"]: self = .working
+        case ["--staged"]: self = .staged
+        default:
+            guard parts.count == 2, ["--base", "--commit"].contains(parts[0]),
+                  parts[1].utf8.count <= 255, !parts[1].contains(".."),
+                  parts[1].range(of: #"^[a-zA-Z0-9_][a-zA-Z0-9_./-]*$"#, options: .regularExpression) != nil else {
+                throw GitError.message("Usage: /review [--working | --staged | --base branch | --commit revision]")
+            }
+            self = parts[0] == "--base" ? .base(parts[1]) : .commit(parts[1])
+        }
+    }
+
+    var title: String {
+        switch self {
+        case .working: return "Tracked working tree changes"
+        case .staged: return "Staged changes"
+        case .base(let base): return "Committed changes since branching from \(base)"
+        case .commit(let revision): return "Commit \(revision)"
+        }
+    }
+}
+
 enum GitService {
+    /// Read a bounded diff scoped to the selected folder. Never run an
+    /// external diff program or a repository-defined text conversion filter.
+    static func reviewDiff(in root: URL, scope: GitReviewScope) async throws -> String {
+        func git(_ args: [String]) async throws -> String {
+            try Task.checkCancellation()
+            let result = await ToolRunner.runProcessDirect("/usr/bin/git", ["--literal-pathspecs"] + args,
+                                                           directory: root, timeout: 30)
+            try Task.checkCancellation()
+            guard result.code == 0, !result.timedOut else {
+                throw GitError.message("Git could not read this comparison. Check the project and revision.")
+            }
+            return result.text
+        }
+        let flags = ["--no-color", "--no-ext-diff", "--no-textconv", "--relative"]
+        let selection = ["--", "."]
+        switch scope {
+        case .working:
+            // Also works on an unborn branch, where diff HEAD would fail.
+            let staged = try await git(["diff", "--cached"] + flags + selection)
+            let working = try await git(["diff"] + flags + selection)
+            return [("Staged", staged), ("Unstaged", working)].compactMap { label, diff in
+                diff.isEmpty ? nil : label + "\n" + diff
+            }.joined(separator: "\n")
+        case .staged:
+            return try await git(["diff", "--cached"] + flags + selection)
+        case .base(let ref), .commit(let ref):
+            let hash = try await git(["rev-parse", "--verify", "--end-of-options", ref + "^{commit}"])
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            guard hash.range(of: "^(?:[0-9a-f]{40}|[0-9a-f]{64})$", options: .regularExpression) != nil else {
+                throw GitError.message("The Git comparison must identify a single commit.")
+            }
+            if case .base = scope {
+                return try await git(["diff"] + flags + [hash + "...HEAD"] + selection)
+            }
+            return try await git(["show", "--format=", "--diff-merges=first-parent"] + flags + [hash] + selection)
+        }
+    }
+
     static func originRemote(in root: URL) async -> String? {
         let result = await run(["remote", "get-url", "origin"], in: root)
         return result.code == 0 ? result.text.trimmingCharacters(in: .whitespacesAndNewlines) : nil
@@ -267,8 +333,8 @@ enum GitService {
 
     static func diff(in root: URL, path: String? = nil) async -> String {
         let selection = path.map { ["--", $0] } ?? []
-        let arguments = ["--literal-pathspecs", "diff", "--no-ext-diff"] + selection
-        let argumentsStaged = ["--literal-pathspecs", "diff", "--cached", "--no-ext-diff"] + selection
+        let arguments = ["--literal-pathspecs", "diff", "--no-ext-diff", "--no-textconv", "--relative"] + selection
+        let argumentsStaged = ["--literal-pathspecs", "diff", "--cached", "--no-ext-diff", "--no-textconv", "--relative"] + selection
         async let staged = ToolRunner.runProcessDirect("/usr/bin/git", argumentsStaged, directory: root, timeout: 30)
         async let unstaged = ToolRunner.runProcessDirect("/usr/bin/git", arguments, directory: root, timeout: 30)
         let combined = await [staged.text, unstaged.text]

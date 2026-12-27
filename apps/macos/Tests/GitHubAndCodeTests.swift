@@ -1,6 +1,43 @@
 import XCTest
 
 final class GitHubAndCodeTests: XCTestCase {
+    func testReviewScopesAreReadOnlyAndConfinedToSelectedFolder() async throws {
+        let repo = try TestWorkspace()
+        defer { repo.remove() }
+        _ = try repo.git(["init", "-b", "main"])
+        let commit = ["-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-m"]
+        try repo.write("app/state.txt", "initial\n")
+        try repo.write("other.txt", "sibling\n")
+        _ = try repo.git(["add", "."])
+        _ = try repo.git(commit + ["Initial"])
+        _ = try repo.git(["switch", "-c", "feature"])
+        try repo.write("app/state.txt", "committed\n")
+        try repo.write("other.txt", "outside-project\n")
+        _ = try repo.git(["add", "."])
+        _ = try repo.git(commit + ["Update"])
+        try repo.write("app/state.txt", "staged-content\n")
+        _ = try repo.git(["add", "."])
+        try repo.write("app/state.txt", "working-content\n")
+        try repo.write("other.txt", "outside-again\n")
+        let root = repo.root.appendingPathComponent("app")
+        let before = try repo.git(["status", "--porcelain"])
+        let staged = try await GitService.reviewDiff(in: root, scope: GitReviewScope("--staged"))
+        XCTAssertTrue(staged.contains("+staged-content"))
+        XCTAssertFalse(staged.contains("working-content"))
+        let both = try await GitService.reviewDiff(in: root, scope: GitReviewScope(""))
+        XCTAssertTrue(both.contains("+staged-content") && both.contains("+working-content"))
+        XCTAssertFalse(both.contains("outside-"))
+        for selection in ["--base main", "--commit HEAD"] {
+            let diff = try await GitService.reviewDiff(in: root, scope: GitReviewScope(selection))
+            XCTAssertTrue(diff.contains("+committed"))
+            XCTAssertFalse(diff.contains("outside-") || diff.contains("working-content"))
+        }
+        for invalid in ["--commit --help", "--base main...HEAD", "--commit HEAD:other.txt", "--base", "--staged more"] {
+            XCTAssertThrowsError(try GitReviewScope(invalid))
+        }
+        XCTAssertEqual(try repo.git(["status", "--porcelain"]), before)
+    }
+
     func testStatusAndDiffPreserveLiteralRenamedPaths() async throws {
         let fixture = try TestWorkspace()
         defer { fixture.remove() }
