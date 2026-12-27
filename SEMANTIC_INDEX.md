@@ -10,7 +10,10 @@ performance, fallback behavior, and limitations.
    `.build`, `node_modules`, `DerivedData`, package caches, vendored
    dependencies, and similar generated directories. It accepts source, markup,
    config, and documentation extensions listed in `SemanticIndex.swift`, stops
-   after 700 files, and resolves symlinks so paths are stable.
+   after 700 files, skips symbolic links and limits traversal to 100,000 entries.
+   Git worktrees exclude ignored, untracked paths using a sandboxed read-only
+   Git process. An ignore lookup failure stops indexing. File and directory
+   scopes are matched at component boundaries.
 2. **Read and filter.** Files larger than 300 KB, binary files containing NUL
    bytes, non-UTF-8 files, and empty files are skipped.
 3. **Chunking.** Text is split into 40-line windows with a 10-line overlap, up
@@ -67,8 +70,9 @@ performance, fallback behavior, and limitations.
    Talos keeps each file’s best-scoring chunk. The tool returns distinct
    paths, line ranges, scores, and text.
 7. **Invalidation.** Each search/status call re-enumerates candidates and
-   compares file count, sizes, and modification times. Unchanged files are
-   loaded from the disk cache and only changed/new files are re-embedded. The
+   compares file identity, size and timestamps at nanosecond precision.
+   Unchanged chunks are reused from memory or the disk cache. Only changed
+   or newly discovered files need fresh embeddings. The
    inspector's **Rebuild Index** action ignores the cache and re-embeds
    everything, then replaces the cache.
 

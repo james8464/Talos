@@ -276,6 +276,67 @@ final class GitHubAndCodeTests: XCTestCase {
         XCTAssertFalse(SemanticIndex.tokens("pass").contains("pas"))
     }
 
+    func testSemanticIndexRespectsGitIgnoresAndDropsNewlyIgnoredContents() async throws {
+        let fixture = try TestWorkspace()
+        defer { fixture.remove() }
+        let project = try TestWorkspace(root: fixture.root.appendingPathComponent("project"))
+        let cache = fixture.root.appendingPathComponent("cache")
+        let index = SemanticIndex(cacheDirectory: cache)
+        let status = await index.status(workspace: project.root)
+        guard status.embedding != "unavailable" else { throw XCTSkip("System word embeddings are unavailable.") }
+        _ = try project.run("/usr/bin/sandbox-exec", [
+            "-p", "(version 1)(allow default)(deny network*)",
+            "/usr/bin/git", "init", "--quiet", "--template=", "-b", "main"
+        ])
+        try project.write(".gitignore", "private/\n")
+        try project.write("src/.gitignore", "*.swift\n!Commands.swift\n")
+        let source = String(repeating: "// Browser commands validate input before selecting a control.\n", count: 4)
+        for path in ["src/Commands.swift", "src/Hidden.swift", "private/Commands.swift"] {
+            try project.write(path, source)
+        }
+        let visible = try await index.search(query: "browser command", workspace: project.root)
+        XCTAssertEqual(visible.hits.map(\.path), ["src/Commands.swift"])
+        try project.write("src/.gitignore", "*.swift\n")
+        let stale = await index.status(workspace: project.root)
+        XCTAssertTrue(stale.isStale)
+        let hidden = try await index.search(query: "browser command", workspace: project.root)
+        XCTAssertEqual(hidden.status.files, 0)
+        XCTAssertTrue(hidden.hits.isEmpty)
+        try project.write("src/.gitignore", "*.swift\n!Commands.swift\n")
+        let reopened = SemanticIndex(cacheDirectory: cache)
+        let restored = try await reopened.search(query: "browser command", workspace: project.root)
+        XCTAssertEqual(restored.status.files, 1)
+        XCTAssertEqual(restored.status.cachedFiles, 0)
+    }
+
+    func testSemanticSearchScopesAndInvalidatesSameSizeReplacementWithRestoredDate() async throws {
+        let fixture = try TestWorkspace()
+        defer { fixture.remove() }
+        let project = try TestWorkspace(root: fixture.root.appendingPathComponent("project"))
+        let cache = fixture.root.appendingPathComponent("cache")
+        let index = SemanticIndex(cacheDirectory: cache)
+        let status = await index.status(workspace: project.root)
+        guard status.embedding != "unavailable" else { throw XCTSkip("System word embeddings are unavailable.") }
+        let source = String(repeating: "// Browser commands validate input before selecting a control.\n", count: 4)
+        let path = "src/Commands.swift"
+        for name in [path, "src-old/Commands.swift"] { try project.write(name, source) }
+        let scoped = try await index.search(query: "browser command", workspace: project.root, pathPrefix: "./src")
+        XCTAssertEqual(scoped.hits.map(\.path), [path])
+        let file = project.root.appendingPathComponent(path)
+        let date = try XCTUnwrap(file.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate)
+        try project.write(path, source.replacingOccurrences(of: "Browser", with: "Desktop"))
+        try FileManager.default.setAttributes([.modificationDate: date], ofItemAtPath: file.path)
+        let stale = await index.status(workspace: project.root)
+        XCTAssertTrue(stale.isStale)
+        let reopened = SemanticIndex(cacheDirectory: cache)
+        for instance in [reopened, index] {
+            let changed = try await instance.search(query: "desktop command", workspace: project.root, pathPrefix: file.path)
+            XCTAssertEqual(changed.status.cachedFiles, 1)
+            XCTAssertEqual(changed.hits.map(\.path), [path])
+            XCTAssertTrue(try XCTUnwrap(changed.hits.first).text.contains("Desktop"))
+        }
+    }
+
     func testSemanticIndexDoesNotRebuildForUnindexableFiles() async throws {
         let fixture = try TestWorkspace()
         defer { fixture.remove() }
