@@ -97,10 +97,6 @@ final class LongRunningStateTests: XCTestCase {
         let write = ToolCall(name: "write_file", arguments: [
             "path": .string("sample.txt"), "old_text": .string("previous"), "content": .string("next")
         ])
-        let proposal = try XCTUnwrap(ProposedWrite(write))
-        XCTAssertEqual(proposal.path, "sample.txt")
-        XCTAssertEqual(proposal.oldText, "previous")
-        XCTAssertEqual(proposal.content, "next")
         let receipt = try XCTUnwrap(NativeFileReceipt(id: result.id, call: write, failed: false))
         let budget = ConversationBudget(window: 2048, requestedOutput: 256)
         let request = try budget.request([result], receipts: [result.id: receipt])
@@ -115,7 +111,6 @@ final class LongRunningStateTests: XCTestCase {
         XCTAssertNil(NativeFileReceipt(id: result.id, call: unknown, failed: false))
         let invalid = ToolCall(name: "write_file", arguments: ["content": .string("partial")])
         XCTAssertNil(NativeFileReceipt(id: result.id, call: invalid, failed: true))
-        XCTAssertNil(ProposedWrite(invalid))
     }
 
     func testRepeatedCompactionRetainsRecentTurnsAndStaysBounded() throws {

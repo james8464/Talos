@@ -43,6 +43,11 @@ class Fixture(BaseHTTPRequestHandler):
         contents = [message["content"] for message in messages]
         assert "fixture-guide" in contents[0]
         last = contents[-1]
+        if last == "targeted preview":
+            call = {"name": "write_file", "arguments": {
+                "path": "source.swift", "old_text": "42", "content": "43"}}
+            return self.respond({"message": {"content": "", "tool_calls": [{"function": call}]},
+                                 "done": True, "done_reason": "stop"})
         if contents[1] == "native read":
             if last == "native read":
                 call = {"name": "read_file", "arguments": {"path": "source.swift"}}

@@ -69,9 +69,16 @@ struct LiveAgent {
                         model.resolveApproval(.deny)
                         throw Failure("Unexpected or malformed approval for \(request.toolName)")
                     }
-                    guard ToolRunner.resolve(write.path, in: workspace).path == source.path else {
+                    // macOS exposes the temporary folder through both /var
+                    // and /private/var. Match the resolved parent and exact
+                    // filename, never a symlink pointing to another file.
+                    let target = ToolRunner.resolve(write.path, in: workspace)
+                    guard let expected = WorkspacePath.physicalPath(source),
+                          target.lastPathComponent == source.lastPathComponent,
+                          WorkspacePath.physicalPath(target) == expected,
+                          (try? target.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink) == false else {
                         model.resolveApproval(.deny)
-                        throw Failure("Write targeted a different file: \(String(write.path.prefix(120)).debugDescription)")
+                        throw Failure("Write targeted a different file")
                     }
                     approvedWrite = true
                     model.resolveApproval(.allowOnce)

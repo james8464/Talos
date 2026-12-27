@@ -133,6 +133,23 @@ struct AgentSmoke {
         }
         print("PASS native Ollama read and follow-up tool result")
         model.newSession()
+        guard let previewID = model.selectedID,
+              await model.submitWithHooks("targeted preview", sessionID: previewID) else {
+            throw Failure("Cannot submit targeted preview test")
+        }
+        try await wait("targeted approval") { model.pendingApproval != nil }
+        guard let preview = model.pendingApproval?.proposedWrite,
+              preview.path == "source.swift", preview.oldText == "42", preview.content == "43" else {
+            throw Failure("Approval did not show the exact proposed change")
+        }
+        model.resolveApproval(.deny)
+        try await wait("rejected targeted change") { !model.hasActiveRuns }
+        guard try String(contentsOf: source, encoding: .utf8) == "let smokeValue = 42",
+              model.selected?.runCheckpoint?.pauseReason == .approvalDenied else {
+            throw Failure("Denied replacement ran or failed to pause")
+        }
+        print("PASS targeted write approval and denial")
+        model.newSession()
         guard model.submit("/plan plan check"), model.selected?.mode == .plan else {
             throw Failure("Cannot start planning")
         }

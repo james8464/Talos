@@ -39,9 +39,7 @@ agent-edit agent-guided: build
 
 LIVE_MODEL ?= gemma4:12b
 agent-capable: build
-	@result=0; for mode in plain edit project; do \
-	  python3 -B apps/macos/Tools/LiveAgent/run.py "$$mode" "$(LIVE_MODEL)" || result=1; \
-	done; exit $$result
+	python3 -B apps/macos/Tools/LiveAgent/run.py suite "$(LIVE_MODEL)"
 
 agent-stress: build
 	TALOS_SMOKE_CYCLES=50 python3 -B apps/macos/Tools/AgentSmoke/run.py
