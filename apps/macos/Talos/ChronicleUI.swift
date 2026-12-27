@@ -2,9 +2,10 @@ import SwiftUI
 
 struct AmbientSuggestionBar: View {
     @EnvironmentObject private var model: AppModel
+    @EnvironmentObject private var settings: SettingsStore
 
     var body: some View {
-        if model.settings.chronicleSuggestionsEnabled,
+        if settings.chronicleEnabled, settings.chronicleSuggestionsEnabled,
            let suggestion = model.chronicle.activeSuggestions.first {
             HStack(alignment: .center, spacing: 10) {
                 Image(systemName: "sparkles")

@@ -2,11 +2,11 @@ import SwiftUI
 import AppKit
 
 struct RecentDocumentsView: View {
-    @EnvironmentObject private var model: AppModel
+    @EnvironmentObject private var store: RecentDocumentsStore
     @Environment(\.dismiss) private var dismiss
     @State private var selected: String?
 
-    private var documents: [RecentDocument] { model.recentDocuments.items }
+    private var documents: [RecentDocument] { store.items }
 
     private var selectedDocument: RecentDocument? {
         guard let selected else { return nil }
@@ -20,7 +20,7 @@ struct RecentDocumentsView: View {
                     .font(.title3.weight(.semibold))
                 Spacer()
                 Button("Clear Menu") {
-                    model.recentDocuments.clear()
+                    store.clear()
                     selected = nil
                 }
                 .disabled(documents.isEmpty)
@@ -46,7 +46,7 @@ struct RecentDocumentsView: View {
                                 Button("Reveal in Finder") { reveal(document) }
                                 Divider()
                                 Button("Remove from Recent", role: .destructive) {
-                                    model.recentDocuments.remove(document)
+                                    store.remove(document)
                                 }
                             }
                     }
@@ -64,7 +64,7 @@ struct RecentDocumentsView: View {
                     .disabled(selectedDocument == nil)
                     Button("Remove") {
                         if let selectedDocument {
-                            model.recentDocuments.remove(selectedDocument)
+                            store.remove(selectedDocument)
                             selected = nil
                         }
                     }
@@ -119,7 +119,7 @@ struct RecentDocumentsView: View {
     private func open(_ document: RecentDocument) {
         guard document.exists else { return }
         NSWorkspace.shared.open(document.url)
-        model.recentDocuments.record(document.url)
+        store.record(document.url)
     }
 
     private func reveal(_ document: RecentDocument) {

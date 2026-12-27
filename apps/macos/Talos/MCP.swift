@@ -102,6 +102,7 @@ struct MCPUIApp: Identifiable, Sendable {
     let title: String
     let mimeType: String
     let html: String
+    var serverID: UUID? = nil
 }
 
 enum MCPElicitationKind: Equatable, Sendable {
@@ -121,6 +122,27 @@ struct MCPElicitationField: Identifiable, Equatable, Sendable {
     let defaultValue: String?
 
     var id: String { name }
+
+    var initialValue: String {
+        switch kind {
+        case .boolean: return defaultValue == "true" ? "true" : "false"
+        case .choice(let options):
+            if let defaultValue, options.contains(defaultValue) { return defaultValue }
+            return options.first ?? ""
+        default: return defaultValue ?? ""
+        }
+    }
+
+    func accepts(_ raw: String) -> Bool {
+        if raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return !required }
+        switch kind {
+        case .number: return Double(raw)?.isFinite == true
+        case .integer: return Int(raw) != nil
+        case .boolean: return raw == "true" || raw == "false"
+        case .choice(let options): return options.contains(raw)
+        case .string: return true
+        }
+    }
 }
 
 struct MCPElicitationRequest: Identifiable, Equatable, Sendable {
@@ -153,6 +175,8 @@ struct MCPElicitationRequest: Identifiable, Equatable, Sendable {
             let defaultText: String?
             if let value = raw["default"] as? String {
                 defaultText = value
+            } else if kind == .boolean, let value = raw["default"] as? Bool {
+                defaultText = String(value)
             } else if let value = raw["default"] as? NSNumber {
                 defaultText = value.stringValue
             } else {
@@ -193,7 +217,7 @@ struct MCPElicitationResponse: Sendable {
             guard let raw = content[field.name] else { continue }
             switch field.kind {
             case .number:
-                if let value = Double(raw) { result[field.name] = value }
+                if let value = Double(raw), value.isFinite { result[field.name] = value }
             case .integer:
                 if let value = Int(raw) { result[field.name] = value }
             case .boolean:
@@ -273,12 +297,14 @@ final class OAuthCallbackServer: @unchecked Sendable {
     private var continuation: CheckedContinuation<URL, Error>?
     private var readyContinuation: CheckedContinuation<Void, Error>?
     private var connection: NWConnection?
-    private(set) var port: UInt16?
+    private var callbackResult: Result<URL, Error>?
+    private var port: UInt16?
 
     init() throws {
         let parameters = NWParameters.tcp
         parameters.allowLocalEndpointReuse = true
-        listener = try NWListener(using: parameters, on: .any)
+        parameters.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: .any)
+        listener = try NWListener(using: parameters)
     }
 
     var redirectURI: String {
@@ -296,8 +322,7 @@ final class OAuthCallbackServer: @unchecked Sendable {
             case .failed(let error):
                 self.readyContinuation?.resume(throwing: error)
                 self.readyContinuation = nil
-                self.continuation?.resume(throwing: error)
-                self.continuation = nil
+                self.complete(.failure(error))
             default:
                 break
             }
@@ -305,52 +330,79 @@ final class OAuthCallbackServer: @unchecked Sendable {
         listener.newConnectionHandler = { [weak self] connection in
             self?.accept(connection)
         }
-        listener.start(queue: queue)
         try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
             readyContinuation = continuation
+            listener.start(queue: queue)
         }
     }
 
     func waitForCallback() async throws -> URL {
-        try await withCheckedThrowingContinuation { continuation in
-            self.continuation = continuation
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                queue.async {
+                    if let result = self.callbackResult {
+                        continuation.resume(with: result)
+                    } else if self.continuation != nil {
+                        continuation.resume(throwing: MCPError.message("Already waiting for OAuth."))
+                    } else {
+                        self.continuation = continuation
+                        self.scheduleTimeout()
+                    }
+                }
+            }
+        } onCancel: { self.cancel() }
+    }
+
+    private func scheduleTimeout() {
+        queue.asyncAfter(deadline: .now() + 180) { [weak self] in
+            self?.complete(.failure(MCPError.message("OAuth timed out.")))
         }
     }
 
-    func cancel() {
-        listener.cancel()
-        connection?.cancel()
-        continuation?.resume(throwing: MCPError.message("OAuth was cancelled."))
+    private func complete(_ result: Result<URL, Error>) {
+        guard callbackResult == nil else { return }
+        callbackResult = result
+        continuation?.resume(with: result)
         continuation = nil
-        readyContinuation?.resume(throwing: MCPError.message("OAuth was cancelled."))
-        readyContinuation = nil
+    }
+
+    func cancel() {
+        queue.async {
+            self.listener.cancel()
+            self.connection?.cancel()
+            self.complete(.failure(CancellationError()))
+            self.readyContinuation?.resume(throwing: CancellationError())
+            self.readyContinuation = nil
+        }
     }
 
     private func accept(_ connection: NWConnection) {
         self.connection = connection
         connection.start(queue: queue)
-        connection.receive(minimumIncompleteLength: 1, maximumLength: 65_536) { [weak self] data, _, _, _ in
-            guard let self else { return }
-            let request = data.flatMap { String(data: $0, encoding: .utf8) } ?? ""
-            let target = request
-                .components(separatedBy: "\r\n")
-                .first?
-                .components(separatedBy: " ")
-                .dropFirst()
-                .first
-            let url = target.flatMap { URL(string: "http://127.0.0.1" + $0) }
-            let body = "<html><body style='font-family:-apple-system;padding:40px'><h2>Talos is connected</h2><p>You can close this window.</p></body></html>"
-            let response = "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: \(body.utf8.count)\r\nConnection: close\r\n\r\n\(body)"
-            connection.send(content: Data(response.utf8), completion: .contentProcessed { _ in
-                connection.cancel()
-            })
-            if let url, let continuation = self.continuation {
-                self.continuation = nil
-                continuation.resume(returning: url)
-            } else {
-                self.continuation?.resume(throwing: MCPError.message("OAuth returned an unreadable callback."))
-                self.continuation = nil
+        receive(connection, buffer: Data())
+    }
+
+    private func receive(_ connection: NWConnection, buffer: Data) {
+        connection.receive(minimumIncompleteLength: 1, maximumLength: 16_384) { [weak self] data, _, complete, error in
+            guard let self, let data, error == nil else { connection.cancel(); return }
+            var buffer = buffer
+            buffer.append(data)
+            guard buffer.count <= 16_384 else { connection.cancel(); return }
+            guard let end = buffer.range(of: Data("\r\n".utf8)) else {
+                if complete { connection.cancel() }
+                else { self.receive(connection, buffer: buffer) }
+                return
             }
+            let line = String(decoding: buffer[..<end.lowerBound], as: UTF8.self).split(separator: " ")
+            guard line.count == 3, line[0] == "GET", line[1].hasPrefix("/callback?"),
+                  let url = URL(string: "http://127.0.0.1:" + String(self.port ?? 0) + line[1]) else {
+                connection.cancel()
+                return
+            }
+            let body = "Authorization response received. Return to Talos to check the result."
+            let response = "HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: \(body.utf8.count)\r\nConnection: close\r\n\r\n\(body)"
+            connection.send(content: Data(response.utf8), completion: .contentProcessed { _ in connection.cancel() })
+            self.complete(.success(url))
         }
     }
 }
@@ -393,9 +445,8 @@ actor MCPOAuthClient {
     func authorize(resource: URL, challenge: String?) async throws -> String {
         let key = resource.absoluteString
         if let tokens = cache[key] ?? store.load(key: key) {
-            if let expires = tokens.expiresAt, expires.timeIntervalSinceNow >= 60 {
-                return tokens.accessToken
-            }
+            // Called after a 401. A rejected access token must not be
+            // retried unchanged just because its recorded expiry is later.
             if (try? await refresh(tokens, key: key)) != nil {
                 return cache[key]?.accessToken ?? tokens.accessToken
             }
@@ -445,16 +496,19 @@ actor MCPOAuthClient {
               let returned = URLComponents(url: callbackURL, resolvingAgainstBaseURL: false) else {
             throw MCPError.message("OAuth was cancelled.")
         }
-        let parameters = Dictionary(
-            uniqueKeysWithValues: (returned.queryItems ?? []).map { ($0.name, $0.value ?? "") }
-        )
+        var parameters: [String: String] = [:]
+        for item in returned.queryItems ?? [] {
+            guard parameters.updateValue(item.value ?? "", forKey: item.name) == nil else {
+                throw MCPError.message("OAuth returned a duplicate parameter.")
+            }
+        }
         if let error = parameters["error"] {
             throw MCPError.message("OAuth failed: \(error).")
         }
         guard parameters["state"] == state else {
             throw MCPError.message("OAuth state did not match.")
         }
-        guard let code = parameters["code"] else {
+        guard let code = parameters["code"], !code.isEmpty else {
             throw MCPError.message("OAuth returned no authorization code.")
         }
 
@@ -504,10 +558,6 @@ actor MCPOAuthClient {
             candidates.append(metadataURL)
         }
         if let scheme = resource.scheme, let host = resource.host {
-            var base = URLComponents()
-            base.scheme = scheme
-            base.host = host
-            if let port = resource.port { base.port = port }
             let trimmedPath = resource.path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
             let suffix = trimmedPath.isEmpty ? "" : "/" + trimmedPath
             if let standard = URL(string: "\(scheme)://\(host)\(resource.port.map { ":\($0)" } ?? "")/.well-known/oauth-protected-resource\(suffix)") {
@@ -536,12 +586,21 @@ actor MCPOAuthClient {
             throw MCPError.message("\(serverName) did not publish an OAuth authorization server.")
         }
 
-        var metadataCandidates: [URL] = []
-        let issuerText = issuer.absoluteString.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-        metadataCandidates.append(URL(string: issuerText + "/.well-known/oauth-authorization-server")!)
-        metadataCandidates.append(URL(string: issuerText + "/.well-known/openid-configuration")!)
-        if let path = issuer.path.isEmpty ? nil : issuer.path {
-            metadataCandidates.append(URL(string: "\(issuer.scheme ?? "https")://\(issuer.host ?? "")/.well-known/oauth-authorization-server\(path)")!)
+        guard var base = URLComponents(url: issuer, resolvingAgainstBaseURL: false),
+              base.host != nil, base.query == nil, base.fragment == nil else {
+            throw MCPError.message("The OAuth issuer URL is invalid.")
+        }
+        let path = base.percentEncodedPath == "/" ? "" : base.percentEncodedPath
+        let candidatesForIssuer = [
+            "/.well-known/oauth-authorization-server" + path,
+            "/.well-known/openid-configuration" + path,
+            path + "/.well-known/openid-configuration",
+        ]
+        var seen = Set<String>()
+        let metadataCandidates = candidatesForIssuer.compactMap { path -> URL? in
+            guard seen.insert(path).inserted else { return nil }
+            base.percentEncodedPath = path
+            return base.url
         }
 
         for candidate in metadataCandidates {
@@ -621,8 +680,8 @@ actor MCPOAuthClient {
             accessToken: access,
             refreshToken: object["refresh_token"] as? String,
             expiresAt: expires,
-            tokenEndpoint: object["token_endpoint"] as? String ?? endpoint,
-            clientID: object["client_id"] as? String ?? fallbackClientID,
+            tokenEndpoint: endpoint,
+            clientID: fallbackClientID,
             resource: ""
         )
     }
@@ -802,81 +861,42 @@ enum MCPError: LocalizedError {
     }
 }
 
-actor MCPClient {
-    private let config: MCPServerConfig
-    private let elicit: MCPElicitationBroker?
-    private let sampling: MCPSamplingBroker?
-    private var process: Process?
-    private var input: FileHandle?
-    private var output: FileHandle?
-    private var errorOutput: FileHandle?
-    private var reader: Task<Void, Never>?
-    private var pending: [Int: CheckedContinuation<[String: Any], Error>] = [:]
-    private var nextID = 1
-    private var stopped = false
+/// Keep discovery, result decoding and server callbacks identical on both transports.
+protocol MCPTransport: Actor {
+    var config: MCPServerConfig { get }
+    var elicit: MCPElicitationBroker? { get }
+    var sampling: MCPSamplingBroker? { get }
+    func request(_ method: String, params: [String: Any]?) async throws -> [String: Any]
+    func respond(_ object: [String: Any]) async throws
+}
 
-    init(
-        config: MCPServerConfig,
-        elicit: MCPElicitationBroker? = nil,
-        sampling: MCPSamplingBroker? = nil
-    ) {
-        self.config = config
-        self.elicit = elicit
-        self.sampling = sampling
-    }
-
-    deinit {
-        process?.terminate()
-    }
-
-    func start() async throws {
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: config.command)
-        process.arguments = config.args
-        process.environment = ProcessInfo.processInfo.environment.merging(config.env) { _, new in new }
-
-        let inputPipe = Pipe()
-        let outputPipe = Pipe()
-        let errorPipe = Pipe()
-        _ = fcntl(inputPipe.fileHandleForWriting.fileDescriptor, F_SETNOSIGPIPE, 1)
-        process.standardInput = inputPipe
-        process.standardOutput = outputPipe
-        process.standardError = errorPipe
-
-        do {
-            try process.run()
-        } catch {
-            throw MCPError.message("Could not start \(config.name): \(error.localizedDescription)")
+extension MCPTransport {
+    private func list(_ method: String, key: String) async throws -> [[String: Any]] {
+        var results: [[String: Any]] = []
+        var seen = Set<String>()
+        var params: [String: Any] = [:]
+        for _ in 0..<128 {
+            try Task.checkCancellation()
+            let response = try await request(method, params: params)
+            guard let result = response["result"] as? [String: Any],
+                  let page = result[key] as? [[String: Any]] else {
+                throw MCPError.message("\(config.name) returned an invalid \(key) list.")
+            }
+            guard page.count <= 50_000 - results.count else {
+                throw MCPError.message("\(config.name) returned too many \(key).")
+            }
+            results.append(contentsOf: page)
+            guard let cursor = result["nextCursor"] as? String, !cursor.isEmpty else { return results }
+            guard seen.insert(cursor).inserted else {
+                throw MCPError.message("\(config.name) repeated a \(key) cursor.")
+            }
+            params["cursor"] = cursor
         }
-        self.process = process
-        self.input = inputPipe.fileHandleForWriting
-        self.output = outputPipe.fileHandleForReading
-        self.errorOutput = errorPipe.fileHandleForReading
-        errorPipe.fileHandleForReading.readabilityHandler = { handle in
-            // A chatty server must not deadlock when its stderr pipe fills.
-            if handle.availableData.isEmpty { handle.readabilityHandler = nil }
-        }
-        reader = Task { [weak self] in
-            await self?.readLoop()
-        }
-
-        let response = try await request("initialize", params: [
-            "protocolVersion": "2024-11-05",
-            "capabilities": ["elicitation": [:], "sampling": [:]],
-            "clientInfo": ["name": "Talos", "version": "0.6"],
-        ])
-        guard response["result"] is [String: Any] else {
-            throw MCPError.message("\(config.name) rejected the MCP initialize handshake.")
-        }
-        try sendNotification("notifications/initialized")
+        throw MCPError.message("\(config.name) exceeded the \(key) page limit.")
     }
 
     func listTools() async throws -> [MCPTool] {
-        let response = try await request("tools/list")
-        guard let result = response["result"] as? [String: Any],
-              let rawTools = result["tools"] as? [[String: Any]] else {
-            throw MCPError.message("\(config.name) did not return a tools list.")
-        }
+        let rawTools = try await list("tools/list", key: "tools")
         return rawTools.compactMap { MCPTool.make(raw: $0, config: config) }
     }
 
@@ -888,18 +908,26 @@ actor MCPClient {
         guard let result = response["result"] as? [String: Any] else {
             throw MCPError.message("No result from \(config.name).")
         }
-        if let isError = result["isError"] as? Bool, isError {
-            throw MCPError.message(renderContent(result["content"]))
+        let items = result["content"] as? [[String: Any]] ?? []
+        var output = items.compactMap { item -> String? in
+            if let text = item["text"] as? String { return text }
+            if let resource = item["resource"] as? [String: Any] {
+                return resource["text"] as? String ?? resource["uri"] as? String
+            }
+            if item["type"] as? String == "resource_link" { return item["uri"] as? String }
+            return nil
+        }.joined(separator: "\n")
+        if output.isEmpty, let structured = result["structuredContent"] as? [String: Any] {
+            output = String(decoding: try JSONSerialization.data(withJSONObject: structured, options: [.sortedKeys]), as: UTF8.self)
         }
-        return renderContent(result["content"])
+        if result["isError"] as? Bool == true {
+            throw MCPError.message(output.isEmpty ? "\(config.name) reported a tool error." : output)
+        }
+        return output.isEmpty ? "No text or structured content." : output
     }
 
     func listResources() async throws -> [MCPResource] {
-        let response = try await request("resources/list")
-        guard let result = response["result"] as? [String: Any],
-              let raw = result["resources"] as? [[String: Any]] else {
-            return []
-        }
+        let raw = try await list("resources/list", key: "resources")
         return raw.compactMap { item in
             guard let uri = item["uri"] as? String else { return nil }
             return MCPResource(
@@ -914,11 +942,7 @@ actor MCPClient {
     }
 
     func listResourceTemplates() async throws -> [MCPResourceTemplate] {
-        let response = try await request("resources/templates/list")
-        guard let result = response["result"] as? [String: Any],
-              let raw = result["resourceTemplates"] as? [[String: Any]] else {
-            return []
-        }
+        let raw = try await list("resources/templates/list", key: "resourceTemplates")
         return raw.compactMap { item in
             guard let template = item["uriTemplate"] as? String else { return nil }
             return MCPResourceTemplate(
@@ -955,13 +979,156 @@ actor MCPClient {
         )
     }
 
+    func handleServerRequest(id: Any, method: String, params: [String: Any]) async {
+        switch method {
+        case "elicitation/create":
+            let request = MCPElicitationRequest.make(serverName: config.name, params: params)
+            let response: MCPElicitationResponse
+            if let request, let elicit {
+                response = await elicit.handle(request)
+            } else {
+                response = .decline
+            }
+            let content = request.map { response.jsonContent(fields: $0.fields) } ?? [:]
+            try? await sendResult(id: id, result: [
+                "action": response.action.rawValue,
+                "content": content,
+            ])
+        case "sampling/createMessage":
+            guard let request = MCPSamplingRequest.make(serverName: config.name, params: params),
+                  let sampling else {
+                try? await sendResult(id: id, error: [
+                    "code": -32601,
+                    "message": "Sampling is not available in Talos.",
+                ])
+                return
+            }
+            switch await sampling.handle(request) {
+            case .accept(let text, let model):
+                try? await sendResult(id: id, result: [
+                    "role": "assistant",
+                    "content": ["type": "text", "text": text],
+                    "model": model,
+                    "stopReason": "endTurn",
+                ])
+            case .decline:
+                try? await sendResult(id: id, error: [
+                    "code": -1,
+                    "message": "The user declined the sampling request.",
+                ])
+            case .cancel:
+                try? await sendResult(id: id, error: [
+                    "code": -1,
+                    "message": "The sampling request was cancelled.",
+                ])
+            case .failure(let message):
+                try? await sendResult(id: id, error: ["code": -1, "message": message])
+            }
+        case "ping":
+            try? await sendResult(id: id, result: [:])
+        case "roots/list":
+            try? await sendResult(id: id, result: ["roots": []])
+        default:
+            try? await sendResult(id: id, error: [
+                "code": -32601,
+                "message": "Talos does not support \(method).",
+            ])
+        }
+    }
+
+    private func sendResult(id: Any, result: [String: Any]) async throws {
+        try await respond(["jsonrpc": "2.0", "id": id, "result": result])
+    }
+
+    private func sendResult(id: Any, error: [String: Any]) async throws {
+        try await respond(["jsonrpc": "2.0", "id": id, "error": error])
+    }
+
+}
+
+actor MCPClient: MCPTransport {
+    let config: MCPServerConfig
+    let elicit: MCPElicitationBroker?
+    let sampling: MCPSamplingBroker?
+    private var process: Process?
+    private var input: FileHandle?
+    private var output: FileHandle?
+    private var errorOutput: FileHandle?
+    private var reader: Task<Void, Never>?
+    private var pending: [Int: CheckedContinuation<[String: Any], Error>] = [:]
+    private var nextID = 1
+    private var timers: [Int: Task<Void, Never>] = [:]
+    private var stopped = false
+
+    init(
+        config: MCPServerConfig,
+        elicit: MCPElicitationBroker? = nil,
+        sampling: MCPSamplingBroker? = nil
+    ) {
+        self.config = config
+        self.elicit = elicit
+        self.sampling = sampling
+    }
+
+    deinit {
+        if process?.isRunning == true { process?.terminate() }
+    }
+
+    func start() async throws {
+        guard process == nil, !stopped else { throw MCPError.message("Create a new MCP client to reconnect.") }
+        try Task.checkCancellation()
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: config.command)
+        process.arguments = config.args
+        process.environment = ProcessInfo.processInfo.environment.merging(config.env) { _, new in new }
+
+        let inputPipe = Pipe()
+        let outputPipe = Pipe()
+        let errorPipe = Pipe()
+        _ = fcntl(inputPipe.fileHandleForWriting.fileDescriptor, F_SETNOSIGPIPE, 1)
+        process.standardInput = inputPipe
+        process.standardOutput = outputPipe
+        process.standardError = errorPipe
+
+        do {
+            try process.run()
+        } catch {
+            throw MCPError.message("Could not start \(config.name): \(error.localizedDescription)")
+        }
+        self.process = process
+        self.input = inputPipe.fileHandleForWriting
+        self.output = outputPipe.fileHandleForReading
+        self.errorOutput = errorPipe.fileHandleForReading
+        errorPipe.fileHandleForReading.readabilityHandler = { handle in
+            // A chatty server must not deadlock when its stderr pipe fills.
+            if handle.availableData.isEmpty { handle.readabilityHandler = nil }
+        }
+        reader = Task { [weak self] in
+            await self?.readLoop()
+        }
+
+        var initialized = false
+        defer { if !initialized { stop() } }
+        let response = try await request("initialize", params: [
+            "protocolVersion": "2025-11-25",
+            "capabilities": ["elicitation": [:], "sampling": [:]],
+            "clientInfo": ["name": "Talos", "version": "0.6"],
+        ])
+        guard response["result"] is [String: Any] else {
+            throw MCPError.message("\(config.name) rejected the MCP initialize handshake.")
+        }
+        try sendNotification("notifications/initialized")
+        initialized = true
+    }
+
     func stop() {
         stopped = true
         reader?.cancel()
         reader = nil
-        process?.terminate()
+        if process?.isRunning == true { process?.terminate() }
         process = nil
         input = nil
+        output?.readabilityHandler = nil
         output = nil
         errorOutput?.readabilityHandler = nil
         try? errorOutput?.close()
@@ -969,19 +1136,7 @@ actor MCPClient {
         failPending(MCPError.message("MCP server \(config.name) stopped."))
     }
 
-    private func renderContent(_ raw: Any?) -> String {
-        guard let items = raw as? [[String: Any]] else {
-            return String(describing: raw ?? "No content")
-        }
-        return items.compactMap { item -> String? in
-            if let text = item["text"] as? String { return text }
-            if let resource = item["resource"] as? [String: Any],
-               let text = resource["text"] as? String { return text }
-            return nil
-        }.joined(separator: "\n")
-    }
-
-    private func request(_ method: String, params: [String: Any]? = nil) async throws -> [String: Any] {
+    func request(_ method: String, params: [String: Any]? = nil) async throws -> [String: Any] {
         if stopped { throw MCPError.message("MCP server \(config.name) is stopped.") }
         let id = nextID
         nextID += 1
@@ -1002,8 +1157,8 @@ actor MCPClient {
                     continuation.resume(throwing: error)
                     return
                 }
-                Task { [weak self] in
-                    try? await Task.sleep(nanoseconds: 20_000_000_000)
+                timers[id] = Task { [weak self] in
+                    do { try await Task.sleep(for: .seconds(20)) } catch { return }
                     await self?.timeout(id)
                 }
             }
@@ -1013,6 +1168,7 @@ actor MCPClient {
     }
 
     private func cancelRequest(_ id: Int) {
+        timers.removeValue(forKey: id)?.cancel()
         guard let continuation = pending.removeValue(forKey: id) else { return }
         try? send(["jsonrpc": "2.0", "method": "notifications/cancelled",
                    "params": ["requestId": id, "reason": "Cancelled by the user"]])
@@ -1020,6 +1176,7 @@ actor MCPClient {
     }
 
     private func timeout(_ id: Int) {
+        timers.removeValue(forKey: id)?.cancel()
         guard let continuation = pending.removeValue(forKey: id) else { return }
         continuation.resume(throwing: MCPError.message("\(config.name) did not answer in time."))
     }
@@ -1028,118 +1185,88 @@ actor MCPClient {
         try send(["jsonrpc": "2.0", "method": method])
     }
 
+    func respond(_ object: [String: Any]) throws {
+        try send(object)
+    }
+
     private func send(_ object: [String: Any]) throws {
         guard let input else {
             throw MCPError.message("\(config.name) is not running.")
         }
-        let data = try JSONSerialization.data(withJSONObject: object)
-        input.write(data)
-        input.write(Data([0x0A]))
+        var data = try JSONSerialization.data(withJSONObject: object)
+        data.append(0x0A)
+        try input.write(contentsOf: data)
     }
 
     private func readLoop() async {
         guard let output else { return }
-        do {
-            for try await line in output.bytes.lines {
-                guard !line.isEmpty, let data = line.data(using: .utf8) else { continue }
-                guard let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { continue }
-                if let method = object["method"] as? String {
-                    if let rawID = object["id"] as? NSNumber {
-                        let params = object["params"] as? [String: Any] ?? [:]
-                        Task { [weak self] in
-                            await self?.handleServerRequest(
-                                id: rawID.intValue,
-                                method: method,
-                                params: params
-                            )
-                        }
-                    }
-                    continue
+        // Each handle has its own dispatch source. An idle stdio server
+        // must never block another server's handshake on a shared file reader.
+        let chunks = AsyncThrowingStream<Data, Error> { continuation in
+            output.readabilityHandler = { handle in
+                let data = handle.availableData
+                if data.isEmpty {
+                    handle.readabilityHandler = nil
+                    continuation.finish()
+                } else {
+                    continuation.yield(data)
                 }
-                if let rawID = object["id"] as? NSNumber {
-                    let id = rawID.intValue
-                    if let continuation = pending.removeValue(forKey: id) {
-                        if let error = object["error"] as? [String: Any] {
-                            let message = error["message"] as? String ?? "MCP error"
-                            continuation.resume(throwing: MCPError.message(message))
-                        } else {
-                            continuation.resume(returning: object)
+            }
+        }
+        var line = Data()
+        do {
+            for try await chunk in chunks {
+                guard !stopped else { return }
+                for byte in chunk {
+                    if byte != 0x0A {
+                        guard line.count < 16 * 1024 * 1024 else {
+                            throw MCPError.message("MCP server returned a line larger than 16 MB.")
                         }
+                        line.append(byte)
+                        continue
                     }
+                    receiveLine(line)
+                    line.removeAll(keepingCapacity: true)
                 }
             }
         } catch {
-            // The process ended or the pipe closed.
+            failPending(error)
         }
         failPending(MCPError.message("MCP server \(config.name) closed its output."))
+        stop()
     }
 
-    private func handleServerRequest(id: Int, method: String, params: [String: Any]) async {
-        switch method {
-        case "elicitation/create":
-            let request = MCPElicitationRequest.make(serverName: config.name, params: params)
-            let response: MCPElicitationResponse
-            if let request, let elicit {
-                response = await elicit.handle(request)
-            } else {
-                response = .decline
+    private func receiveLine(_ data: Data) {
+        guard let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return }
+        if let method = object["method"] as? String {
+            if let rawID = object["id"], rawID is NSNumber || rawID is String {
+                let params = object["params"] as? [String: Any] ?? [:]
+                Task { [weak self] in
+                    await self?.handleServerRequest(
+                        id: rawID,
+                        method: method,
+                        params: params
+                    )
+                }
             }
-            let content = request.map { response.jsonContent(fields: $0.fields) } ?? [:]
-            try? sendResult(id: id, result: [
-                "action": response.action.rawValue,
-                "content": content,
-            ])
-        case "sampling/createMessage":
-            guard let request = MCPSamplingRequest.make(serverName: config.name, params: params),
-                  let sampling else {
-                try? sendResult(id: id, error: [
-                    "code": -32601,
-                    "message": "Sampling is not available in Talos.",
-                ])
-                return
-            }
-            switch await sampling.handle(request) {
-            case .accept(let text, let model):
-                try? sendResult(id: id, result: [
-                    "role": "assistant",
-                    "content": ["type": "text", "text": text],
-                    "model": model,
-                    "stopReason": "endTurn",
-                ])
-            case .decline:
-                try? sendResult(id: id, error: [
-                    "code": -1,
-                    "message": "The user declined the sampling request.",
-                ])
-            case .cancel:
-                try? sendResult(id: id, error: [
-                    "code": -1,
-                    "message": "The sampling request was cancelled.",
-                ])
-            case .failure(let message):
-                try? sendResult(id: id, error: ["code": -1, "message": message])
-            }
-        case "ping":
-            try? sendResult(id: id, result: [:])
-        case "roots/list":
-            try? sendResult(id: id, result: ["roots": []])
-        default:
-            try? sendResult(id: id, error: [
-                "code": -32601,
-                "message": "Talos does not support \(method).",
-            ])
+            return
         }
-    }
-
-    private func sendResult(id: Int, result: [String: Any]) throws {
-        try send(["jsonrpc": "2.0", "id": id, "result": result])
-    }
-
-    private func sendResult(id: Int, error: [String: Any]) throws {
-        try send(["jsonrpc": "2.0", "id": id, "error": error])
+        if let id = object["id"] as? Int {
+            timers.removeValue(forKey: id)?.cancel()
+            if let continuation = pending.removeValue(forKey: id) {
+                if let error = object["error"] as? [String: Any] {
+                    let message = error["message"] as? String ?? "MCP error"
+                    continuation.resume(throwing: MCPError.message(message))
+                } else {
+                    continuation.resume(returning: object)
+                }
+            }
+        }
     }
 
     private func failPending(_ error: Error) {
+        for timer in timers.values { timer.cancel() }
+        timers.removeAll()
         let continuations = pending.values
         pending.removeAll()
         for continuation in continuations {
@@ -1148,14 +1275,17 @@ actor MCPClient {
     }
 }
 
-actor MCPHTTPClient {
-    private let config: MCPServerConfig
+actor MCPHTTPClient: MCPTransport {
+    let config: MCPServerConfig
     private let endpoint: URL
-    private let elicit: MCPElicitationBroker?
-    private let sampling: MCPSamplingBroker?
+    let elicit: MCPElicitationBroker?
+    let sampling: MCPSamplingBroker?
     private let oauth: MCPOAuthClient?
+    private static let supportedVersions = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"]
+    private var protocolVersion = MCPHTTPClient.supportedVersions[0]
+    private let session: URLSession
+    private var stopped = false
     private var sessionID: String?
-    private var accessToken: String?
     private var nextID = 1
 
     init(
@@ -1163,137 +1293,75 @@ actor MCPHTTPClient {
         endpoint: URL,
         elicit: MCPElicitationBroker? = nil,
         sampling: MCPSamplingBroker? = nil,
-        oauth: MCPOAuthClient? = nil
+        oauth: MCPOAuthClient? = nil,
+        session: URLSession = .shared
     ) {
         self.config = config
         self.endpoint = endpoint
         self.elicit = elicit
         self.sampling = sampling
         self.oauth = oauth
+        self.session = session
     }
 
     func start() async throws {
         let response = try await request("initialize", params: [
-            "protocolVersion": "2024-11-05",
+            "protocolVersion": "2025-11-25",
             "capabilities": ["elicitation": [:], "sampling": [:]],
             "clientInfo": ["name": "Talos", "version": "0.6"],
         ])
-        guard response?["result"] is [String: Any] else {
+        guard let result = response["result"] as? [String: Any] else {
             throw MCPError.message("\(config.name) rejected the MCP initialize handshake.")
         }
+        if let version = result["protocolVersion"] as? String,
+           Self.supportedVersions.contains(version) { protocolVersion = version }
         try await notify("notifications/initialized")
     }
 
-    func listTools() async throws -> [MCPTool] {
-        guard let response = try await request("tools/list"),
-              let result = response["result"] as? [String: Any],
-              let rawTools = result["tools"] as? [[String: Any]] else {
-            throw MCPError.message("\(config.name) did not return a tools list.")
-        }
-        return rawTools.compactMap { MCPTool.make(raw: $0, config: config) }
+    func stop() {
+        stopped = true
+        sessionID = nil
     }
 
-    func callTool(name: String, arguments: [String: Any]) async throws -> String {
-        guard let response = try await request("tools/call", params: [
-            "name": name,
-            "arguments": arguments,
-        ]), let result = response["result"] as? [String: Any] else {
-            throw MCPError.message("No result from \(config.name).")
-        }
-        if let isError = result["isError"] as? Bool, isError {
-            throw MCPError.message(renderContent(result["content"]))
-        }
-        return renderContent(result["content"])
+    func respond(_ object: [String: Any]) async throws {
+        _ = try await send(object)
     }
-
-    func listResources() async throws -> [MCPResource] {
-        guard let response = try await request("resources/list"),
-              let result = response["result"] as? [String: Any],
-              let raw = result["resources"] as? [[String: Any]] else {
-            return []
-        }
-        return raw.compactMap { item in
-            guard let uri = item["uri"] as? String else { return nil }
-            return MCPResource(
-                serverID: config.id,
-                serverName: config.name,
-                uri: uri,
-                name: item["name"] as? String ?? uri,
-                description: item["description"] as? String ?? "",
-                mimeType: item["mimeType"] as? String
-            )
-        }
-    }
-
-    func listResourceTemplates() async throws -> [MCPResourceTemplate] {
-        guard let response = try await request("resources/templates/list"),
-              let result = response["result"] as? [String: Any],
-              let raw = result["resourceTemplates"] as? [[String: Any]] else {
-            return []
-        }
-        return raw.compactMap { item in
-            guard let template = item["uriTemplate"] as? String else { return nil }
-            return MCPResourceTemplate(
-                serverID: config.id,
-                serverName: config.name,
-                uriTemplate: template,
-                name: item["name"] as? String ?? template,
-                description: item["description"] as? String ?? "",
-                mimeType: item["mimeType"] as? String
-            )
-        }
-    }
-
-    func readResource(uri: String) async throws -> MCPResourceContent {
-        guard let response = try await request("resources/read", params: ["uri": uri]),
-              let result = response["result"] as? [String: Any],
-              let contents = result["contents"] as? [[String: Any]],
-              let first = contents.first else {
-            throw MCPError.message("\(config.name) returned no resource content.")
-        }
-        var text = first["text"] as? String
-        var blobData: Data?
-        if let blob = first["blob"] as? String, let data = Data(base64Encoded: blob) {
-            blobData = data
-            if text == nil {
-                text = String(data: data, encoding: .utf8)
-            }
-        }
-        return MCPResourceContent(
-            uri: first["uri"] as? String ?? uri,
-            mimeType: first["mimeType"] as? String,
-            text: text,
-            blob: blobData
-        )
-    }
-
-    func stop() {}
 
     private func notify(_ method: String) async throws {
         _ = try await send(["jsonrpc": "2.0", "method": method])
     }
 
-    private func request(_ method: String, params: [String: Any]? = nil) async throws -> [String: Any]? {
+    func request(_ method: String, params: [String: Any]? = nil) async throws -> [String: Any] {
         let id = nextID
         nextID += 1
-        return try await send([
+        guard let reply = try await send([
             "jsonrpc": "2.0",
             "id": id,
             "method": method,
             "params": params ?? [:],
-        ])
+        ]), reply["id"] as? Int == id, reply["method"] == nil else {
+            throw MCPError.message("\(config.name) sent no matching JSON-RPC reply.")
+        }
+        if let error = reply["error"] as? [String: Any] {
+            throw MCPError.message(error["message"] as? String ?? "MCP error")
+        }
+        return reply
     }
 
     private func perform(
         _ object: [String: Any],
         token: String?
-    ) async throws -> (Data, HTTPURLResponse) {
+    ) async throws -> (URLSession.AsyncBytes, HTTPURLResponse) {
+        try Task.checkCancellation()
+        guard !stopped else { throw CancellationError() }
         var request = URLRequest(url: endpoint)
         request.httpMethod = "POST"
         request.timeoutInterval = 30
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.setValue("application/json, text/event-stream", forHTTPHeaderField: "Accept")
-        request.setValue("2024-11-05", forHTTPHeaderField: "MCP-Protocol-Version")
+        if object["method"] as? String != "initialize" {
+            request.setValue(protocolVersion, forHTTPHeaderField: "MCP-Protocol-Version")
+        }
         if let sessionID {
             request.setValue(sessionID, forHTTPHeaderField: "Mcp-Session-Id")
         }
@@ -1301,7 +1369,7 @@ actor MCPHTTPClient {
             request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
         }
         request.httpBody = try JSONSerialization.data(withJSONObject: object)
-        let (data, response) = try await URLSession.shared.data(for: request)
+        let (data, response) = try await session.bytes(for: request)
         guard let http = response as? HTTPURLResponse else {
             throw MCPError.message("\(config.name) returned no response.")
         }
@@ -1309,139 +1377,52 @@ actor MCPHTTPClient {
     }
 
     private func send(_ object: [String: Any]) async throws -> [String: Any]? {
-        var token = accessToken
-        if token == nil, let oauth {
-            token = await oauth.cachedToken(for: endpoint)
-        }
-        var (data, http) = try await perform(object, token: token)
+        var token = await oauth?.cachedToken(for: endpoint)
+        var (bytes, http) = try await perform(object, token: token)
         if http.statusCode == 401, let oauth {
+            bytes.task.cancel()
             let challenge = http.value(forHTTPHeaderField: "WWW-Authenticate")
             token = try await oauth.authorize(resource: endpoint, challenge: challenge)
-            accessToken = token
-            (data, http) = try await perform(object, token: token)
+            (bytes, http) = try await perform(object, token: token)
         }
-        if let id = http.value(forHTTPHeaderField: "Mcp-Session-Id") {
-            sessionID = id
-        }
+        defer { bytes.task.cancel() }
+        guard !stopped else { throw CancellationError() }
         guard (200..<300).contains(http.statusCode) else {
             throw MCPError.message("\(config.name) answered \(http.statusCode).")
         }
-        guard !data.isEmpty else { return nil }
-        let contentType = http.value(forHTTPHeaderField: "Content-Type") ?? ""
-        if contentType.contains("text/event-stream") {
-            let text = String(decoding: data, as: UTF8.self)
-            let requestID = object["id"] as? Int
-            var events: [[String: Any]] = []
-            for line in text.components(separatedBy: "\n") {
-                guard line.hasPrefix("data:") else { continue }
-                let payload = line.dropFirst(5).trimmingCharacters(in: .whitespaces)
-                if let payloadData = payload.data(using: .utf8),
-                   let event = try? JSONSerialization.jsonObject(with: payloadData) as? [String: Any] {
-                    events.append(event)
-                }
+        if let id = http.value(forHTTPHeaderField: "Mcp-Session-Id") { sessionID = id }
+        guard object["method"] != nil, let requestID = object["id"] as? Int else { return nil }
+
+        // A server can wait for our reply to a ping, elicitation or sampling request
+        // before completing the original POST. Consume the stream as events arrive.
+        let isStream = http.mimeType?.lowercased() == "text/event-stream"
+        var payload = Data()
+        let limit = 16 * 1024 * 1024
+        for try await line in bytes.lines {
+            try Task.checkCancellation()
+            guard !stopped else { throw CancellationError() }
+            if isStream, !line.hasPrefix("data:") { continue }
+            let part = isStream ? line.dropFirst(5) : line[...]
+            guard payload.count + part.utf8.count < limit else {
+                throw MCPError.message("\(config.name) returned a response larger than 16 MB.")
             }
-            for event in events {
-                if let method = event["method"] as? String,
-                   let rawID = event["id"] as? NSNumber {
-                    await handleServerRequest(
-                        id: rawID.intValue,
-                        method: method,
-                        params: event["params"] as? [String: Any] ?? [:]
-                    )
-                    continue
-                }
-                if let rawID = event["id"] as? NSNumber {
-                    if requestID == nil || rawID.intValue == requestID {
-                        return event
+            payload.append(contentsOf: part.utf8)
+            payload.append(0x0A)
+            if isStream, let event = try? JSONSerialization.jsonObject(with: payload) as? [String: Any] {
+                payload.removeAll(keepingCapacity: true)
+                if let method = event["method"] as? String {
+                    if let id = event["id"], id is NSNumber || id is String {
+                        await handleServerRequest(id: id, method: method, params: event["params"] as? [String: Any] ?? [:])
                     }
+                } else if event["id"] as? Int == requestID {
+                    return event
                 }
             }
-            throw MCPError.message("\(config.name) sent no JSON-RPC event.")
         }
-        return try JSONSerialization.jsonObject(with: data) as? [String: Any]
+        guard !isStream, !payload.isEmpty else { return nil }
+        return try JSONSerialization.jsonObject(with: payload) as? [String: Any]
     }
 
-    private func handleServerRequest(id: Int, method: String, params: [String: Any]) async {
-        switch method {
-        case "elicitation/create":
-            let request = MCPElicitationRequest.make(serverName: config.name, params: params)
-            let response: MCPElicitationResponse
-            if let request, let elicit {
-                response = await elicit.handle(request)
-            } else {
-                response = .decline
-            }
-            let content = request.map { response.jsonContent(fields: $0.fields) } ?? [:]
-            _ = try? await send([
-                "jsonrpc": "2.0",
-                "id": id,
-                "result": ["action": response.action.rawValue, "content": content],
-            ])
-        case "sampling/createMessage":
-            guard let request = MCPSamplingRequest.make(serverName: config.name, params: params),
-                  let sampling else {
-                _ = try? await send([
-                    "jsonrpc": "2.0",
-                    "id": id,
-                    "error": ["code": -32601, "message": "Sampling is not available in Talos."],
-                ])
-                return
-            }
-            switch await sampling.handle(request) {
-            case .accept(let text, let model):
-                _ = try? await send([
-                    "jsonrpc": "2.0",
-                    "id": id,
-                    "result": [
-                        "role": "assistant",
-                        "content": ["type": "text", "text": text],
-                        "model": model,
-                        "stopReason": "endTurn",
-                    ],
-                ])
-            case .decline:
-                _ = try? await send([
-                    "jsonrpc": "2.0",
-                    "id": id,
-                    "error": ["code": -1, "message": "The user declined the sampling request."],
-                ])
-            case .cancel:
-                _ = try? await send([
-                    "jsonrpc": "2.0",
-                    "id": id,
-                    "error": ["code": -1, "message": "The sampling request was cancelled."],
-                ])
-            case .failure(let message):
-                _ = try? await send([
-                    "jsonrpc": "2.0",
-                    "id": id,
-                    "error": ["code": -1, "message": message],
-                ])
-            }
-        case "ping":
-            _ = try? await send(["jsonrpc": "2.0", "id": id, "result": [:]])
-        case "roots/list":
-            _ = try? await send(["jsonrpc": "2.0", "id": id, "result": ["roots": []]])
-        default:
-            _ = try? await send([
-                "jsonrpc": "2.0",
-                "id": id,
-                "error": ["code": -32601, "message": "Talos does not support \(method)."],
-            ])
-        }
-    }
-
-    private func renderContent(_ raw: Any?) -> String {
-        guard let items = raw as? [[String: Any]] else {
-            return String(describing: raw ?? "No content")
-        }
-        return items.compactMap { item -> String? in
-            if let text = item["text"] as? String { return text }
-            if let resource = item["resource"] as? [String: Any],
-               let text = resource["text"] as? String { return text }
-            return nil
-        }.joined(separator: "\n")
-    }
 }
 
 actor MCPManager {
@@ -1492,6 +1473,7 @@ actor MCPManager {
         }
     }
 
+    private var generation = UUID()
     private var clients: [UUID: Connection] = [:]
     private(set) var tools: [MCPTool] = []
     private(set) var resources: [MCPResource] = []
@@ -1513,21 +1495,29 @@ actor MCPManager {
         templates: [MCPResourceTemplate],
         errors: [String]
     ) {
-        for client in clients.values {
-            await client.stop()
-        }
-        clients.removeAll()
-
+        let request = UUID()
+        await reset(to: request)
+        guard generation == request else { return (tools, resources, resourceTemplates, []) }
         var discovered: [MCPTool] = []
         var discoveredResources: [MCPResource] = []
         var discoveredTemplates: [MCPResourceTemplate] = []
         var errors: [String] = []
         for config in configs where config.enabled {
+            guard generation == request, !Task.isCancelled else { break }
+            guard clients[config.id] == nil else {
+                errors.append("\(config.name): Duplicate MCP server identifier.")
+                continue
+            }
             let hasURL = config.url?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
             guard hasURL || !config.command.isEmpty else { continue }
             do {
                 let connection: Connection
-                if let rawURL = config.url, let url = URL(string: rawURL), hasURL {
+                if hasURL {
+                    guard let rawURL = config.url?.trimmingCharacters(in: .whitespacesAndNewlines),
+                          let url = URL(string: rawURL), let host = url.host, !host.isEmpty,
+                          ["https", "http"].contains(url.scheme?.lowercased() ?? "") else {
+                        throw MCPError.message("The MCP server URL is invalid.")
+                    }
                     let client = MCPHTTPClient(
                         config: config,
                         endpoint: url,
@@ -1542,6 +1532,10 @@ actor MCPManager {
                     try await client.start()
                     connection = .stdio(client)
                 }
+                guard request == generation, !Task.isCancelled else {
+                    await connection.stop()
+                    break
+                }
                 clients[config.id] = connection
                 discovered.append(contentsOf: (try? await connection.listTools()) ?? [])
                 discoveredResources.append(contentsOf: (try? await connection.listResources()) ?? [])
@@ -1550,6 +1544,11 @@ actor MCPManager {
                 errors.append("\(config.name): \(error.localizedDescription)")
             }
         }
+        guard generation == request else { return (tools, resources, resourceTemplates, []) }
+        if Task.isCancelled {
+            await stopAll()
+            return (tools, resources, resourceTemplates, [])
+        }
         tools = discovered
         resources = discoveredResources
         resourceTemplates = discoveredTemplates
@@ -1557,21 +1556,27 @@ actor MCPManager {
     }
 
     func refreshResources() async -> ([MCPResource], [MCPResourceTemplate]) {
+        let request = generation
         var discovered: [MCPResource] = []
         var templates: [MCPResourceTemplate] = []
         for client in clients.values {
             discovered.append(contentsOf: (try? await client.listResources()) ?? [])
             templates.append(contentsOf: (try? await client.listResourceTemplates()) ?? [])
         }
+        guard generation == request, !Task.isCancelled else { return (resources, resourceTemplates) }
         resources = discovered
         resourceTemplates = templates
         return (discovered, templates)
     }
 
-    func readResource(uri: String) async -> Result<MCPResourceContent, Error> {
-        let serverID = tools.first(where: { $0.uiResourceUri == uri })?.serverID
-            ?? resources.first(where: { $0.uri == uri })?.serverID
-        guard let serverID, let client = clients[serverID] else {
+    func readResource(uri: String, serverID: UUID? = nil) async -> Result<MCPResourceContent, Error> {
+        var owners = Set(tools.lazy.filter { $0.uiResourceUri == uri }.map(\.serverID))
+        owners.formUnion(resources.lazy.filter { $0.uri == uri }.map(\.serverID))
+        if let serverID { owners.formIntersection([serverID]) }
+        guard owners.count <= 1 else {
+            return .failure(MCPError.message("Multiple servers advertise \(uri). Select a server first."))
+        }
+        guard let owner = owners.first, let client = clients[owner] else {
             return .failure(MCPError.message("No connected server advertises \(uri)."))
         }
         do {
@@ -1598,12 +1603,18 @@ actor MCPManager {
     }
 
     func stopAll() async {
-        for client in clients.values {
-            await client.stop()
-        }
+        await reset(to: UUID())
+    }
+
+    private func reset(to id: UUID) async {
+        // Detach the old connections before the first suspension. A concurrent
+        // reload owns any clients it installs while these are shutting down.
+        generation = id
+        let previous = clients.values
         clients.removeAll()
         tools = []
         resources = []
         resourceTemplates = []
+        for client in previous { await client.stop() }
     }
 }

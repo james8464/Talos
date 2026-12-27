@@ -8,6 +8,7 @@ struct SubagentOutcome {
     let steps: [String]
     let usage: TokenUsage
     let hitStepLimit: Bool
+    var completedEdit = false
 
     var report: String {
         var lines = [
@@ -44,7 +45,13 @@ struct SubagentEngine {
     var maxDepth: Int = 2
     var historyCharacterBudget = 32_000
     var nestedRunner: (@MainActor (ToolCall, Int) async -> ToolResult)? = nil
+    var isCurrent: @MainActor () -> Bool = { true }
     let complete: @MainActor ([ChatMessage]) async throws -> (String, TokenUsage)
+
+    private func checkRun() throws {
+        try Task.checkCancellation()
+        guard isCurrent() else { throw ToolError.message(RunCheckpoint.PauseReason.destinationChanged.message) }
+    }
 
     func run() async throws -> SubagentOutcome {
         var context = specialist?.scoped(to: self.context) ?? self.context
@@ -64,12 +71,13 @@ struct SubagentEngine {
         let limit = max(1, maxSteps)
 
         var lastStatus: ToolStatus?
+        var editSucceeded = false
         var failures = ToolFailureTracker()
         var reads = UnchangedReadTracker()
         for _ in 0..<limit {
-            try Task.checkCancellation()
+            try checkRun()
             let (raw, used) = try await complete(initial + compactHistory(&history, earlierResults: &earlierResults))
-            try Task.checkCancellation()
+            try checkRun()
             usage = TokenUsage(
                 prompt: usage.prompt + used.prompt,
                 completion: usage.completion + used.completion,
@@ -91,7 +99,8 @@ struct SubagentEngine {
                     summary: parsed.cleaned,
                     steps: steps,
                     usage: usage,
-                    hitStepLimit: false
+                    hitStepLimit: false,
+                    completedEdit: editSucceeded && lastStatus == .succeeded
                 )
             }
 
@@ -108,7 +117,7 @@ struct SubagentEngine {
                 continue
             }
             for (offset, call) in parsed.calls.enumerated() {
-                try Task.checkCancellation()
+                try checkRun()
                 let result: ToolResult
                 if let specialist, !specialist.permits(call, in: context) {
                     result = .denied("Agent \(specialist.name) cannot use \(call.name) with this scope.")
@@ -123,7 +132,10 @@ struct SubagentEngine {
                 } else {
                     result = await runner.run(call)
                 }
-                try Task.checkCancellation()
+                try checkRun()
+                if ["write_file", "apply_patch", "create_document"].contains(call.name) {
+                    editSucceeded = result.status == .succeeded
+                }
                 if reads.record(call, result: result) {
                     throw ToolError.message(RunCheckpoint.PauseReason.unchangedReads.message)
                 }

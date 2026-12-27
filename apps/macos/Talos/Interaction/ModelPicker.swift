@@ -270,4 +270,3 @@ struct SpeedMenu: View {
         .help(Text("Response speed — \(settings.speed.summary)"))
     }
 }
-

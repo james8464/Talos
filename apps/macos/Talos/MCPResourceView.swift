@@ -99,7 +99,10 @@ struct MCPResourceView: View {
     private func load() async {
         loading = true
         error = nil
-        switch await model.readMCPResource(uri: resource.uri) {
+        content = nil
+        let result = await model.readMCPResource(uri: resource.uri, serverID: resource.serverID)
+        guard !Task.isCancelled else { return }
+        switch result {
         case .success(let value):
             content = value
         case .failure(let failure):

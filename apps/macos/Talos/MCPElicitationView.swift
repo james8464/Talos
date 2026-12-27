@@ -9,20 +9,13 @@ struct MCPElicitationView: View {
         self.request = request
         var initial: [String: String] = [:]
         for field in request.fields {
-            switch field.kind {
-            case .boolean:
-                initial[field.name] = field.defaultValue == "true" ? "true" : "false"
-            default:
-                initial[field.name] = field.defaultValue ?? ""
-            }
+            initial[field.name] = field.initialValue
         }
         _values = State(initialValue: initial)
     }
 
     private var complete: Bool {
-        request.fields
-            .filter(\.required)
-            .allSatisfy { !(values[$0.name] ?? "").trimmingCharacters(in: .whitespaces).isEmpty }
+        request.fields.allSatisfy { $0.accepts(values[$0.name] ?? "") }
     }
 
     var body: some View {
@@ -86,6 +79,7 @@ struct MCPElicitationView: View {
         }
         .padding(20)
         .frame(width: 540)
+        .interactiveDismissDisabled()
     }
 
     @ViewBuilder

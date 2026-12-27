@@ -115,11 +115,15 @@ actor BackgroundCommands {
         }.sorted { $0.startedAt > $1.startedAt }
     }
     func get(_ id: UUID, workspace: String) -> BackgroundCommandRecord? {
-        list(workspace: workspace).first { $0.id == id }
+        guard var record = records[id],
+              record.workspace == URL(fileURLWithPath: workspace).standardizedFileURL.path else { return nil }
+        if let active = running[id] { record.output = active.capture.text }
+        return record
     }
     @discardableResult
     func stop(_ id: UUID, workspace: String, timedOut: Bool = false) -> Bool {
-        guard get(id, workspace: workspace)?.status == .running, let active = running[id] else { return false }
+        guard records[id]?.workspace == URL(fileURLWithPath: workspace).standardizedFileURL.path,
+              records[id]?.status == .running, let active = running[id], active.process.isRunning else { return false }
         active.timer?.cancel()
         records[id]?.status = timedOut ? .timedOut : .stopped
         terminate(active.process)
@@ -147,11 +151,11 @@ actor BackgroundCommands {
     }
     private func finished(_ id: UUID, code: Int32) async {
         guard let active = running[id] else { return }
+        active.timer?.cancel()
         // Allow the final readability callback to deliver trailing bytes.
         let deadline = Date().addingTimeInterval(1)
         while !active.capture.atEnd && Date() < deadline { try? await Task.sleep(nanoseconds: 10_000_000) }
         guard running.removeValue(forKey: id) != nil else { return }
-        active.timer?.cancel()
         active.pipe.fileHandleForReading.readabilityHandler = nil
         if let profile = active.profile { try? FileManager.default.removeItem(at: profile) }
         records[id]?.output = active.capture.text

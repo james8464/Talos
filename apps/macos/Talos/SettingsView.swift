@@ -288,7 +288,7 @@ private struct GeneralSettingsView: View {
                         .foregroundStyle(.secondary)
                 } else {
                     Picker("Reasoning", selection: Binding(
-                        get: { model.reasoningSelection ?? model.modelCapabilities.reasoningOptions[0].id },
+                        get: { model.reasoningSelection ?? model.modelCapabilities.reasoningOptions.first?.id ?? "" },
                         set: { model.setReasoning($0) }
                     )) {
                         ForEach(model.modelCapabilities.reasoningOptions) { option in
@@ -1273,6 +1273,7 @@ private struct MCPSettingsView: View {
             }
 
             Section {
+                let values: [String]? = useHTTP ? [] : MCPServerConfig.parseArguments(arguments)
                 TextField("Name", text: $name)
                     .textFieldStyle(.roundedBorder)
                     .accessibilityLabel("MCP server name")
@@ -1288,15 +1289,18 @@ private struct MCPSettingsView: View {
                         .textFieldStyle(.roundedBorder).accessibilityLabel("MCP command")
                     TextField("Arguments", text: $arguments)
                         .textFieldStyle(.roundedBorder).accessibilityLabel("MCP arguments")
+                    if values == nil {
+                        Text("Close all quotes and finish any escape sequence in Arguments.")
+                            .font(.caption)
+                            .foregroundStyle(.red)
+                    }
                 }
                 Button("Add Server") {
-                    let values = arguments
-                        .split(whereSeparator: { $0.isWhitespace })
-                        .map(String.init)
+                    guard let values else { return }
                     settings.addMCPServer(MCPServerConfig(
                         name: name.isEmpty ? "MCP" : name,
                         command: useHTTP ? "" : command,
-                        args: useHTTP ? [] : values,
+                        args: values,
                         url: useHTTP ? url : nil
                     ))
                     name = ""
@@ -1306,7 +1310,7 @@ private struct MCPSettingsView: View {
                     Task { await model.reloadMCP() }
                 }
                 .disabled(
-                    settings.managedMCPLocked
+                    settings.managedMCPLocked || values == nil
                         || (useHTTP ? url : command).trimmingCharacters(in: .whitespaces).isEmpty
                 )
             } header: {
@@ -1861,6 +1865,7 @@ private struct AdvancedSettingsView: View {
             Section("Reset") {
                 Button("Restore Generation Defaults") {
                     settings.resetGeneration()
+                    Task { await model.refreshCapabilities() }
                 }
             }
         }

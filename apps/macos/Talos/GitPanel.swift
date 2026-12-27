@@ -10,6 +10,7 @@ struct GitPanelView: View {
     @State private var showDiagnostics = false
     @State private var selected: GitChangedFile?
     @State private var diff = ""
+    @State private var diffRequest = UUID()
     @State private var commitMessage = ""
     @State private var busy = false
     @State private var notice: String?
@@ -159,6 +160,7 @@ struct GitPanelView: View {
                 showDiagnostics = true
             }
         }
+        .onChange(of: model.projectURL) { selected = nil; notice = nil; refresh() }
         .onChange(of: selected) { _, file in
             guard let file else {
                 diff = ""
@@ -173,20 +175,26 @@ struct GitPanelView: View {
         busy = true
         Task {
             await model.refreshGit()
-            if let selected,
-               !model.gitStatus.files.contains(where: { $0.id == selected.id }) {
-                self.selected = nil
-                diff = ""
-            }
+            refreshSelection()
             busy = false
         }
     }
 
+    private func refreshSelection() {
+        guard let selected else { return }
+        let updated = model.gitStatus.files.first { $0.path == selected.path }
+        if updated == selected { loadDiff(selected) }
+        else { self.selected = updated }
+    }
+
     private func loadDiff(_ file: GitChangedFile) {
         let root = model.projectURL
+        let request = UUID()
+        diffRequest = request
+        diff = ""
         Task {
             let output = await GitService.diff(in: root, path: file.path)
-            guard selected?.id == file.id, model.projectURL == root else { return }
+            guard request == diffRequest, selected?.id == file.id, model.projectURL == root else { return }
             diff = output
         }
     }
@@ -198,6 +206,7 @@ struct GitPanelView: View {
             case .success:
                 notice = "Staged all changes."
                 await model.refreshGit()
+                refreshSelection()
             case .failure(let error):
                 notice = error.localizedDescription
             }
@@ -213,9 +222,7 @@ struct GitPanelView: View {
                 notice = output.isEmpty ? "Committed." : output
                 commitMessage = ""
                 await model.refreshGit()
-                if let selected {
-                    loadDiff(selected)
-                }
+                refreshSelection()
             case .failure(let error):
                 notice = error.localizedDescription
             }

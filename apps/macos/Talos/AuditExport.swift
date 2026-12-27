@@ -15,12 +15,17 @@ enum AuditExport {
         managedPolicy: Bool
     ) -> [String: Any] {
         let formatter = ISO8601DateFormatter()
+        let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "unknown"
+        var sessionTokens: [UUID: Int] = [:]
+        for record in usage {
+            guard let id = record.sessionID, record.promptTokens >= 0, record.completionTokens >= 0 else { continue }
+            let (tokens, invalid) = record.promptTokens.addingReportingOverflow(record.completionTokens)
+            let (total, overflow) = sessionTokens[id, default: 0].addingReportingOverflow(tokens)
+            sessionTokens[id] = invalid || overflow ? Int.max : total
+        }
         let sessionRows: [[String: Any]] = sessions
             .sorted { $0.updatedAt > $1.updatedAt }
             .map { session in
-                let tokens = usage
-                    .filter { $0.sessionID == session.id }
-                    .reduce(0) { $0 + $1.total }
                 return [
                     "id": session.id.uuidString,
                     "title": session.title,
@@ -31,7 +36,7 @@ enum AuditExport {
                     "messageCount": session.messages.count,
                     "forkedFromSessionID": session.forkedFromSessionID?.uuidString ?? NSNull(),
                     "approvedTools": session.approvedTools,
-                    "tokens": tokens,
+                    "tokens": sessionTokens[session.id, default: 0],
                 ]
             }
         let usageRows: [[String: Any]] = usage.map { record in
@@ -58,7 +63,7 @@ enum AuditExport {
         return [
             "schema": schema,
             "generatedAt": formatter.string(from: Date()),
-            "app": ["name": "Talos", "version": "1.0"],
+            "app": ["name": "Talos", "version": version],
             "workspace": workspace,
             "model": model,
             "policy": [

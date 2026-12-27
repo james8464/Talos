@@ -118,6 +118,42 @@ struct EditHistory: Codable, Equatable, Sendable {
         return try? capture(paths: [String(file.path.dropFirst(prefix.count))], in: root)
     }
 
+    /// Model-provided snippets and language server offsets apply to a precise
+    /// version of one file. Use the same conflict check and atomic replacement
+    /// as undo, preserving permissions and refusing links or new files.
+    struct TextEdit {
+        let root: URL
+        let capture: Capture
+        let path: String
+        let original: Snapshot
+        let bytes: Data
+
+        init(file: URL, in root: URL) throws {
+            guard let capture = EditHistory.prepare(file: file, in: root),
+                  let (path, original) = capture.files.first,
+                  let bytes = original.data, !bytes.contains(0),
+                  String(data: bytes, encoding: .utf8) != nil else {
+                throw ToolError.message("Use an existing regular UTF-8 file up to 256 KiB inside the workspace. For larger files use apply_patch.")
+            }
+            self.root = root
+            self.capture = capture
+            self.path = path
+            self.original = original
+            self.bytes = bytes
+        }
+
+        func commit(_ data: Data) throws {
+            try Task.checkCancellation()
+            guard data.count <= EditHistory.fileLimit, !data.contains(0) else {
+                throw ToolError.message("The resulting text must be at most 256 KiB and contain no null bytes.")
+            }
+            guard WorkspacePath.canonical(root).path == capture.workspace else {
+                throw ToolError.message("The workspace changed during the edit.")
+            }
+            try Snapshot(data: data, mode: original.mode).restore(path, in: root, replacing: original)
+        }
+    }
+
     static func prepare(patch: String, in root: URL) -> Capture? {
         guard patch.utf8.count <= fileLimit else { return nil }
         // Only ordinary unified diffs have one unambiguous path per file.

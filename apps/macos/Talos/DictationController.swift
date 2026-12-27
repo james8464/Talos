@@ -26,8 +26,13 @@ final class DictationController: ObservableObject {
     private var audioEngine: AVAudioEngine?
     private var request: SFSpeechAudioBufferRecognitionRequest?
     private var task: SFSpeechRecognitionTask?
+    private var recordingID: UUID?
+
     func start() {
-        Task { await startRecording() }
+        guard recordingID == nil else { return }
+        let id = UUID()
+        recordingID = id
+        Task { await startRecording(id: id) }
     }
 
     func stop() {
@@ -35,6 +40,7 @@ final class DictationController: ObservableObject {
     }
 
     func cancel() {
+        recordingID = nil
         task?.cancel()
         task = nil
         request?.endAudio()
@@ -46,10 +52,11 @@ final class DictationController: ObservableObject {
         transcript = ""
     }
 
-    private func startRecording() async {
-        guard !isRecording else { return }
+    private func startRecording(id: UUID) async {
+        guard recordingID == id else { return }
+        defer { if recordingID == id && !isRecording { recordingID = nil } }
         error = nil
-        guard await ensurePermissions() else { return }
+        guard await ensurePermissions(id: id), recordingID == id else { return }
         guard let recognizer = SFSpeechRecognizer(locale: Locale.current),
               recognizer.isAvailable else {
             error = "Speech recognition is not available right now."
@@ -87,6 +94,7 @@ final class DictationController: ObservableObject {
         isRecording = true
         task = recognizer.recognitionTask(with: request) { [weak self] result, error in
             Task { @MainActor in
+                guard self?.recordingID == id else { return }
                 self?.handle(result: result, error: error)
             }
         }
@@ -111,6 +119,7 @@ final class DictationController: ObservableObject {
     }
 
     private func finishRecording(keepTranscript: Bool) {
+        recordingID = nil
         guard isRecording else { return }
         isRecording = false
         audioEngine?.stop()
@@ -125,8 +134,9 @@ final class DictationController: ObservableObject {
         }
     }
 
-    private func ensurePermissions() async -> Bool {
+    private func ensurePermissions(id: UUID) async -> Bool {
         let speech = await Self.requestSpeechAuthorizationIfNeeded()
+        guard recordingID == id else { return false }
         speechStatus = speech
         guard speech == .authorized else {
             error = "Speech recognition permission is required. Enable Talos in System Settings → Privacy & Security → Speech Recognition."
@@ -138,6 +148,7 @@ final class DictationController: ObservableObject {
             let granted = await AVCaptureDevice.requestAccess(for: .audio)
             microphone = granted ? .authorized : .denied
         }
+        guard recordingID == id else { return false }
         microphoneStatus = microphone
         guard microphone == .authorized else {
             error = "Microphone permission is required. Enable Talos in System Settings → Privacy & Security → Microphone."
@@ -221,10 +232,13 @@ final class DictationController: ObservableObject {
             request.requiresOnDeviceRecognition = true
         }
         return try await withCheckedThrowingContinuation { continuation in
+            let lock = NSLock()
             var resumed = false
             let finish: (Result<String, Error>) -> Void = { result in
-                guard !resumed else { return }
+                lock.lock()
+                guard !resumed else { lock.unlock(); return }
                 resumed = true
+                lock.unlock()
                 continuation.resume(with: result)
             }
             let task = recognizer.recognitionTask(with: request) { result, error in

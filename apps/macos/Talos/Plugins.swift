@@ -60,6 +60,7 @@ final class PluginStore: ObservableObject {
 
     private var localCatalogs: [PluginCatalog] = []
     private var remoteCatalogs: [PluginCatalog] = []
+    private var catalogRequest = UUID()
 
     private let defaults: UserDefaults
     private let session: URLSession
@@ -120,6 +121,17 @@ final class PluginStore: ObservableObject {
         }
     }
 
+    private static func manifest(at root: URL) -> [String: Any]? {
+        let file = root.appendingPathComponent("plugin.json")
+        guard let folder = try? root.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey]),
+              folder.isDirectory == true, folder.isSymbolicLink != true,
+              let attributes = try? file.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey]),
+              attributes.isRegularFile == true, attributes.isSymbolicLink != true,
+              let size = attributes.fileSize, size <= 2_000_000,
+              let data = try? Data(contentsOf: file) else { return nil }
+        return try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+    }
+
     func reload() {
         var found: [PluginManifest] = []
         guard let entries = try? FileManager.default.contentsOfDirectory(
@@ -128,14 +140,11 @@ final class PluginStore: ObservableObject {
             options: [.skipsHiddenFiles]
         ) else {
             plugins = []
+            installedPlugins = []
             return
         }
         for entry in entries {
-            let manifestURL = entry.appendingPathComponent("plugin.json")
-            guard let data = try? Data(contentsOf: manifestURL),
-                  let raw = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-                continue
-            }
+            guard let raw = Self.manifest(at: entry) else { continue }
             let name = raw["name"] as? String ?? entry.lastPathComponent
             let description = raw["description"] as? String ?? ""
             let skills = (raw["skills"] as? [Any])?.compactMap { $0 as? String } ?? []
@@ -168,7 +177,6 @@ final class PluginStore: ObservableObject {
         installedPlugins = loadInstalled().filter { installed in
             FileManager.default.fileExists(atPath: installed.path)
         }
-        saveInstalled()
     }
 
     func setEnabled(_ plugin: PluginManifest, _ enabled: Bool) {
@@ -213,6 +221,10 @@ final class PluginStore: ObservableObject {
     }
 
     func loadRemoteCatalog(urlString: String, publicKeyBase64: String) async {
+        let requestID = UUID()
+        catalogRequest = requestID
+        remoteCatalogs.removeAll()
+        mergeCatalogs()
         let environment = ProcessInfo.processInfo.environment
         let rawURL = urlString.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             ? (environment["TALOS_PLUGIN_CATALOG_URL"] ?? "")
@@ -223,8 +235,6 @@ final class PluginStore: ObservableObject {
         guard !rawURL.isEmpty else {
             remoteCatalogStatus = String(localized: "Not configured")
             remoteCatalogError = nil
-            remoteCatalogs = []
-            mergeCatalogs()
             return
         }
         guard let url = URL(string: rawURL),
@@ -235,11 +245,12 @@ final class PluginStore: ObservableObject {
             return
         }
         do {
-                var request = URLRequest(url: url)
+            var request = URLRequest(url: url)
             request.timeoutInterval = 15
             request.cachePolicy = .reloadIgnoringLocalCacheData
             request.setValue("application/json", forHTTPHeaderField: "Accept")
             let (data, response) = try await session.data(for: request)
+            guard catalogRequest == requestID else { return }
             guard let http = response as? HTTPURLResponse, http.statusCode == 200 else {
                 throw PluginError.message("Catalog server answered \((response as? HTTPURLResponse)?.statusCode ?? -1).")
             }
@@ -273,6 +284,7 @@ final class PluginStore: ObservableObject {
             remoteCatalogError = nil
             mergeCatalogs()
         } catch {
+            guard catalogRequest == requestID else { return }
             remoteCatalogStatus = String(localized: "Failed")
             remoteCatalogError = error.localizedDescription
         }
@@ -374,7 +386,7 @@ final class PluginStore: ObservableObject {
 
     func update(_ plugin: CatalogPlugin, catalog: String) async throws {
         let id = try safeID(plugin.id)
-        guard installedPlugin(id: id) != nil else {
+        guard let original = installedPlugin(id: id) else {
             throw PluginError.message("\(plugin.name) is not installed.")
         }
         var visiting = Set<String>()
@@ -388,17 +400,21 @@ final class PluginStore: ObservableObject {
         let prepared = try await prepareSource(for: plugin)
         defer { prepared.cleanup?() }
         let destination = directory.appendingPathComponent(id, isDirectory: true)
+        guard installedPlugin(id: id) == original else {
+            throw PluginError.message("The installed plugin changed during the update. Try again.")
+        }
         let staging = directory.appendingPathComponent(".\(id)-update-\(UUID().uuidString)", isDirectory: true)
+        let backup = directory.appendingPathComponent(".\(id)-backup-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: staging) }
         try copyPlugin(from: prepared.url, to: staging)
+        try FileManager.default.moveItem(at: destination, to: backup)
         do {
-            if FileManager.default.fileExists(atPath: destination.path) {
-                try FileManager.default.removeItem(at: destination)
-            }
             try FileManager.default.moveItem(at: staging, to: destination)
         } catch {
-            try? FileManager.default.removeItem(at: staging)
+            try FileManager.default.moveItem(at: backup, to: destination)
             throw PluginError.message("Could not replace \(plugin.name): \(error.localizedDescription)")
         }
+        try? FileManager.default.removeItem(at: backup)
         var installed = loadInstalled()
         if let index = installed.firstIndex(where: { $0.id == id }) {
             installed[index].version = plugin.version
@@ -538,7 +554,7 @@ final class PluginStore: ObservableObject {
         var result = catalog
         result.plugins = catalog.plugins.map { plugin in
             var copy = plugin
-            if !copy.source.hasPrefix("/"), !copy.source.hasPrefix("file://") {
+            if !copy.source.hasPrefix("/"), URL(string: copy.source)?.scheme == nil {
                 copy.source = base.appendingPathComponent(copy.source).standardizedFileURL.path
             }
             return copy
@@ -574,6 +590,9 @@ final class PluginStore: ObservableObject {
     }
 
     private func copyPlugin(from source: URL, to destination: URL) throws {
+        guard Self.manifest(at: source) != nil else {
+            throw PluginError.message("The plugin must have a valid plugin.json file.")
+        }
         try FileManager.default.createDirectory(
             at: destination.deletingLastPathComponent(),
             withIntermediateDirectories: true

@@ -28,6 +28,11 @@ struct LiveAgent {
         }
         let name = CommandLine.arguments.dropFirst(3).first ?? "qwen3.5:2b-q4_K_M"
         let endpoint = "http://127.0.0.1:11434"
+        let policy = ManagedPolicyLoader.load()
+        guard policy.error == nil, policy.policy?.hooks?.isEmpty != false,
+              policy.policy?.mcpServers?.isEmpty != false else {
+            throw Failure("Live checks need an isolated workspace without managed hooks or connectors.")
+        }
         guard try await OllamaClient().models().contains(where: { $0.name == name }) else {
             throw Failure("Ollama must already have \(name) installed.")
         }
@@ -50,11 +55,13 @@ struct LiveAgent {
             "autoReviewTools": false, "notifyOnFinish": false, "enableComputerUse": false,
             "enableShell": false, "enableWeb": false, "enableBrowser": false, "enablePlan": false,
             "enableSemanticIndex": false, "enableLSP": false, "enableFileEdits": true,
+            "remoteEnabled": false, "networkAccess": false, "approvalPolicy": ApprovalPolicy.onRequest.rawValue,
             "keepAlive": "5s", "exactProviderTokenCounting": false,
             "temperature": 0.0, "maxToolSteps": mode == "project" ? 8 : (editing ? 7 : 4), "sandboxMode": editing ? "workspaceWrite" : "readOnly"
         ], forName: UserDefaults.argumentDomain)
         let model = AppModel()
         let deadline = ContinuousClock.now + .seconds(165)
+        var approvedWrite = false
         func wait(until ready: () -> Bool) async throws {
             while !ready() {
                 if let request = model.pendingApproval {
@@ -63,6 +70,7 @@ struct LiveAgent {
                         model.resolveApproval(.deny)
                         throw Failure("Unexpected approval request")
                     }
+                    approvedWrite = true
                     model.resolveApproval(.allowOnce)
                 }
                 guard ContinuousClock.now < deadline else {
@@ -105,6 +113,9 @@ struct LiveAgent {
         }
         guard model.choice == ModelChoice(provider: .local, id: name),
               model.settings.localURL == endpoint, model.settings.sandboxMode == (editing ? .workspaceWrite : .readOnly),
+              model.settings.approvalPolicy == .onRequest, !model.settings.networkAccess,
+              !model.settings.enableShell, !model.settings.enableComputerUse, !model.settings.enableBrowser,
+              !model.settings.enableWeb, model.settings.enableFileEdits,
               model.projectURL.standardizedFileURL.path == workspace.standardizedFileURL.path, let id = model.selectedID,
               await model.submitWithHooks(task, sessionID: id) else {
             throw Failure("Unexpected provider, workspace or submission failure.")
@@ -122,21 +133,27 @@ struct LiveAgent {
         if editing {
             let actions = session.messages.filter { $0.toolStatus == .succeeded }
             let updated = try String(contentsOf: source, encoding: .utf8)
-            let expected = original.replacingOccurrences(of: "x - 1", with: "x + \(step)")
-            guard let write = actions.firstIndex(where: { $0.toolName == "write_file" }),
+            let lines = updated.components(separatedBy: .newlines)
+            let function = lines.dropFirst().joined().filter { !$0.isWhitespace }
+            let signature = "funcincrement(_x:Int)->Int"
+            guard approvedWrite, lines.first == "// ID \(value)",
+                  [signature + "{x+\(step)}", signature + "{returnx+\(step)}"].contains(function),
+                  let write = actions.firstIndex(where: { $0.toolName == "write_file" }),
                   actions[..<write].contains(where: { $0.toolName == "read_file" && $0.text.contains(value) }),
                   mode != "project" || actions[..<write].contains(where: { $0.toolName == "read_file" && $0.text.contains(spec) }),
                   actions.dropFirst(write + 1).contains(where: {
                       $0.toolName == "read_file" && $0.text.contains(value) && $0.text.contains("+")
-                  }),
-                  updated.replacingOccurrences(of: "return ", with: "").filter({ !$0.isWhitespace })
-                    == expected.filter({ !$0.isWhitespace }) else {
+                  }) else {
                 throw Failure("Expected a read, approved correction, preserved ID and read-back")
             }
             // Type-check only the validated arithmetic fixture. Never execute generated code.
+            let verifier = home.appendingPathComponent("Verify.swift")
+            try "let verifiedIncrement: (Int) -> Int = increment\n".write(
+                to: verifier, atomically: true, encoding: .utf8)
             let check = Process()
             check.executableURL = URL(fileURLWithPath: "/usr/bin/xcrun")
-            check.arguments = ["swiftc", "-typecheck", "-module-cache-path", home.appendingPathComponent("modules").path, source.path]
+            check.arguments = ["swiftc", "-typecheck", "-module-cache-path",
+                               home.appendingPathComponent("modules").path, source.path, verifier.path]
             try check.run()
             check.waitUntilExit()
             guard check.terminationStatus == 0 else { throw Failure("Edited source did not type-check") }

@@ -69,7 +69,7 @@ actor SemanticIndex {
         var chunks: [SemanticChunk]
         var files: [String: FileState]
         var builtAt: Date
-        var fingerprint: String
+        let fileTokens: [String: Set<String>]
         var cachedFiles: Int
     }
 
@@ -169,7 +169,7 @@ actor SemanticIndex {
         let root = workspace.resolvingSymlinksInPath().standardizedFileURL
         try await build(root: root, force: false)
         let key = root.path
-        let index = indexes[key] ?? WorkspaceIndex(chunks: [], files: [:], builtAt: Date(), fingerprint: "", cachedFiles: 0)
+        let index = indexes[key] ?? WorkspaceIndex(chunks: [], files: [:], builtAt: Date(), fileTokens: [:], cachedFiles: 0)
         let queryFloats = queryVector
         var prefix = pathPrefix?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         if prefix.hasPrefix("./") { prefix.removeFirst(2) }
@@ -179,17 +179,16 @@ actor SemanticIndex {
 
         // File-level corpus statistics. Rare query terms should matter more than
         // words that appear in most files ("model", "session", "settings").
-        var fileTokens: [String: Set<String>] = [:]
+        let fileTokens = index.fileTokens
         var documentFrequency: [String: Int] = [:]
-        for chunk in index.chunks where prefix.isEmpty || chunk.path.hasPrefix(prefix) {
-            fileTokens[chunk.path, default: []].formUnion(chunk.tokens)
-        }
-        for tokens in fileTokens.values {
-            for token in tokens {
+        var fileCount = 0
+        for (path, tokens) in fileTokens where prefix.isEmpty || path.hasPrefix(prefix) {
+            fileCount += 1
+            for token in queryTokens where tokens.contains(token) {
                 documentFrequency[token, default: 0] += 1
             }
         }
-        let fileCount = max(fileTokens.count, 1)
+        fileCount = max(fileCount, 1)
         func idf(_ token: String) -> Double {
             log(1.0 + Double(fileCount) / Double(1 + (documentFrequency[token] ?? 0)))
         }
@@ -201,27 +200,18 @@ actor SemanticIndex {
         let queryWeights = Dictionary(uniqueKeysWithValues: queryTokens.map { ($0, idf($0)) })
         let totalWeight = queryWeights.values.reduce(0, +)
 
-        func fractionMatches(_ document: Set<String>) -> Double {
-            guard !queryTokens.isEmpty else { return 0 }
-            var matched = 0.0
-            for query in queryTokens where document.contains(where: { matches(query, $0) }) {
-                matched += 1
-            }
-            return matched / Double(queryTokens.count)
-        }
-
-        func weightedMatches(_ document: Set<String>) -> Double {
-            guard !queryTokens.isEmpty, totalWeight > 0 else { return 0 }
-            var matched = 0.0
-            var used = Set<String>()
-            for query in queryTokens {
-                guard !used.contains(query) else { continue }
-                if document.contains(where: { matches(query, $0) }) {
-                    matched += queryWeights[query] ?? 0
-                    used.insert(query)
+        // Compute both signals together, checking the hash table before
+        // falling back to a prefix scan. Query tokens are already unique.
+        func coverage(_ document: Set<String>) -> (fraction: Double, weighted: Double) {
+            guard !queryTokens.isEmpty, totalWeight > 0 else { return (0, 0) }
+            var count = 0, weight = 0.0
+            for (term, value) in queryWeights {
+                if document.contains(term) || (term.count >= 4 && document.contains(where: { matches(term, $0) })) {
+                    count += 1
+                    weight += value
                 }
             }
-            return matched / totalWeight
+            return (Double(count) / Double(queryTokens.count), weight / totalWeight)
         }
 
         let prioritizeTests = !queryTokens.isDisjoint(with: Self.testQueryTerms)
@@ -229,6 +219,7 @@ actor SemanticIndex {
         var fileSignals: [String: (lexical: Double, path: Double, basename: Double, scale: Double)] = [:]
         var bestByPath: [String: (score: Double, chunk: SemanticChunk)] = [:]
         for chunk in index.chunks where prefix.isEmpty || chunk.path.hasPrefix(prefix) {
+            try Task.checkCancellation()
             let signals: (lexical: Double, path: Double, basename: Double, scale: Double)
             if let existing = fileSignals[chunk.path] {
                 signals = existing
@@ -242,16 +233,17 @@ actor SemanticIndex {
                     exactNameBoost = basename.count >= 5 && queryTokens.contains(basename) ? 0.10 : 0
                 }
                 signals = (
-                    weightedMatches(fileTokens[chunk.path] ?? []),
-                    fractionMatches(chunk.pathTokens),
-                    Self.basenameWeight * fractionMatches(chunk.basenameTokens) + exactNameBoost,
+                    coverage(fileTokens[chunk.path] ?? []).weighted,
+                    coverage(chunk.pathTokens).fraction,
+                    Self.basenameWeight * coverage(chunk.basenameTokens).fraction + exactNameBoost,
                     Self.sourceWeight(for: file, prioritizeTests: prioritizeTests)
                 )
                 fileSignals[chunk.path] = signals
             }
             let cosine = Self.cosine(queryFloats, chunk.vector)
-            let lexical = (1 - idfBlend) * fractionMatches(chunk.tokens) + idfBlend * weightedMatches(chunk.tokens)
-            let declarationBoost = fractionMatches(chunk.declarationTokens)
+            let coverageSignals = coverage(chunk.tokens)
+            let lexical = (1 - idfBlend) * coverageSignals.fraction + idfBlend * coverageSignals.weighted
+            let declarationBoost = coverage(chunk.declarationTokens).fraction
             let score = (
                 Self.cosineWeight * cosine
                 + Self.lexicalWeight * lexical
@@ -321,10 +313,11 @@ actor SemanticIndex {
         var reusedFiles = 0
 
         for url in candidates {
+            try Task.checkCancellation()
             guard let attributes = try? url.resourceValues(forKeys: [.contentModificationDateKey, .fileSizeKey]),
                   let modified = attributes.contentModificationDate,
                   let size = attributes.fileSize else { continue }
-            let relative = url.path.replacingOccurrences(of: root.path + "/", with: "")
+            let relative = String(url.path.dropFirst(root.path == "/" ? 1 : root.path.count + 1))
 
             if size > 300_000 {
                 files[relative] = FileState(modified: modified, size: size, chunkCount: 0)
@@ -335,6 +328,8 @@ actor SemanticIndex {
                let cached = cachedEntries[relative],
                cached.size == size,
                cached.modified == modified {
+                let pathTokens = Self.tokens(relative)
+                let basenameTokens = Self.tokens(url.deletingPathExtension().lastPathComponent)
                 let loaded = cached.chunks.map { chunk in
                     SemanticChunk(
                         path: relative,
@@ -343,8 +338,8 @@ actor SemanticIndex {
                         text: chunk.text,
                         vector: chunk.vector,
                         tokens: Self.tokens(relative + "\n" + chunk.text),
-                        pathTokens: Self.tokens(relative),
-                        basenameTokens: Self.tokens(URL(fileURLWithPath: relative).deletingPathExtension().lastPathComponent),
+                        pathTokens: pathTokens,
+                        basenameTokens: basenameTokens,
                         declarationTokens: Self.declarationTokens(chunk.text)
                     )
                 }
@@ -386,17 +381,13 @@ actor SemanticIndex {
             )
         }
 
-        var hasher = Hasher()
-        for (path, state) in files.sorted(by: { $0.key < $1.key }) {
-            hasher.combine(path)
-            hasher.combine(state.size)
-            hasher.combine(state.modified.timeIntervalSince1970)
-        }
+        var fileTokens: [String: Set<String>] = [:]
+        for chunk in chunks { fileTokens[chunk.path, default: []].formUnion(chunk.tokens) }
         indexes[key] = WorkspaceIndex(
             chunks: chunks,
             files: files,
             builtAt: Date(),
-            fingerprint: String(hasher.finalize()),
+            fileTokens: fileTokens,
             cachedFiles: reusedFiles
         )
         saveCache(diskEntries, for: key)
@@ -453,7 +444,7 @@ actor SemanticIndex {
         let candidates = candidateFiles(in: root)
         if candidates.count != index.files.count { return true }
         for url in candidates {
-            let relative = url.path.replacingOccurrences(of: root.path + "/", with: "")
+            let relative = String(url.path.dropFirst(root.path == "/" ? 1 : root.path.count + 1))
             guard let state = index.files[relative],
                   let attributes = try? url.resourceValues(forKeys: [.contentModificationDateKey, .fileSizeKey]),
                   let modified = attributes.contentModificationDate,
@@ -476,19 +467,12 @@ actor SemanticIndex {
         var seen = Set<String>()
         var files: [URL] = []
         for case let url as URL in enumerator {
-            let components = Set(url.pathComponents)
-            if components.isDisjoint(with: skippedDirectories) == false {
+            if skippedDirectories.contains(url.lastPathComponent) {
                 enumerator.skipDescendants()
                 continue
             }
-            let values = try? url.resourceValues(forKeys: Set(keys))
-            if values?.isDirectory == true {
-                if skippedDirectories.contains(url.lastPathComponent) {
-                    enumerator.skipDescendants()
-                }
-                continue
-            }
-            guard supportedExtensions.contains(url.pathExtension.lowercased()) else { continue }
+            guard supportedExtensions.contains(url.pathExtension.lowercased()),
+                  (try? url.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true else { continue }
             let resolved = url.resolvingSymlinksInPath()
             guard resolved.path.hasPrefix(rootPrefix), seen.insert(resolved.path).inserted else { continue }
             files.append(resolved)
@@ -499,6 +483,8 @@ actor SemanticIndex {
 
     private func chunk(text: String, path: String, embedding: NLEmbedding) -> [SemanticChunk] {
         let lines = text.components(separatedBy: "\n")
+        let pathTokens = Self.tokens(path)
+        let basenameTokens = Self.tokens(URL(fileURLWithPath: path).deletingPathExtension().lastPathComponent)
         let window = 40
         let overlap = 10
         var chunks: [SemanticChunk] = []
@@ -519,8 +505,8 @@ actor SemanticIndex {
                         text: meaningful,
                         vector: vector,
                         tokens: Self.tokens(path + "\n" + meaningful),
-                        pathTokens: Self.tokens(path),
-                        basenameTokens: Self.tokens(URL(fileURLWithPath: path).deletingPathExtension().lastPathComponent),
+                        pathTokens: pathTokens,
+                        basenameTokens: basenameTokens,
                         declarationTokens: Self.declarationTokens(meaningful)
                     ))
                 }

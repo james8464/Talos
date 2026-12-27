@@ -187,6 +187,10 @@ struct ProviderEditor: View {
             .formStyle(.grouped)
         }
         .frame(width: 600, height: 580)
+        .onChange(of: settings.baseURL(for: provider)) {
+            found = []
+            notice = nil
+        }
     }
 
     private var status: String {
@@ -291,7 +295,9 @@ struct ProviderEditor: View {
             notice = String(localized: "Add an API key first.")
             return
         }
+        let endpoint = settings.baseURL(for: provider)
         busy = true
+        found = []
         defer { busy = false }
         do {
             let ids: [String]
@@ -301,21 +307,22 @@ struct ProviderEditor: View {
                     .filter(\.isRouted)
                     .map(\.id)
             case .openAI:
-                ids = try await OpenAICompatibleClient(baseURL: settings.openAIBase, apiKey: key).models()
+                ids = try await OpenAICompatibleClient(baseURL: endpoint, apiKey: key).models()
             case .anthropic:
-                ids = try await AnthropicClient(baseURL: settings.anthropicBase, apiKey: key).models()
+                ids = try await AnthropicClient(baseURL: endpoint, apiKey: key).models()
             case .gemini:
-                ids = try await OpenAICompatibleClient(baseURL: settings.geminiBase, apiKey: key).models()
+                ids = try await OpenAICompatibleClient(baseURL: endpoint, apiKey: key).models()
             case .local:
                 return
             }
-            guard settings.key(for: provider) == key else { return }
-            found = ids.sorted()
-            notice = String(localized: "\(ids.count) models found")
+            guard settings.key(for: provider) == key, settings.baseURL(for: provider) == endpoint else { return }
+            found = Set(ids.filter { !$0.isEmpty }).sorted()
+            notice = String(localized: "\(found.count) models found")
         } catch OpenCodeAuthError.rejectedKey {
             model.rejectOpenCodeKey(key)
             found = []
         } catch {
+            guard settings.key(for: provider) == key, settings.baseURL(for: provider) == endpoint else { return }
             notice = error.localizedDescription
         }
     }

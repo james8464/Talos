@@ -78,6 +78,9 @@ targets:
       - path: Talos/PatchPreview.swift
       - path: Talos/OnDeviceChatTitle.swift
       - path: Talos/MCP.swift
+      - path: Talos/Hooks.swift
+      - path: Talos/ManagedPolicy.swift
+      - path: Talos/RemoteServer.swift
       - path: Talos/Keychain.swift
       - path: Talos/Tools.swift
       - path: Talos/Browser.swift

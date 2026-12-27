@@ -51,7 +51,9 @@ enum ChronicleAction: String, Codable, CaseIterable, Sendable {
         case .openMemory: return "Open Memory"
         case .reviewChanges: return "Review Changes"
         case .compact: return "Compact"
-        case .retry: return "Retry"
+        // Keep the persisted action name for users with older suggestions.
+        // Failures may come from a different chat than the current selection.
+        case .retry: return String(localized: "Recent activity")
         case .draft: return "Use Prompt"
         }
     }
@@ -154,7 +156,7 @@ final class ChronicleStore: ObservableObject {
         if failures.count >= 2 {
             add(
                 title: "Review recent failures",
-                detail: "\(failures.count) failures were recorded in the last two hours. Inspect the errors or retry the last turn.",
+                detail: "\(failures.count) failures were recorded in the last two hours. Review the affected chats before trying again.",
                 action: .retry,
                 now: now
             )

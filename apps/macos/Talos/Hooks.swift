@@ -1,4 +1,5 @@
 import Foundation
+import Darwin
 import TalosToolParser
 
 enum HookEvent: String, Codable, CaseIterable, Identifiable, Sendable {
@@ -116,59 +117,96 @@ enum HookRunner {
         ]
         let timeout = TimeInterval(min(max(hook.timeout, 1), 300))
 
-        let result = await Task.detached(priority: .userInitiated) { () -> (Int32, String, Bool) in
-            let process = Process()
-            process.executableURL = URL(fileURLWithPath: "/bin/zsh")
-            process.arguments = ["-lc", hook.command]
-            process.currentDirectoryURL = workspace
-            process.environment = ProcessInfo.processInfo.environment
-                .merging(environment) { _, new in new }
-                .merging(["PWD": workspace.path]) { _, new in new }
-            let stdin = Pipe()
-            let stdout = Pipe()
-            let stderr = Pipe()
-            process.standardInput = stdin
-            process.standardOutput = stdout
-            process.standardError = stderr
-            do {
-                try process.run()
-            } catch {
-                return (-1, error.localizedDescription, false)
-            }
-            stdin.fileHandleForWriting.write(input)
-            try? stdin.fileHandleForWriting.close()
-
-            let flag = HookTimeoutFlag()
-            let timer = DispatchSource.makeTimerSource(queue: .global())
-            timer.schedule(deadline: .now() + timeout)
-            timer.setEventHandler {
-                if process.isRunning {
-                    flag.set()
-                    process.terminate()
-                }
-            }
-            timer.resume()
-
-            let out = stdout.fileHandleForReading.readDataToEndOfFile()
-            let err = stderr.fileHandleForReading.readDataToEndOfFile()
-            process.waitUntilExit()
-            timer.cancel()
-            let text = String(decoding: out + err, as: UTF8.self)
-            return (process.terminationStatus, text, flag.isSet)
-        }.value
-
-        let output = result.1.count > 8_000 ? String(result.1.prefix(8_000)) + "\n…" : result.1
-        let parsed = parse(output)
-        let blocked = parsed.blocked
-            || ((event == .preToolUse) && (result.2 || result.0 != 0))
+        let result = await execute(hook.command, input: input, directory: workspace,
+                                   environment: environment, timeout: timeout)
+        // Parse stdout alone, before clipping for display. Diagnostic stderr must
+        // never invalidate a JSON block decision or replace its reason.
+        let parsed = parse(result.stdout)
+        let combined = [result.stdout, result.stderr].filter { !$0.isEmpty }.joined(separator: "\n")
+        let output = combined.count > 8_000 ? String(combined.prefix(8_000)) + "\n…" : combined
         return HookOutcome(
-            exitCode: result.0,
-            timedOut: result.2,
+            exitCode: result.code,
+            timedOut: result.timedOut,
             output: output,
-            blocked: blocked,
+            blocked: parsed.blocked || (event == .preToolUse && (result.timedOut || result.code != 0)),
             reason: parsed.reason,
             context: parsed.context
         )
+    }
+
+    private struct Execution {
+        var code: Int32 = -1
+        var timedOut = false
+        var stdout = ""
+        var stderr = ""
+    }
+
+    private static func execute(_ command: String, input: Data, directory: URL,
+                                environment: [String: String], timeout: TimeInterval) async -> Execution {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/bin/zsh")
+        process.arguments = ["-lc", command]
+        process.currentDirectoryURL = directory
+        process.environment = ProcessInfo.processInfo.environment
+            .merging(environment) { _, new in new }
+            .merging(["PWD": directory.path]) { _, new in new }
+        let stdin = Pipe(), stdout = Pipe(), stderr = Pipe()
+        process.standardInput = stdin
+        process.standardOutput = stdout
+        process.standardError = stderr
+
+        // A hook may emit a full pipe before reading even the first input byte.
+        // Pump all three channels without blocking and retain only bounded data.
+        let writer = stdin.fileHandleForWriting
+        let outFD = stdout.fileHandleForReading.fileDescriptor
+        let errFD = stderr.fileHandleForReading.fileDescriptor
+        let inFD = writer.fileDescriptor
+        guard fcntl(inFD, F_SETNOSIGPIPE, 1) != -1,
+              [inFD, outFD, errFD].allSatisfy({ fcntl($0, F_SETFL, O_NONBLOCK) != -1 }) else {
+            return Execution(stderr: "Could not configure hook pipes.")
+        }
+        guard !Task.isCancelled else { return Execution(stderr: "Cancelled.") }
+        do { try process.run() }
+        catch { return Execution(stderr: error.localizedDescription) }
+        let pid = process.processIdentifier
+        let target = getpgid(pid) == pid ? -pid : pid
+        let deadline = ContinuousClock.now + .seconds(timeout)
+        let limit = 128 * 1024
+        var out = Data(), err = Data()
+        var buffer = [UInt8](repeating: 0, count: 16_384)
+        func drain(_ fd: Int32, into data: inout Data) {
+            for _ in 0..<16 {
+                let count = Darwin.read(fd, &buffer, buffer.count)
+                guard count > 0 else { break }
+                data.append(contentsOf: buffer.prefix(min(count, limit + 1 - data.count)))
+            }
+        }
+
+        var sent = 0
+        var timedOut = false
+        while process.isRunning {
+            if Task.isCancelled || ContinuousClock.now >= deadline {
+                timedOut = !Task.isCancelled
+                kill(target, SIGKILL)
+                break
+            }
+            if sent < input.count {
+                let count = input.withUnsafeBytes { raw in
+                    Darwin.write(inFD, raw.baseAddress!.advanced(by: sent), raw.count - sent)
+                }
+                if count > 0 { sent += count }
+                else if errno != EAGAIN && errno != EINTR { sent = input.count }
+                if sent == input.count { try? writer.close() }
+            }
+            drain(outFD, into: &out)
+            drain(errFD, into: &err)
+            try? await Task.sleep(for: .milliseconds(5))
+        }
+        drain(outFD, into: &out)
+        drain(errFD, into: &err)
+        let code = process.isRunning || Task.isCancelled || out.count > limit ? -1 : process.terminationStatus
+        return Execution(code: code, timedOut: timedOut, stdout: String(decoding: out, as: UTF8.self),
+                         stderr: String(decoding: err, as: UTF8.self))
     }
 
     private static func parse(_ output: String) -> (blocked: Bool, reason: String?, context: String?) {
@@ -184,23 +222,6 @@ enum HookRunner {
             ?? (object["additionalContext"] as? String)
             ?? (object["context"] as? String)
         return (blocked, object["reason"] as? String, context)
-    }
-}
-
-final class HookTimeoutFlag: @unchecked Sendable {
-    private let lock = NSLock()
-    private var value = false
-
-    func set() {
-        lock.lock()
-        value = true
-        lock.unlock()
-    }
-
-    var isSet: Bool {
-        lock.lock()
-        defer { lock.unlock() }
-        return value
     }
 }
 
@@ -265,6 +286,7 @@ final class HookStore: ObservableObject {
 
     func clearManaged() {
         managedLocked = false
+        hooks = []
         if let data = defaults.data(forKey: Self.storageKey),
            let decoded = try? JSONDecoder().decode([HookDefinition].self, from: data) {
             hooks = decoded

@@ -136,7 +136,7 @@ struct OllamaClient {
                             "content": message.text,
                         ]
                         if settings.allowImages, message.role == .user || message.role == .tool {
-                            let images = ImageLoader.ollamaBase64(paths: message.attachments)
+                            let images = ImageLoader.ollamaBase64(paths: message.attachments, fingerprints: message.mediaFingerprints)
                             if !images.isEmpty {
                                 value["images"] = images
                             }
@@ -156,6 +156,7 @@ struct OllamaClient {
                     if settings.reasoning == "on" || settings.reasoning == "off" || supportsThinking(model) {
                         payload["think"] = settings.reasoning == "on"
                     }
+                    settings.fileTools.attach(to: &payload, format: .chat)
                     request.httpBody = try JSONSerialization.data(withJSONObject: payload)
 
                     let (bytes, response) = try await ProviderTransport.session.bytes(for: request)
@@ -165,7 +166,7 @@ struct OllamaClient {
                     guard http.statusCode == 200 else {
                         throw ProviderHTTPFailure(http, detail: "Ollama answered \(http.statusCode).")
                     }
-                    var stream = LocalResponseStream()
+                    var stream = LocalResponseStream(tools: settings.fileTools)
                     for try await line in bytes.lines {
                         try Task.checkCancellation()
                         guard !line.isEmpty else { continue }

@@ -137,6 +137,10 @@ final class AppModel: ObservableObject {
     }
     private var undoPreview: (session: UUID, history: EditHistory)?
     @Published var pendingApproval: ApprovalRequest?
+    @Published private(set) var pendingQuestion: AgentQuestion?
+    private var questionContinuation: CheckedContinuation<String?, Never>?
+    @Published var resumeQuery: String?
+    private var mcpRevision = UUID()
     @Published var showModelPicker = false
     @Published var showProjectBrowser = false
     @Published var currentProject: Project?
@@ -178,6 +182,7 @@ final class AppModel: ObservableObject {
     @Published var editingMessage: MessageEditTarget?
     @Published private(set) var providerContextTokens: Int?
     @Published private(set) var providerContextLabel: String?
+    private var activeInstructions: [UUID: String] = [:]
     private var providerContextKey: String?
     private var providerContextTask: Task<Void, Never>?
     private var localContextCount = ContextTokenCache()
@@ -205,9 +210,16 @@ final class AppModel: ObservableObject {
     private let openCodeSessionID = UUID().uuidString
 
     init() {
-        chronicle.objectWillChange
-            .sink { [weak self] _ in self?.objectWillChange.send() }
-            .store(in: &cancellables)
+        // Settings panels read these nested stores through AppModel.
+        let changes: [ObservableObjectPublisher] = [
+            chronicle.objectWillChange, projects.objectWillChange, skills.objectWillChange,
+            plugins.objectWillChange, remote.objectWillChange, profiles.objectWillChange,
+            hooks.objectWillChange, memories.objectWillChange, usage.objectWillChange
+        ]
+        for publisher in changes {
+            publisher.sink { [weak self] _ in self?.objectWillChange.send() }
+                .store(in: &cancellables)
+        }
         let loadedPolicy = ManagedPolicyLoader.load()
         managedPolicy = loadedPolicy.policy
         policySource = loadedPolicy.sourcePath
@@ -252,10 +264,10 @@ final class AppModel: ObservableObject {
         }
         if let selectedID,
            let selected = sessions.first(where: { $0.id == selectedID }),
-           selected.projectPath == defaultProject.path {
+           !selected.archived, selected.projectPath == defaultProject.path {
             // Keep the restored selection.
         } else if let latest = sessions
-            .filter({ $0.projectPath == defaultProject.path })
+            .filter({ $0.projectPath == defaultProject.path && !$0.archived })
             .max(by: { $0.updatedAt < $1.updatedAt }) {
             self.selectedID = latest.id
         } else {
@@ -311,7 +323,6 @@ final class AppModel: ObservableObject {
 
         Task {
             await refreshChoices()
-            await refreshCapabilities()
             await reloadMCP()
             await refreshGit()
             await refreshPluginCatalogs()
@@ -356,6 +367,15 @@ final class AppModel: ObservableObject {
     }
 
     func reloadMCP() async {
+        let revision = UUID()
+        mcpRevision = revision
+        activeMCPApp = nil
+        samplingApprovedServers.removeAll()
+        resolveSamplingApproval(.deny)
+        answerElicitation(.cancel)
+        mcpTools = []
+        mcpResources = []
+        mcpResourceTemplates = []
         let configured = settings.managedMCPLocked
             ? settings.mcpServers
             : settings.mcpServers + plugins.enabledMCPServers
@@ -367,15 +387,16 @@ final class AppModel: ObservableObject {
             guard let self else { return .decline }
             return await self.handleSampling(request)
         }
-        guard !configured.isEmpty else {
-            mcpTools = []
-            mcpResources = []
-            mcpResourceTemplates = []
+        guard revision == mcpRevision else { return }
+        guard configured.contains(where: { $0.enabled }) else {
+            await mcp.stopAll()
+            guard revision == mcpRevision else { return }
             mcpStatus = String(localized: "No MCP servers")
             return
         }
         mcpStatus = String(localized: "Connecting…")
         let result = await mcp.connect(configured)
+        guard revision == mcpRevision else { return }
         mcpTools = result.tools
         mcpResources = result.resources
         mcpResourceTemplates = result.templates
@@ -389,14 +410,19 @@ final class AppModel: ObservableObject {
     }
 
     func refreshMCPResources() async {
+        let revision = mcpRevision
         let result = await mcp.refreshResources()
+        guard revision == mcpRevision else { return }
         mcpResources = result.0
         mcpResourceTemplates = result.1
         mcpStatus = String(localized: "\(mcpTools.count) tools · \(result.0.count) resources · \(result.1.count) templates")
     }
 
-    func readMCPResource(uri: String) async -> Result<MCPResourceContent, Error> {
-        await mcp.readResource(uri: uri)
+    func readMCPResource(uri: String, serverID: UUID? = nil) async -> Result<MCPResourceContent, Error> {
+        let revision = mcpRevision
+        let result = await mcp.readResource(uri: uri, serverID: serverID)
+        guard revision == mcpRevision else { return .failure(CancellationError()) }
+        return result
     }
 
     private var lastChronicleChangeCount = -1
@@ -441,7 +467,9 @@ final class AppModel: ObservableObject {
     func presentMCPApp(for toolName: String) async {
         guard let tool = mcpTools.first(where: { $0.toolName == toolName }),
               let uri = tool.uiResourceUri else { return }
-        switch await mcp.readResource(uri: uri) {
+        let result = await readMCPResource(uri: uri, serverID: tool.serverID)
+        guard !Task.isCancelled, mcpTools.contains(tool) else { return }
+        switch result {
         case .success(let content):
             guard let html = content.text, content.isHTML else { return }
             activeMCPApp = MCPUIApp(
@@ -449,7 +477,7 @@ final class AppModel: ObservableObject {
                 serverName: tool.serverName,
                 title: tool.name,
                 mimeType: content.mimeType ?? "text/html",
-                html: html
+                html: html, serverID: tool.serverID
             )
         case .failure(let error):
             mcpStatus = String(localized: "App failed: \(error.localizedDescription)")
@@ -462,7 +490,8 @@ final class AppModel: ObservableObject {
         arguments: [String: Any]
     ) async -> Result<String, Error> {
         guard let tool = mcpTools.first(where: {
-            $0.serverName == serverName && ($0.name == name || $0.toolName == name)
+            activeMCPApp?.serverID == $0.serverID && $0.serverName == serverName &&
+                ($0.name == name || $0.toolName == name)
         }) else {
             return .failure(MCPError.message("No MCP tool named \(name) on \(serverName)."))
         }
@@ -491,6 +520,11 @@ final class AppModel: ObservableObject {
         if let system = request.systemPrompt?.trimmingCharacters(in: .whitespacesAndNewlines),
            !system.isEmpty {
             messages.append(ChatMessage(role: .system, text: system))
+        }
+        defer {
+            for message in messages {
+                for path in message.attachments { try? FileManager.default.removeItem(atPath: path) }
+            }
         }
         for message in request.messages {
             let role: Role = message.role == "assistant" ? .assistant : .user
@@ -574,7 +608,7 @@ final class AppModel: ObservableObject {
             .appendingPathComponent("talos-sampling-images", isDirectory: true)
         try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         return images.prefix(4).compactMap { image in
-            guard let data = Data(base64Encoded: image.base64) else { return nil }
+            guard image.base64.utf8.count <= 13_333_336, let data = Data(base64Encoded: image.base64) else { return nil }
             let ext: String
             switch image.mediaType.lowercased() {
             case "image/jpeg", "image/jpg": ext = "jpg"
@@ -803,7 +837,7 @@ final class AppModel: ObservableObject {
 
     private func currentContextMessages() -> [ChatMessage] {
         guard let session = selected else { return [] }
-        let system = ChatMessage(role: .system, text: systemPrompt())
+        let system = ChatMessage(role: .system, text: activeInstructions[session.id] ?? systemPrompt())
         return [system] + session.messages.filter {
             $0.role != .system && !($0.role == .assistant && $0.text.isEmpty)
         }
@@ -889,12 +923,22 @@ final class AppModel: ObservableObject {
     }
 
     func setChatOnly(_ value: Bool) {
+        setMode(value ? .chat : .agent)
+    }
+
+    @discardableResult
+    func setMode(_ mode: ConversationMode) -> Bool {
         guard !isStreaming, !submitting, let index = sessions.firstIndex(where: { $0.id == selectedID }),
-              sessions[index].queue.isEmpty else { return }
-        sessions[index].chatOnly = value
-        sessions[index].approvedTools = []
-        saveSessions()
+              sessions[index].queue.isEmpty else {
+            error = String(localized: "Finish the current run and clear the queue before changing modes.")
+            return false
+        }
+        var candidate = sessions[index]
+        guard candidate.mode != mode else { return true }
+        candidate.mode = mode
+        guard commitSession(candidate, at: index) else { return false }
         scheduleProviderContextCount()
+        return true
     }
 
     func newSession() {
@@ -1024,7 +1068,7 @@ final class AppModel: ObservableObject {
             approvedTools: [],
             forkedFromSessionID: source.id
         )
-        fork.chatOnly = source.chatOnly
+        fork.mode = source.mode
         fork.compactionAnchor = source.compactionAnchor
         fork.updatedAt = Date()
         sessions.insert(fork, at: 0)
@@ -1161,7 +1205,7 @@ final class AppModel: ObservableObject {
             forkedFromSessionID: source.id,
             forkedFromMessageID: messageID
         )
-        fork.chatOnly = source.chatOnly
+        fork.mode = source.mode
         fork.compactionAnchor = source.compactionAnchor
         fork.updatedAt = Date()
         sessions.insert(fork, at: 0)
@@ -1195,7 +1239,7 @@ final class AppModel: ObservableObject {
             // Never send the prior model's reasoning level or vision flag while
             // waiting for the new model's metadata.
             modelCapabilities = .none
-            reasoningSelection = settings.reasoningValue(for: choice)
+            reasoningSelection = managedPolicy?.reasoning ?? settings.reasoningValue(for: choice)
         }
         self.choice = choice
         if choice.provider != .local {
@@ -1210,7 +1254,6 @@ final class AppModel: ObservableObject {
         if let policy = managedPolicy, policy.reasoning != nil {
             let forced = policy.enforcedReasoning(value)
             reasoningSelection = forced
-            settings.setReasoning(forced, for: choice)
             return
         }
         reasoningSelection = value
@@ -1231,12 +1274,16 @@ final class AppModel: ObservableObject {
         }
         if let reasoning = policy.reasoning {
             reasoningSelection = reasoning
-            settings.setReasoning(reasoning, for: choice)
         }
     }
 
     func reloadPolicy() {
         let loaded = ManagedPolicyLoader.load()
+        // A failed reload must not unlock settings that were previously managed.
+        if let issue = loaded.error, managedPolicy != nil {
+            policyError = issue
+            return
+        }
         managedPolicy = loaded.policy
         policySource = loaded.sourcePath
         policySignature = loaded.signatureStatus
@@ -1256,7 +1303,6 @@ final class AppModel: ObservableObject {
         Task {
             await refreshChoices()
             await reloadMCP()
-            await refreshCapabilities()
         }
     }
 
@@ -1297,13 +1343,7 @@ final class AppModel: ObservableObject {
         settings.enableWeb = profile.enableWeb
         settings.enableBrowser = profile.enableBrowser
         settings.enablePlan = profile.enablePlan
-        if let reasoning = profile.reasoning, !reasoning.isEmpty {
-            reasoningSelection = reasoning
-            settings.setReasoning(reasoning, for: choice)
-        } else {
-            reasoningSelection = nil
-            settings.setReasoning(nil, for: choice)
-        }
+        setReasoning(profile.reasoning.flatMap { $0.isEmpty ? nil : $0 })
         profiles.markActive(profile)
         if let policy = managedPolicy {
             applyManagedSelection(policy)
@@ -1549,6 +1589,10 @@ final class AppModel: ObservableObject {
         ).applyingVisionOverride(settings.visionOverride(for: target))
         modelCapabilities = capabilities
 
+        if let locked = managedPolicy?.reasoning {
+            reasoningSelection = locked
+            return
+        }
         if let stored = settings.reasoningValue(for: target),
            capabilities.reasoningOptions.contains(where: { $0.id == stored }) {
             reasoningSelection = stored
@@ -1588,7 +1632,7 @@ final class AppModel: ObservableObject {
         guard let index = sessions.firstIndex(where: { $0.id == sessionID }) else {
             return .failure(ToolError.message("Session not found."))
         }
-        if goalMode && sessions[index].chatOnly {
+        if goalMode && sessions[index].mode != .agent {
             return .failure(ToolError.message(String(localized: "Switch to Agent to run a goal.")))
         }
         guard sessions[index].chatOnly || WorkspacePath.isAvailable(workspaceURL(for: sessionID)) else {
@@ -1634,10 +1678,14 @@ final class AppModel: ObservableObject {
         )
         if let queued {
             message.attachmentText = queued.attachmentText
+            message.mediaFingerprints = queued.mediaFingerprints
         } else if let revisionOf {
-            message.attachmentText = sessions[index].messages.first { $0.id == revisionOf }?.attachmentText
+            let original = sessions[index].messages.first { $0.id == revisionOf }
+            message.attachmentText = original?.attachmentText
+            message.mediaFingerprints = original?.mediaFingerprints
         } else {
             message.attachmentText = TextAttachments.capture(attachments)
+            if !attachments.isEmpty { message.mediaFingerprints = ImageLoader.fingerprints(attachments) }
         }
         candidate.messages.append(message)
         candidate.updatedAt = Date()
@@ -1694,9 +1742,23 @@ final class AppModel: ObservableObject {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return false }
         if trimmed.hasPrefix("/") {
-            let parts = trimmed.split(separator: " ", maxSplits: 1)
-            if parts.count == 2, parts[0].lowercased() == "/queue" {
-                return enqueue(String(parts[1]), attachments: attachments)
+            let parts = trimmed.split(maxSplits: 1, whereSeparator: { $0.isWhitespace })
+            let command = parts[0].lowercased()
+            let body = parts.count > 1 ? String(parts[1]).trimmingCharacters(in: .whitespacesAndNewlines) : ""
+            if command == "/queue", !body.isEmpty { return enqueue(body, attachments: attachments) }
+            let modes: [String: ConversationMode] = ["/plan": .plan, "/agent": .agent, "/chat": .chat]
+            let goal = command == "/goal" || command == "/goal-run"
+            if let mode = modes[command] {
+                guard setMode(mode) else { return false }
+                if body.isEmpty { return true }
+            }
+            if goal || modes[command] != nil {
+                guard !body.isEmpty, let id = selectedID, available(id) else {
+                    error = String(localized: "Enter a request and finish the current run first.")
+                    return false
+                }
+                Task { await submitWithHooks(body, attachments: attachments, sessionID: id, goalMode: goal) }
+                return true
             }
             handleCommand(trimmed)
         } else if isStreaming {
@@ -1716,6 +1778,7 @@ final class AppModel: ObservableObject {
                                 provider: choice.provider.rawValue, model: choice.id)
         item.destination = destination(for: id, choice: choice)
         item.attachmentText = TextAttachments.capture(attachments)
+        if !attachments.isEmpty { item.mediaFingerprints = ImageLoader.fingerprints(attachments) }
         candidate.queue.append(item)
         candidate.updatedAt = Date()
         return commitSession(candidate, at: index)
@@ -1788,7 +1851,7 @@ final class AppModel: ObservableObject {
     }
 
     private func handleCommand(_ text: String) {
-        let parts = text.split(separator: " ", maxSplits: 1).map(String.init)
+        let parts = text.split(maxSplits: 1, whereSeparator: { $0.isWhitespace }).map(String.init)
         let command = parts.first?.lowercased() ?? ""
         let remainder = parts.count > 1 ? parts[1] : ""
         switch command {
@@ -1812,12 +1875,6 @@ final class AppModel: ObservableObject {
             openSettings(.profiles)
         case "/policy":
             openSettings(.policy)
-        case "/goal-run":
-            guard !remainder.isEmpty, !isStreaming, let sessionID = selectedID else {
-                appendCommandMessage("Usage: /goal-run Describe the outcome and how to verify it. Stop any active run first.")
-                return
-            }
-            Task { await submitWithHooks(remainder, sessionID: sessionID, goalMode: true) }
         case "/marketplace", "/catalog":
             openSettings(.plugins)
         case "/hooks":
@@ -1934,7 +1991,8 @@ final class AppModel: ObservableObject {
         case "/init":
             initializeAgentsFile()
         case "/resume":
-            resumeSummary()
+            resumeQuery = remainder
+            showQuickSwitcher = true
         case "/memory":
             openSettings(.memory)
         case "/chronicle", "/suggestions":
@@ -1949,11 +2007,8 @@ final class AppModel: ObservableObject {
         case "/status":
             appendCommandMessage(statusSummary())
         case "/remote":
-            if let url = remote.url {
-                appendCommandMessage("Phone control:\n\(url)\n\nOpen it on a device on the same network. The token in the URL is required.")
-            } else {
-                appendCommandMessage("Phone control is off. Enable it in Settings → Tools.")
-            }
+            // The control URL contains a bearer token. Never place it in a transcript.
+            openSettings(.remote)
         case "/plugins":
             if plugins.plugins.isEmpty {
                 appendCommandMessage("No plugins found. Add a plugin.json under \(plugins.directory.path).")
@@ -2017,7 +2072,8 @@ final class AppModel: ObservableObject {
         case .compact:
             compactCurrentSession()
         case .retry:
-            retryLastTurn()
+            // Chronicle can aggregate failures from several conversations.
+            openSettings(.chronicle)
         case .draft:
             if let prompt = suggestion.prompt, !prompt.isEmpty {
                 pendingDraft = prompt
@@ -2032,6 +2088,12 @@ final class AppModel: ObservableObject {
             ? "Answer directly in text. Tools are unavailable in this conversation. Do not claim to have performed actions."
             : ToolPrompt.system(context: toolContext(sessionID: targetID))
         let currentSession = sessions.first(where: { $0.id == targetID })
+        if !chatOnly {
+            prompt += #"\#n- ask_user: {"question":"...","options":["...","..."]} Ask one necessary clarification and wait. Options are optional. Never request passwords, credentials or permissions through this tool."#
+        }
+        if currentSession?.mode == .plan {
+            prompt += "\nPlan mode: inspect workspace files and propose a concrete plan. Do not implement changes. Only workspace reads, code searches, plan updates and clarifying questions are available."
+        }
         if settings.enablePlan, let plan = currentSession?.planContext {
             prompt += "\n\n" + plan
         }
@@ -2054,7 +2116,7 @@ final class AppModel: ObservableObject {
         if let memory = memories.contextSection {
             prompt += "\n\n" + memory
         }
-        if !chatOnly {
+        if currentSession?.mode == .agent {
             let catalog = SpecialistCatalog.load(in: workspaceURL(for: targetID))
             if !catalog.prompt.isEmpty { prompt += "\n\n" + catalog.prompt }
         }
@@ -2134,7 +2196,7 @@ final class AppModel: ObservableObject {
     private func undoEditedTurn(confirmed: Bool) {
         guard let id = selectedID, available(id), !submitting, settings.enableFileEdits,
               settings.sandboxMode != .readOnly, let index = sessions.firstIndex(where: { $0.id == id }),
-              !sessions[index].chatOnly, !sessions[index].editHistory.latestPaths.isEmpty else {
+              sessions[index].mode == .agent, !sessions[index].editHistory.latestPaths.isEmpty else {
             appendCommandMessage("No tracked turn can be restored in the current state.")
             return
         }
@@ -2159,7 +2221,7 @@ final class AppModel: ObservableObject {
     }
 
     private func undoLatestPatch(confirmed: Bool) {
-        guard let target = selectedID, available(target), selected?.chatOnly == false, settings.enableFileEdits, settings.sandboxMode != .readOnly,
+        guard let target = selectedID, available(target), selected?.mode == .agent, settings.enableFileEdits, settings.sandboxMode != .readOnly,
               let sessionID = selectedID, let checkpoint = selected?.patchCheckpoint else {
             appendCommandMessage("No patch can be undone in the current state.")
             return
@@ -2187,7 +2249,7 @@ final class AppModel: ObservableObject {
     }
 
     private func undoLatestFileWrite(path: String) {
-        guard let target = selectedID, available(target), selected?.chatOnly == false, settings.enableFileEdits, settings.sandboxMode != .readOnly,
+        guard let target = selectedID, available(target), selected?.mode == .agent, settings.enableFileEdits, settings.sandboxMode != .readOnly,
               let id = selectedID, let index = sessions.firstIndex(where: { $0.id == id }),
               let checkpoint = sessions[index].fileWriteCheckpoint else {
             appendCommandMessage("No file write can be undone in the current state.")
@@ -2328,17 +2390,6 @@ final class AppModel: ObservableObject {
         }
     }
 
-    private func resumeSummary() {
-        let recent = filteredSessions.prefix(10)
-        guard !recent.isEmpty else {
-            appendCommandMessage("No tasks in this project yet.")
-            return
-        }
-        appendCommandMessage("Recent tasks:\n" + recent.map {
-            "- \($0.title)\($0.archived ? " (archived)" : "")"
-        }.joined(separator: "\n") + "\n\nSelect one in the sidebar to resume it.")
-    }
-
     private func queueSummary() -> String {
         guard let session = selected else { return "No task selected." }
         guard !session.queue.isEmpty else { return "Queue is empty." }
@@ -2349,6 +2400,7 @@ final class AppModel: ObservableObject {
         let queue = selected?.queue.count ?? 0
         return """
         Model: \(choice.display)
+        Mode: \(selected?.mode.title ?? "—")
         Reasoning: \(reasoningTitle)
         Context: \(contextUsage.label)
         Workspace: \(settings.workspacePath)
@@ -2406,7 +2458,9 @@ final class AppModel: ObservableObject {
             draining[id] = run
         }
         run.task.cancel()
+        activeInstructions[id] = nil
         if pendingApproval?.sessionID == id { resolveApproval(.deny) }
+        if let request = pendingQuestion, request.sessionID == id { answerQuestion(request.id, answer: nil) }
         if interactionGate.owner == run.id {
             resolveHookTrust(.skip)
             resolveSamplingApproval(.deny)
@@ -2580,7 +2634,8 @@ final class AppModel: ObservableObject {
         }
 
         let checkpoint = sessions.first(where: { $0.id == sessionID })?.runCheckpoint
-        let toolsEnabled = sessions.first(where: { $0.id == sessionID })?.chatOnly == false
+        let mode = sessions.first(where: { $0.id == sessionID })?.mode ?? .chat
+        let toolsEnabled = mode != .chat
         let goalMode = checkpoint?.goalModel != nil
         guard let budget = runs[sessionID]?.budget else { return }
         let remaining = goalMode
@@ -2656,7 +2711,9 @@ final class AppModel: ObservableObject {
                 guard destinationIsCurrent() else { return }
                 let parsed = ToolParser.extractAll(from: raw, toolsEnabled: toolsEnabled)
                 setMessageText(sessionID, assistantID, parsed.cleaned)
-                let feedback = parsed.batchFeedback(limit: 8)
+                let feedback = parsed.calls.count > 1 && parsed.calls.contains(where: { $0.name == "ask_user" })
+                    ? "Ask a question in a separate turn. No calls ran. Wait for the answer before requesting other actions."
+                    : parsed.batchFeedback(limit: 8)
                 if parsed.calls.isEmpty, feedback == nil {
                     guard !parsed.cleaned.isEmpty else {
                         // Retry only a truly empty local completion. Never replay a call or
@@ -2733,10 +2790,21 @@ final class AppModel: ObservableObject {
                     continue
                 }
 
+                // Reject the entire batch before any call can trigger a hook or a side effect.
+                if let prohibited = parsed.calls.first(where: { !mode.allows($0) }) {
+                    appendToolMessage(sessionID, call: prohibited,
+                        result: .denied("Plan mode allows only workspace inspection, plan updates and questions. No calls in this batch ran."),
+                        parentID: assistantID)
+                    checkpointRun(sessionID, status: .paused, pauseReason: .planRestriction)
+                    return
+                }
                 for (offset, call) in parsed.calls.enumerated() {
                     guard !Task.isCancelled, destinationIsCurrent() else { return }
-                    guard checkpointRun(sessionID, status: .executingTool, tool: "pre-tool hook for " + call.name) else { return }
-                    let pre = await runHooks(.preToolUse, tool: call, sessionID: sessionID)
+                    var pre = HookSummary()
+                    if !hooks.matching(event: .preToolUse, toolName: call.name).isEmpty {
+                        guard checkpointRun(sessionID, status: .executingTool, tool: "pre-tool hook for " + call.name) else { return }
+                        pre = await runHooks(.preToolUse, tool: call, sessionID: sessionID)
+                    }
                     guard !Task.isCancelled, destinationIsCurrent() else { return }
                     if pre.blocked {
                         appendToolMessage(
@@ -2750,16 +2818,27 @@ final class AppModel: ObservableObject {
 
                     let desktopFocus = DesktopApprovalFocus.capture(for: call)
                     let result: ToolResult
-                    if call.requiresKeyboardTarget && desktopFocus == nil {
+                    if call.name == "ask_user" {
+                        guard checkpointRun(sessionID, status: .waitingForInput, tool: call.name) else { return }
+                        result = await askUser(call, sessionID: sessionID, runID: runID, model: runChoice.display)
+                        guard !Task.isCancelled, destinationIsCurrent() else { return }
+                        if result.status == .denied {
+                            appendToolMessage(sessionID, call: call, result: result, parentID: assistantID)
+                            checkpointRun(sessionID, status: .paused, pauseReason: .questionSkipped)
+                            return
+                        }
+                    } else if call.requiresKeyboardTarget && desktopFocus == nil {
                         result = .fail("The requested app is not frontmost. No input was sent. Check frontmost_app and activate the intended app before retrying with expected_app.")
                     } else {
-                        guard checkpointRun(sessionID, status: .waitingForApproval, tool: call.name) else { return }
-                        let allowed = await requestApproval(for: call, sessionID: sessionID, desktopFocus: desktopFocus)
-                        if Task.isCancelled { return }
-                        guard allowed else {
-                            appendToolMessage(sessionID, call: call, result: .denied("Denied by the user."))
-                            checkpointRun(sessionID, status: .paused, pauseReason: .approvalDenied)
-                            return
+                        if settings.approvalPolicy == .onRequest, ToolRunner.requiresApproval(call) {
+                            guard checkpointRun(sessionID, status: .waitingForApproval, tool: call.name) else { return }
+                            let allowed = await requestApproval(for: call, sessionID: sessionID, desktopFocus: desktopFocus)
+                            if Task.isCancelled { return }
+                            guard allowed else {
+                                appendToolMessage(sessionID, call: call, result: .denied("Denied by the user."))
+                                checkpointRun(sessionID, status: .paused, pauseReason: .approvalDenied)
+                                return
+                            }
                         }
 
                         guard destinationIsCurrent(),
@@ -2772,8 +2851,13 @@ final class AppModel: ObservableObject {
                         saveSessions()
                         return
                     }
-                    guard checkpointRun(sessionID, status: .executingTool,
-                                        tool: "post-tool hook for " + call.name, completedStep: true) else { return }
+                    let hasPostHook = !hooks.matching(event: .postToolUse, toolName: call.name).isEmpty
+                    if hasPostHook {
+                        guard checkpointRun(sessionID, status: .executingTool,
+                                            tool: "post-tool hook for " + call.name, completedStep: true) else { return }
+                    } else if let index = sessions.firstIndex(where: { $0.id == sessionID }) {
+                        sessions[index].runCheckpoint?.completedSteps += 1
+                    }
                     if result.status == .failed {
                         chronicleRecord(
                             .toolFailed,
@@ -2781,8 +2865,15 @@ final class AppModel: ObservableObject {
                             sessionID: sessionID
                         )
                     }
-                    let post = await runHooks(.postToolUse, tool: call, toolResult: result, sessionID: sessionID)
+                    var post = HookSummary()
+                    if hasPostHook {
+                        post = await runHooks(.postToolUse, tool: call, toolResult: result, sessionID: sessionID)
+                    }
                     if Task.isCancelled { return }
+                    if post.blocked {
+                        checkpointRun(sessionID, status: .paused, pauseReason: .hookBlocked)
+                        return
+                    }
                     let contexts = pre.contexts + post.contexts
                     if let resultID, !contexts.isEmpty {
                         setMessageText(sessionID, resultID, result.output + "\n\nHook context:\n" + contexts.joined(separator: "\n"))
@@ -2851,7 +2942,7 @@ final class AppModel: ObservableObject {
         guard !hasActiveRuns, choices.contains(choice),
               let index = sessions.indices.first(where: { index in
                   let session = sessions[index]
-                  guard !session.archived, !session.chatOnly, !session.projectPath.isEmpty,
+                  guard !session.archived, session.mode == .agent, !session.projectPath.isEmpty,
                         let checkpoint = session.runCheckpoint else { return false }
                   return checkpoint.canResumeGoal(provider: choice.provider.rawValue, model: choice.id,
                       workspace: URL(fileURLWithPath: session.projectPath, isDirectory: true),
@@ -2898,6 +2989,13 @@ final class AppModel: ObservableObject {
         sessionID: UUID
     ) async throws -> String {
         let system = ChatMessage(role: .system, text: systemPrompt(sessionID: sessionID))
+        // During streaming the context meter uses the actual sent instructions.
+        // Avoid rereading project and specialist files on every view update.
+        let owner = runs[sessionID]?.id
+        activeInstructions[sessionID] = system.text
+        defer {
+            if runs[sessionID]?.id == owner { activeInstructions[sessionID] = nil }
+        }
         let normalized = history
             .filter { $0.role != .system && !($0.role == .assistant && $0.text.isEmpty) }
             .map { message in
@@ -2912,19 +3010,21 @@ final class AppModel: ObservableObject {
                         toolName: message.toolName,
                         toolStatus: message.toolStatus,
                         attachmentPath: message.attachmentPath,
-                        attachments: attachments
+                        attachments: attachments,
+                        mediaFingerprints: message.mediaFingerprints ?? [:]
                     )
                 }
                 if message.role == .user, !message.attachments.isEmpty {
                     var text = message.contextText + "\n\nAttached files:\n" + message.attachments.map { "- \($0)" }.joined(separator: "\n")
-                    let pdfText = PDFLoader.extractedText(paths: message.attachments)
+                    let pdfText = PDFLoader.extractedText(paths: message.attachments, fingerprints: message.mediaFingerprints ?? [:])
                     if !pdfText.isEmpty {
                         text += "\n\nPDF text:\n" + pdfText
                     }
                     return ChatMessage(
                         role: .user,
                         text: text,
-                        attachments: message.attachments
+                        attachments: message.attachments,
+                        mediaFingerprints: message.mediaFingerprints ?? [:]
                     )
                 }
                 return message
@@ -2932,6 +3032,15 @@ final class AppModel: ObservableObject {
         let turns = try budget.request([system] + normalized)
         guard var generation = runs[sessionID]?.generation else { throw CancellationError() }
         generation.maxTokens = budget.output
+        if let session = sessions.first(where: { $0.id == sessionID }), !session.chatOnly, settings.enableFileEdits {
+            let advertised = localMetadata?.choice == choice && localMetadata?.endpoint == settings.localURL
+                && localMetadata?.info.capabilities.contains("tools") == true
+            let native = choice.provider == .local ? advertised :
+                choice.provider != .openCode && providerEndpoint(for: choice) == choice.provider.defaultBaseURL
+            if native {
+                generation.fileTools = session.mode == .plan || settings.sandboxMode == .readOnly ? .readOnly : .readWrite
+            }
+        }
 
         var pendingText = ""
         var nextPublication = ContinuousClock.now
@@ -3031,7 +3140,7 @@ final class AppModel: ObservableObject {
                 .stream(model: choice.id, messages: messages, settings: generation)
         case .openCode:
             let metadata = openCodeModels.first { $0.id == choice.id }
-            let chatTurns = messages.map { ChatTurn(role: $0.role, text: $0.text, attachments: $0.attachments) }
+            let chatTurns = messages.map { ChatTurn(role: $0.role, text: $0.text, attachments: $0.attachments, mediaFingerprints: $0.mediaFingerprints) }
             switch metadata?.recommendedAPI {
             case "responses":
                 stream = OpenAIResponsesClient(
@@ -3069,7 +3178,7 @@ final class AppModel: ObservableObject {
                 sendsImages: generation.allowImages
             ).stream(
                 model: choice.id,
-                messages: messages.map { ChatTurn(role: $0.role, text: $0.text, attachments: $0.attachments) },
+                messages: messages.map { ChatTurn(role: $0.role, text: $0.text, attachments: $0.attachments, mediaFingerprints: $0.mediaFingerprints) },
                 settings: generation
             )
         case .gemini:
@@ -3082,7 +3191,7 @@ final class AppModel: ObservableObject {
                 sendsImages: generation.allowImages
             ).stream(
                 model: choice.id,
-                messages: messages.map { ChatTurn(role: $0.role, text: $0.text, attachments: $0.attachments) },
+                messages: messages.map { ChatTurn(role: $0.role, text: $0.text, attachments: $0.attachments, mediaFingerprints: $0.mediaFingerprints) },
                 settings: generation
             )
         case .anthropic:
@@ -3092,7 +3201,7 @@ final class AppModel: ObservableObject {
                 sendsImages: generation.allowImages
             ).stream(
                 model: choice.id,
-                messages: messages.map { ChatTurn(role: $0.role, text: $0.text, attachments: $0.attachments) },
+                messages: messages.map { ChatTurn(role: $0.role, text: $0.text, attachments: $0.attachments, mediaFingerprints: $0.mediaFingerprints) },
                 settings: generation
             )
         }
@@ -3256,6 +3365,31 @@ final class AppModel: ObservableObject {
         }
     }
 
+    private func askUser(_ call: ToolCall, sessionID: UUID, runID: UUID, model: String) async -> ToolResult {
+        guard let request = AgentQuestion(call, sessionID: sessionID, model: model) else {
+            return .fail("Provide one question up to 1000 characters and at most six distinct short options.")
+        }
+        guard await interactionGate.acquire(runID) else { return .denied("Cancelled") }
+        defer { interactionGate.release(runID) }
+        guard !Task.isCancelled, runs[sessionID]?.id == runID else { return .denied("Cancelled") }
+        let answer = await withCheckedContinuation { continuation in
+            questionContinuation = continuation
+            pendingQuestion = request
+        }
+        guard let answer else { return .denied("The user skipped this question.") }
+        return .ok("Question: \(request.question)\nUser answer: \(answer)")
+    }
+
+    func answerQuestion(_ id: UUID, answer: String?) {
+        guard pendingQuestion?.id == id else { return }
+        let value = answer?.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let value, value.isEmpty || value.count > 4_000 { return }
+        let continuation = questionContinuation
+        questionContinuation = nil
+        pendingQuestion = nil
+        continuation?.resume(returning: value)
+    }
+
     private func requestApproval(
         for call: ToolCall, sessionID: UUID, desktopFocus: DesktopApprovalFocus? = nil
     ) async -> Bool {
@@ -3355,7 +3489,9 @@ final class AppModel: ObservableObject {
         let turnID = sessions.first(where: { $0.id == sessionID })?.messages.last(where: { $0.role == .user })?.id
         let result = await ToolRunner(context: context).run(call, desktopApprovalFocus: desktopApprovalFocus)
         if result.status == .succeeded, let index = sessions.firstIndex(where: { $0.id == sessionID }),
-           runs[sessionID]?.id == runID, let turnID, ["write_file", "apply_patch"].contains(call.name) {
+           runs[sessionID]?.id == runID, let turnID,
+           ["write_file", "apply_patch"].contains(call.name) ||
+            (call.name == "lsp" && ToolRunner.requiresApproval(call) && result.editChanges != nil) {
             sessions[index].editHistory.record(result, turnID: turnID)
             if call.name == "write_file" { sessions[index].fileWriteCheckpoint = result.fileWriteCheckpoint }
             if call.name == "apply_patch" { sessions[index].patchCheckpoint = result.patchCheckpoint }
@@ -3386,7 +3522,7 @@ final class AppModel: ObservableObject {
             if let existing = memories.goals.first(where: {
                 $0.text.caseInsensitiveCompare(text) == .orderedSame
             }) {
-                memories.remove(existing)
+                guard memories.remove(existing) else { return .fail("Could not remove the goal.") }
                 return .ok("Removed goal: \(existing.text)")
             }
             return .fail("No matching goal.")
@@ -3397,7 +3533,7 @@ final class AppModel: ObservableObject {
         if let existing = memories.goals.first(where: {
             $0.text.caseInsensitiveCompare(text) == .orderedSame
         }) {
-            memories.setGoalStatus(existing, status)
+            guard memories.setGoalStatus(existing, status) else { return .fail("Could not save the goal.") }
             return .ok("Goal is now \(status.title.lowercased()): \(existing.text)")
         }
         guard let item = memories.add(kind: .goal, text: text, goalStatus: status) else {
@@ -3407,7 +3543,7 @@ final class AppModel: ObservableObject {
     }
 
     private func startDelegation(_ call: ToolCall) {
-        guard !submitting, let id = selectedID, available(id), selected?.chatOnly == false,
+        guard !submitting, let id = selectedID, available(id), selected?.mode == .agent,
               choices.contains(choice), let expected = destination(for: id, choice: choice) else {
             appendCommandMessage("Delegation needs an idle Agent chat, available model and project folder.")
             return
@@ -3542,7 +3678,7 @@ final class AppModel: ObservableObject {
             appendCommandMessage("Usage: /implement-parallel task one | task two [| task three]")
             return
         }
-        guard !submitting, let sessionID = selectedID, available(sessionID), selected?.chatOnly == false,
+        guard !submitting, let sessionID = selectedID, available(sessionID), selected?.mode == .agent,
               choices.contains(choice), let expected = destination(for: sessionID, choice: choice),
               settings.enableFileEdits, settings.sandboxMode != .readOnly else {
             appendCommandMessage("Parallel implementation needs an available model, workspace edits, and an idle chat.")
@@ -3560,14 +3696,23 @@ final class AppModel: ObservableObject {
                 appendCommandMessage(RunCheckpoint.PauseReason.destinationChanged.message, in: sessionID)
                 return
             }
+            let indexing = settings.enableSemanticIndex
+            let isCurrent: @MainActor () -> Bool = {
+                self.runs[sessionID]?.id == runID && self.runs[sessionID]?.choice == model &&
+                    self.destination(for: sessionID, choice: model) == expected &&
+                    self.sessions.first(where: { $0.id == sessionID })?.mode == .agent &&
+                    self.managedPolicy?.allows(choice: model) != false &&
+                    self.settings.enableFileEdits && self.settings.sandboxMode != .readOnly &&
+                    self.settings.enableSemanticIndex == indexing
+            }
             let engine = LocalImplementationEngine(root: workspace, tasks: tasks, instructions: {
                 self.instructions(in: $0)
             }, onPrepared: { worktree in
                 guard self.runs[sessionID]?.id == runID else { return }
                 self.runs[sessionID]?.worktrees.append(URL(fileURLWithPath: worktree.path))
                 self.appendCommandMessage("Created worktree \(worktree.branch) at \(worktree.path)", in: sessionID)
-            }) { messages in
-                guard self.runs[sessionID]?.choice == model, self.destination(for: sessionID, choice: model) == expected else {
+            }, enabledSemanticIndex: indexing, isCurrent: isCurrent) { messages in
+                guard isCurrent() else {
                     throw ToolError.message(RunCheckpoint.PauseReason.destinationChanged.message)
                 }
                 let (text, tokens) = try await self.streamCompletion(choice: model, messages: messages, generation: generation)
@@ -3691,6 +3836,13 @@ final class AppModel: ObservableObject {
 
     private func toolContext(sessionID: UUID? = nil) -> ToolContext {
         let workspace = workspaceURL(for: sessionID ?? selectedID).path
+        if sessions.first(where: { $0.id == (sessionID ?? selectedID) })?.mode == .plan {
+            return ToolContext(workspace: workspace, sandbox: .readOnly, network: false, enabledShell: false,
+                               enabledFileEdits: settings.enableFileEdits, enabledComputerUse: false,
+                               enabledWeb: false, enabledBrowser: false, enabledPlan: settings.enablePlan,
+                               skills: [], mcpTools: [], readOnly: true, workspaceOnly: true, enabledLSP: false,
+                               enabledSemanticIndex: settings.enableSemanticIndex)
+        }
         return ToolContext(
             workspace: workspace,
             sandbox: settings.sandboxMode,
@@ -3755,6 +3907,7 @@ final class AppModel: ObservableObject {
             toolActivity: call.activityLabel,
             toolStatus: result.status,
             attachmentPath: result.attachmentPath,
+            mediaFingerprints: result.attachmentPath.map { ImageLoader.fingerprints([$0]) },
             parentID: parentID ?? sessions[index].messages.last?.id
         )
         sessions[index].messages.append(message)

@@ -136,6 +136,7 @@ struct ChatTurn {
     let role: Role
     let text: String
     var attachments: [String] = []
+    var mediaFingerprints: [String: Data]? = nil
 
     static func instructions(_ messages: [ChatTurn]) -> String {
         messages.filter { $0.role == .system && !$0.text.isEmpty }.map(\.text).joined(separator: "\n\n")
@@ -148,6 +149,79 @@ enum ProviderError: LocalizedError {
     var errorDescription: String? {
         switch self {
         case .message(let value): return value
+        }
+    }
+}
+
+/// Native calls use the same names, argument keys and approval path as fenced
+/// calls. Only agent requests opt in, and a read-only run never advertises edits.
+enum NativeFileTools: Sendable {
+    case disabled, readOnly, readWrite
+
+    private struct Function {
+        let name: String
+        let description: String
+        let fields: [String: String]
+        let required: [String]
+
+        func schema(_ format: HostedResponseStream.Format) -> [String: Any] {
+            let parameters: [String: Any] = [
+                "type": "object", "properties": fields.mapValues { ["type": $0] },
+                "required": required, "additionalProperties": false,
+            ]
+            switch format {
+            case .chat:
+                return ["type": "function", "function": [
+                    "name": name, "description": description, "parameters": parameters,
+                ] as [String: Any]]
+            case .responses:
+                return ["type": "function", "name": name, "description": description,
+                        "parameters": parameters, "strict": false]
+            case .anthropic:
+                return ["name": name, "description": description, "input_schema": parameters]
+            }
+        }
+    }
+
+    private static let readers = [
+        Function(name: "read_file", description: "Read a workspace text file, optionally by inclusive line range.",
+                 fields: ["path": "string", "start_line": "integer", "end_line": "integer"], required: ["path"]),
+        Function(name: "list_files", description: "List workspace files. The default path is the project root.",
+                 fields: ["path": "string", "depth": "integer", "limit": "integer"], required: []),
+        Function(name: "search_files", description: "Search workspace text files. Use literal=true for plain text.",
+                 fields: ["query": "string", "path": "string", "glob": "string", "limit": "integer",
+                          "literal": "boolean", "ignore_case": "boolean"], required: ["query"]),
+    ]
+    private static let editors = [
+        Function(name: "write_file", description: "Write the full file, or supply old_text to replace one exact match with content.",
+                 fields: ["path": "string", "content": "string", "old_text": "string"], required: ["path", "content"]),
+        Function(name: "apply_patch", description: "Apply a unified diff inside the workspace.",
+                 fields: ["patch": "string"], required: ["patch"]),
+    ]
+
+    private var functions: [Function] {
+        switch self {
+        case .disabled: return []
+        case .readOnly: return Self.readers
+        case .readWrite: return Self.readers + Self.editors
+        }
+    }
+
+    func attach(to payload: inout [String: Any], format: HostedResponseStream.Format) {
+        guard self != .disabled else { return }
+        payload["tools"] = functions.map { $0.schema(format) }
+    }
+
+    func accepts(_ name: String, arguments: [String: Any]) -> Bool {
+        guard let function = functions.first(where: { $0.name == name }),
+              function.required.allSatisfy(arguments.keys.contains) else { return false }
+        return arguments.allSatisfy { key, value in
+            switch function.fields[key] {
+            case "string": return value is String
+            case "integer": return value is Int && CFGetTypeID(value as CFTypeRef) != CFBooleanGetTypeID()
+            case "boolean": return CFGetTypeID(value as CFTypeRef) == CFBooleanGetTypeID()
+            default: return false
+            }
         }
     }
 }
@@ -216,6 +290,7 @@ struct OpenAICompatibleClient {
                     if usesCompletionTokens {
                         payload["stream_options"] = ["include_usage": true]
                     }
+                    settings.fileTools.attach(to: &payload, format: .chat)
                     request.httpBody = try JSONSerialization.data(withJSONObject: payload)
 
                     let (bytes, response) = try await ProviderTransport.session.bytes(for: request)
@@ -225,7 +300,7 @@ struct OpenAICompatibleClient {
                     guard http.statusCode == 200 else {
                         throw ProviderHTTPFailure(http, detail: "The provider answered \(http.statusCode). Check the API key and model.")
                     }
-                    try await consumeHostedStream(bytes, format: .chat, into: continuation)
+                    try await consumeHostedStream(bytes, format: .chat, tools: settings.fileTools, into: continuation)
                     continuation.finish()
                 } catch {
                     continuation.finish(throwing: error)
@@ -251,7 +326,7 @@ struct OpenAICompatibleClient {
             if allowImages, sendsImages,
                message.role == .user || message.role == .tool,
                !message.attachments.isEmpty {
-                let images = ImageLoader.load(paths: message.attachments)
+                let images = ImageLoader.load(paths: message.attachments, fingerprints: message.mediaFingerprints)
                 if !images.isEmpty {
                     var parts: [[String: Any]] = [
                         ["type": "text", "text": message.text.isEmpty ? " " : message.text],
@@ -321,7 +396,7 @@ struct OpenAIResponsesClient {
                             ])
                         }
                         if settings.allowImages, message.role != .assistant {
-                            for image in ImageLoader.load(paths: message.attachments) {
+                            for image in ImageLoader.load(paths: message.attachments, fingerprints: message.mediaFingerprints) {
                                 content.append([
                                     "type": "input_image",
                                     "image_url": "data:\(image.mediaType);base64,\(image.base64)",
@@ -346,6 +421,7 @@ struct OpenAIResponsesClient {
                     if let effort = settings.reasoning, !effort.isEmpty {
                         payload["reasoning"] = ["effort": effort]
                     }
+                    settings.fileTools.attach(to: &payload, format: .responses)
                     request.httpBody = try JSONSerialization.data(withJSONObject: payload)
 
                     let (bytes, response) = try await ProviderTransport.session.bytes(for: request)
@@ -356,7 +432,7 @@ struct OpenAIResponsesClient {
                         throw ProviderHTTPFailure(http, detail: "OpenCode answered \(http.statusCode).")
                     }
 
-                    try await consumeHostedStream(bytes, format: .responses, into: continuation)
+                    try await consumeHostedStream(bytes, format: .responses, tools: settings.fileTools, into: continuation)
                     continuation.finish()
                 } catch {
                     continuation.finish(throwing: error)
@@ -445,6 +521,7 @@ struct AnthropicClient {
                     } else {
                         payload["temperature"] = settings.temperature
                     }
+                    settings.fileTools.attach(to: &payload, format: .anthropic)
                     request.httpBody = try JSONSerialization.data(withJSONObject: payload)
 
                     let (bytes, response) = try await ProviderTransport.session.bytes(for: request)
@@ -454,7 +531,7 @@ struct AnthropicClient {
                     guard http.statusCode == 200 else {
                         throw ProviderHTTPFailure(http, detail: "Anthropic answered \(http.statusCode). Check the API key and model.")
                     }
-                    try await consumeHostedStream(bytes, format: .anthropic, into: continuation)
+                    try await consumeHostedStream(bytes, format: .anthropic, tools: settings.fileTools, into: continuation)
                     continuation.finish()
                 } catch {
                     continuation.finish(throwing: error)
@@ -468,7 +545,7 @@ struct AnthropicClient {
         messages.filter { $0.role != .system }.map { message in
             let role = message.role == .assistant ? "assistant" : "user"
             if allowImages, sendsImages, message.role != .assistant, !message.attachments.isEmpty {
-                let images = ImageLoader.load(paths: message.attachments)
+                let images = ImageLoader.load(paths: message.attachments, fingerprints: message.mediaFingerprints)
                 if !images.isEmpty {
                     var blocks: [[String: Any]] = [
                         ["type": "text", "text": message.text.isEmpty ? " " : message.text],
@@ -501,10 +578,10 @@ struct AnthropicClient {
 }
 
 private func consumeHostedStream(
-    _ bytes: URLSession.AsyncBytes, format: HostedResponseStream.Format,
+    _ bytes: URLSession.AsyncBytes, format: HostedResponseStream.Format, tools: NativeFileTools,
     into continuation: AsyncThrowingStream<ModelStreamEvent, Error>.Continuation
 ) async throws {
-    var stream = HostedResponseStream(format)
+    var stream = HostedResponseStream(format, tools: tools)
     for try await line in bytes.lines {
         try Task.checkCancellation()
         if let text = try stream.receive(line), !text.isEmpty { continuation.yield(.text(text)) }

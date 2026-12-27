@@ -58,12 +58,15 @@ struct NewWindowCommands: Commands {
 
 @MainActor
 final class TalosAppDelegate: NSObject, NSApplicationDelegate {
+    weak var mcp: MCPManager?
+
     func applicationDidFinishLaunching(_ notification: Notification) {
         if let icon = Brand.bundledIcon { NSApp.applicationIconImage = icon }
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         Task {
+            await mcp?.stopAll()
             await LSPManager.shared.stopAll()
             await TerminalManager.shared.closeAll()
             await BackgroundCommands.shared.stopAll()
@@ -90,6 +93,7 @@ struct TalosApp: App {
             .preferredColorScheme(model.settings.appearance.colorScheme)
             .frame(minWidth: 900, minHeight: 600)
             .onAppear {
+                delegate.mcp = model.mcp
                 menuBar.configure(model: model, settings: model.settings)
                 model.configureGestures()
             }

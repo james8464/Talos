@@ -179,7 +179,7 @@ enum ToolPrompt {
                 : #"{"name":"tool_name","arguments":{}}"#,
             "```",
             "The object must always include a non-empty \"name\" field; a call without it cannot run.",
-            "Do not use native tool-call markup, XML tags, or DSML. Use only the fenced JSON block.",
+            "When native functions are advertised, you may use them instead. Never mix native calls and fenced calls in one reply. Do not emit XML tags or DSML.",
             "Put each call in its own fenced block. The app runs every block in order and sends a message beginning with \"Tool result\" for each. Then continue.",
             "Never invent or predict tool output. If a tool fails, read the error and adjust.",
             "Do not claim an action happened unless a tool result confirms it. When the task is complete, answer normally without a tool block.",
@@ -202,7 +202,7 @@ enum ToolPrompt {
                 lines.append("- search_files: {\"query\":\"...\",\"path\":\".\",\"glob\":\"*.swift\",\"limit\":100} Search text files using a basic regular expression. Set literal=true for exact text or ignore_case=true to ignore case.")
                 lines.append("- view_image: {\"path\":\"...\"} Attach an image or PDF from disk for viewing.")
             } else {
-                lines.append("- write_file: {\"path\":\"...\",\"content\":\"...\"} Write a text file.")
+                lines.append("- write_file: {\"path\":\"...\",\"content\":\"...\"} Write an entire text file. Add \"old_text\":\"exact existing snippet\" to replace only that unique match with content in a workspace file up to 256 KiB. Include sufficient context for a unique match.")
                 lines.append("- create_document: {\"path\":\"notes/plan.md\",\"content\":\"...\",\"format\":\"md\"} Create a document from scratch (md, txt, html, csv, json, rtf, docx).")
                 lines.append("- search_files: {\"query\":\"...\",\"path\":\".\",\"glob\":\"*.swift\",\"limit\":100} Search text files using a basic regular expression. Set literal=true for exact text or ignore_case=true to ignore case.")
                 lines.append("- view_image: {\"path\":\"...\"} Attach an image or PDF from disk for viewing.")
@@ -212,13 +212,13 @@ enum ToolPrompt {
         if context.enabledComputerUse {
             lines.append("- computer: {\"action\":\"screenshot\"|\"frontmost_app\"|\"list_windows\"|\"move\"|\"click\"|\"drag\"|\"type\"|\"key\"|\"scroll\"|\"activate_app\"|\"open_url\", ...} Control the Mac. Screenshot takes display and optionally region_x, region_y, region_width, region_height in global desktop points. Use a tight region for small controls. Move/click/drag take x,y, drag also takes end_x,end_y and optional duration_ms. Supply capture_id to interpret points as pixels from that screenshot. Click/drag accept left, right, or middle button and modifiers (e.g. shift+alt). Scroll takes dx,dy and optional x,y. Always specify expected_app (name or bundle ID) for key and type. For keyboard input use {\"action\":\"key\",\"key\":\"cmd+shift+p\",\"expected_app\":\"bundle ID\"} or {\"action\":\"type\",\"text\":\"...\",\"expected_app\":\"bundle ID\"}. Activate the intended app first and wait for confirmation.")
         }
-        if context.enabledWeb {
+        if context.enabledWeb && context.network {
             lines.append("- web_fetch: {\"url\":\"https://...\"} Fetch a page as text.")
             lines.append("- web_search: {\"query\":\"...\"} Search the web.")
         }
         if context.enabledBrowser {
             lines.append("- browser: {\"action\":\"read\"|\"click\"|\"type\"|\"navigate\"|\"screenshot\"|\"key\"|\"scroll\"|\"back\"|\"forward\"|\"reload\", ...} Control a supported browser window. Run read before click/type. Pass expected_url to read when the intended URL is known. Read returns page text, indexed elements, and a snapshot ID. Click takes index and snapshot_id; type also takes text. Navigate takes url; screenshot returns OCR text; key takes key.")
-            lines.append("- browser_cdp: {\"action\":\"status\"|\"read\"|\"navigate\"|\"eval\"|\"click\"|\"type\"|\"screenshot\", ...} Control Chrome through the DevTools Protocol when Chrome runs with --remote-debugging-port. read returns page text and selectors; click takes selector or text; type takes selector and text; eval takes a JavaScript expression; navigate takes url.")
+            lines.append("- browser_cdp: {\"action\":\"status\"|\"read\"|\"navigate\"|\"eval\"|\"click\"|\"type\"|\"screenshot\", ...} Control Chrome through the DevTools Protocol when Chrome runs with --remote-debugging-port. Pass expected_url to target exactly one current page. read returns page text and selectors; click takes selector or text; type takes selector and text; eval takes a JavaScript expression; navigate takes url.")
         }
         if context.enabledFileEdits && context.enabledSemanticIndex {
             lines.append("- search_codebase: {\"query\":\"...\",\"limit\":8,\"path\":\".\"} Semantic search over the workspace using on-device embeddings. Use it to find concepts when you do not know the file or exact identifier; use search_files for exact strings. action \"status\" reports the index; action \"rebuild\" refreshes it.")
@@ -312,11 +312,19 @@ struct DesktopApprovalFocus: Sendable {
     @MainActor
     static func capture(for call: ToolCall) -> Self? {
         guard call.requiresKeyboardTarget,
-              let expected = call.string("expected_app"),
               let front = NSWorkspace.shared.frontmostApplication,
               front.processIdentifier != ProcessInfo.processInfo.processIdentifier,
-              front.bundleIdentifier == expected || front.localizedName == expected else { return nil }
+              matchesTarget(call, bundleID: front.bundleIdentifier, name: front.localizedName) else { return nil }
         return Self(processID: front.processIdentifier, launchDate: front.launchDate)
+    }
+
+    static func matchesTarget(_ call: ToolCall, bundleID: String?, name: String?) -> Bool {
+        if call.name == "browser" {
+            guard let bundleID, BrowserController.browserBundleIDs.contains(bundleID) else { return false }
+            if call.arguments["expected_app"] == nil { return true }
+        }
+        guard let expected = call.string("expected_app"), !expected.isEmpty else { return false }
+        return bundleID == expected || name == expected
     }
 
     func decision(foreground: pid_t?, talos: pid_t, targetLaunchDate: Date?) -> Decision {
@@ -426,7 +434,7 @@ struct ToolRunner: Sendable {
         case "web_search":
             return await webSearch(call)
         case "browser":
-            return await runBrowser(call)
+            return await runBrowser(call, approvalFocus: desktopApprovalFocus)
         case "browser_cdp":
             return await runBrowserCDP(call)
         case "terminal":
@@ -516,19 +524,45 @@ struct ToolRunner: Sendable {
         }
         let guidance = ProjectInstructions.nested(in: url.resolvingSymlinksInPath().deletingLastPathComponent(),
                                                   workspace: workspaceURL)
-        var lines = content.replacingOccurrences(of: "\r\n", with: "\n").components(separatedBy: "\n")
-        if lines.last == "" { lines.removeLast() }
-        if lines.isEmpty { return .ok("\(url.path) (0 lines)" + guidance, attachment: url.path) }
-        let start = call.int("start_line") ?? 1
-        guard (1...lines.count).contains(start) else {
-            return .fail("start_line must be between 1 and \(lines.count).")
+        // Count line breaks without materializing one String per line. A
+        // 2 MB newline-only file previously allocated millions of elements.
+        let bytes = content.utf8
+        let total = bytes.reduce(into: bytes.last == 10 || bytes.isEmpty ? 0 : 1) {
+            if $1 == 10 { $0 += 1 }
         }
-        let end = min(call.int("end_line") ?? start + 199, lines.count)
+        if total == 0 { return .ok("\(url.path) (0 lines)" + guidance, attachment: url.path) }
+        let start = call.int("start_line") ?? 1
+        guard (1...total).contains(start) else {
+            return .fail("start_line must be between 1 and \(total).")
+        }
+        let end = min(call.int("end_line") ?? start + 199, total)
         guard end >= start else { return .fail("end_line must be at least start_line.") }
-        let numbered = (start...end).map { index in
-            "\(index)| \(lines[index - 1])"
-        }.joined(separator: "\n")
-        return .ok("\(url.path) (\(lines.count) lines)\n\(numbered)" + guidance, attachment: url.path)
+        var output = "\(url.path) (\(total) lines)"
+        var line = 1
+        var cursor = bytes.startIndex
+        while cursor < bytes.endIndex && line <= end {
+            let next = bytes[cursor...].firstIndex(of: 10) ?? bytes.endIndex
+            if line >= start {
+                var value = bytes[cursor..<next]
+                if next < bytes.endIndex && value.last == 13 { value = value.dropLast() }
+                let prefix = "\n\(line)| "
+                let remaining = context.maxOutputCharacters - output.utf8.count - prefix.utf8.count
+                if value.count > remaining {
+                    if line == start && remaining > 0 {
+                        output += prefix + String(decoding: value.prefix(remaining), as: UTF8.self)
+                        output += "\n… line truncated …"
+                    } else {
+                        output += "\n… output truncated. Continue with start_line=\(line)."
+                    }
+                    break
+                }
+                output += prefix + String(decoding: value, as: UTF8.self)
+            }
+            if next == bytes.endIndex { break }
+            cursor = bytes.index(after: next)
+            line += 1
+        }
+        return .ok(output + guidance, attachment: url.path)
     }
 
     private func listFiles(_ call: ToolCall) -> ToolResult {
@@ -569,6 +603,9 @@ struct ToolRunner: Sendable {
 
     private func writeFile(_ call: ToolCall) -> ToolResult {
         guard context.enabledFileEdits, !context.readOnly else { return .fail("File editing is disabled in Settings.") }
+        guard call.arguments.keys.allSatisfy({ ["path", "content", "old_text"].contains($0) }) else {
+            return .fail("write_file accepts only path, content, and optional old_text. No file was written.")
+        }
         guard let path = call.string("path"), !path.isEmpty, let content = call.string("content") else {
             return .fail("write_file requires path and content.")
         }
@@ -579,6 +616,28 @@ struct ToolRunner: Sendable {
             // the file that the agent inspected through it.
             if (try? FileManager.default.destinationOfSymbolicLink(atPath: url.path)) != nil {
                 return .fail("Refusing to replace a symbolic link. Inspect its target and use the target path explicitly.")
+            }
+            if call.arguments["old_text"] != nil {
+                guard let old = call.string("old_text"), !old.isEmpty else {
+                    return .fail("old_text must be a nonempty string. No file was written.")
+                }
+                let edit = try EditHistory.TextEdit(file: url, in: workspaceURL)
+                let needle = Data(old.utf8)
+                guard let range = edit.bytes.range(of: needle) else {
+                    return .fail("old_text does not match the current file. Read it again before retrying.")
+                }
+                guard edit.bytes.range(of: needle, options: .backwards) == range else {
+                    return .fail("old_text matches more than once. Include more surrounding text.")
+                }
+                var data = edit.bytes
+                data.replaceSubrange(range, with: content.utf8)
+                guard data != edit.bytes else { return .fail("Replacement would leave the file unchanged.") }
+                let checkpoint = context.trackFileWrites ? FileWriteCheckpoint.capture(file: url, root: workspaceURL, written: data) : nil
+                try edit.commit(data)
+                var result = ToolResult.ok("Replaced one match in \(url.path).", attachment: url.path)
+                result.fileWriteCheckpoint = checkpoint
+                if context.trackFileWrites { result.editChanges = edit.capture.finish(in: workspaceURL) }
+                return result
             }
             let data = Data(content.utf8)
             let capture = context.trackFileWrites ? EditHistory.prepare(file: url, in: workspaceURL) : nil
@@ -683,6 +742,7 @@ struct ToolRunner: Sendable {
             return .fail("Could not open \(url.path) as a regular file.")
         }
         if PDFLoader.isPDF(path: url.path) {
+            guard let size = values.fileSize, size <= 10_000_000 else { return .fail("Expected a PDF up to 10 MB.") }
             guard let document = CGPDFDocument(url as CFURL), document.isUnlocked, document.numberOfPages > 0 else {
                 return .fail("Could not read the PDF.")
             }
@@ -889,15 +949,17 @@ struct ToolRunner: Sendable {
                     limit: min(max(call.int("limit") ?? 25, 1), 100)
                 )
             } else {
-                paths = [url.path]
+                paths = [url.resolvingSymlinksInPath().path]
             }
             guard !paths.isEmpty else {
                 return .ok("No source files with a configured language server under \(url.path).")
             }
             let result = await LSPManager.shared.diagnostics(
                 paths: paths,
-                timeout: Double(min(max(call.int("timeout_seconds") ?? 12, 3), 60))
+                timeout: Double(min(max(call.int("timeout_seconds") ?? 12, 3), 60)),
+                limit: paths.count
             )
+            guard !Task.isCancelled else { return .fail("Diagnostics cancelled.") }
             var lines: [String] = []
             let byFile = Dictionary(grouping: result.results, by: \.path)
             for path in paths {
@@ -914,11 +976,13 @@ struct ToolRunner: Sendable {
             }
             let errors = result.results.filter { $0.severity == 1 }.count
             let warnings = result.results.filter { $0.severity == 2 }.count
-            var summary = "Checked \(paths.count) file\(paths.count == 1 ? "" : "s"): "
+            let checked = paths.count - result.failures.count
+            var summary = "Checked \(checked) file\(checked == 1 ? "" : "s"): "
             summary += "\(errors) error\(errors == 1 ? "" : "s"), \(warnings) warning\(warnings == 1 ? "" : "s"), "
             summary += "\(result.results.count) diagnostic\(result.results.count == 1 ? "" : "s")."
             if !result.failures.isEmpty {
                 summary += "\nCould not check:\n" + result.failures.joined(separator: "\n")
+                return .fail(([summary] + lines).joined(separator: "\n"))
             }
             if lines.isEmpty {
                 return .ok(summary + "\nNo diagnostics.")
@@ -969,14 +1033,18 @@ struct ToolRunner: Sendable {
             }
             do {
                 try ensureWriteAllowed(url)
+                let target = try EditHistory.TextEdit(file: url, in: workspaceURL)
                 let result = try await LSPManager.shared.applyCodeAction(
                     path: url.path,
+                    target: target,
                     line: call.int("line") ?? 1,
                     character: call.int("character") ?? 1,
                     title: title
                 )
                 let files = result.changedFiles.isEmpty ? "no files" : result.changedFiles.joined(separator: "\n")
-                return .ok("Applied '\(result.title)': \(result.editCount) edit\(result.editCount == 1 ? "" : "s").\n\(files)")
+                var output = ToolResult.ok("Applied '\(result.title)': \(result.editCount) edit\(result.editCount == 1 ? "" : "s").\n\(files)")
+                if context.trackFileWrites { output.editChanges = target.capture.finish(in: workspaceURL) }
+                return output
             } catch {
                 return .fail(error.localizedDescription)
             }
@@ -987,11 +1055,14 @@ struct ToolRunner: Sendable {
             guard !isDirectory.boolValue else { return .fail("format requires a file path.") }
             do {
                 try ensureWriteAllowed(url)
-                let result = try await LSPManager.shared.format(path: url.path)
+                let target = try EditHistory.TextEdit(file: url, in: workspaceURL)
+                let result = try await LSPManager.shared.format(path: url.path, target: target)
                 if result.editCount == 0 {
                     return .ok("No formatting changes for \(url.path).")
                 }
-                return .ok("Formatted \(url.path) with \(result.editCount) edit\(result.editCount == 1 ? "" : "s").")
+                var output = ToolResult.ok("Formatted \(url.path) with \(result.editCount) edit\(result.editCount == 1 ? "" : "s").")
+                if context.trackFileWrites { output.editChanges = target.capture.finish(in: workspaceURL) }
+                return output
             } catch {
                 return .fail(error.localizedDescription)
             }
@@ -1304,6 +1375,7 @@ struct ToolRunner: Sendable {
             let result = try await CDPController.shared.perform(
                 action: action,
                 endpoint: context.cdpEndpoint,
+                expectedURL: call.string("expected_url"),
                 url: call.string("url"),
                 expression: call.string("expression"),
                 selector: call.string("selector"),
@@ -1316,7 +1388,7 @@ struct ToolRunner: Sendable {
     }
 
     @MainActor
-    private func runBrowser(_ call: ToolCall) async -> ToolResult {
+    private func runBrowser(_ call: ToolCall, approvalFocus: DesktopApprovalFocus?) async -> ToolResult {
         guard context.enabledBrowser else { return .fail("Browser control is disabled in Settings.") }
         guard let action = call.string("action"), !action.isEmpty else {
             return .fail("browser requires an action.")
@@ -1353,29 +1425,27 @@ struct ToolRunner: Sendable {
                 )
                 return result.code == 0 ? nil : .fail("Browser screenshot failed: \(result.text)")
             }
-        case "key":
-            guard let key = call.string("key") else { return .fail("browser key requires key.") }
+        case "key", "back", "forward", "reload":
+            let shortcuts = ["back": "cmd+[", "forward": "cmd+]", "reload": "cmd+r"]
+            guard let key = shortcuts[action] ?? call.string("key"), !key.isEmpty else {
+                return .fail("browser key requires key.")
+            }
+            guard let focus = approvalFocus ?? DesktopApprovalFocus.capture(for: call),
+                  let browser = NSRunningApplication(processIdentifier: focus.processID),
+                  let bundleID = browser.bundleIdentifier,
+                  DesktopApprovalFocus.matchesTarget(call, bundleID: bundleID, name: browser.localizedName) else {
+                return .fail("Activate the intended Safari or Chrome window before sending a browser shortcut.")
+            }
             return await runComputer(ToolCall(name: "computer", arguments: [
                 "action": .string("key"),
                 "key": .string(key),
-            ]))
+                "expected_app": .string(bundleID)
+            ]), approvalFocus: focus)
         case "scroll":
             return await runComputer(ToolCall(name: "computer", arguments: [
                 "action": .string("scroll"),
                 "dx": .number(Double(call.int("dx") ?? 0)),
                 "dy": .number(Double(call.int("dy") ?? 0)),
-            ]))
-        case "back":
-            return await runComputer(ToolCall(name: "computer", arguments: [
-                "action": .string("key"), "key": .string("cmd+["),
-            ]))
-        case "forward":
-            return await runComputer(ToolCall(name: "computer", arguments: [
-                "action": .string("key"), "key": .string("cmd+]"),
-            ]))
-        case "reload":
-            return await runComputer(ToolCall(name: "computer", arguments: [
-                "action": .string("key"), "key": .string("cmd+r"),
             ]))
         default:
             return .fail("Unknown browser action '\(action)'.")
@@ -1384,11 +1454,13 @@ struct ToolRunner: Sendable {
 
     private func webFetch(_ call: ToolCall) async -> ToolResult {
         guard context.enabledWeb else { return .fail("Web tools are disabled in Settings.") }
-        guard context.network || context.sandbox == .fullAccess else {
+        guard context.network else {
             return .fail("Network access is disabled in Settings.")
         }
-        guard let raw = call.string("url"), let url = URL(string: raw) else {
-            return .fail("web_fetch requires a URL.")
+        guard let raw = call.string("url"), let url = URL(string: raw),
+              let scheme = url.scheme?.lowercased(), ["https", "http"].contains(scheme),
+              let host = url.host, !host.isEmpty else {
+            return .fail("web_fetch requires an HTTP or HTTPS URL.")
         }
         do {
             var request = URLRequest(url: url)
@@ -1407,7 +1479,7 @@ struct ToolRunner: Sendable {
 
     private func webSearch(_ call: ToolCall) async -> ToolResult {
         guard context.enabledWeb else { return .fail("Web tools are disabled in Settings.") }
-        guard context.network || context.sandbox == .fullAccess else {
+        guard context.network else {
             return .fail("Network access is disabled in Settings.")
         }
         guard let query = call.string("query"), !query.isEmpty else {
@@ -1562,7 +1634,7 @@ struct ToolRunner: Sendable {
                 }
                 // After cancellation, never wait indefinitely for Foundation’s
                 // termination notification.
-                let exitCode = process.isRunning ? -1 : process.terminationStatus
+                let exitCode: Int32 = process.isRunning || cancelled.isSet || timedOut ? -1 : process.terminationStatus
                 // Drain bytes already delivered without waiting for descendants
                 // that might keep inherited output descriptors open.
                 drain()

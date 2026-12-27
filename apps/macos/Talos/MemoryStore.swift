@@ -36,7 +36,8 @@ final class MemoryStore: ObservableObject {
     @Published private(set) var items: [MemoryItem] = []
 
     private let fileURL: URL
-    private let defaults = UserDefaults.standard
+    @Published private(set) var storageError: String?
+    private var readFailed = false
 
     init(fileURL: URL = MemoryStore.defaultFileURL()) {
         self.fileURL = fileURL
@@ -101,9 +102,7 @@ final class MemoryStore: ObservableObject {
             text: trimmed,
             goalStatus: kind == .goal ? (goalStatus ?? .active) : nil
         )
-        items.append(item)
-        save()
-        return item
+        return saveDraft(item) ? item : nil
     }
 
     func update(_ item: MemoryItem) {
@@ -118,57 +117,64 @@ final class MemoryStore: ObservableObject {
         guard !updated.text.isEmpty else { return false }
         updated.updatedAt = Date()
         updated.goalStatus = updated.kind == .memory ? nil : (updated.goalStatus ?? .active)
-        if let index = items.firstIndex(where: { $0.id == updated.id }) { items[index] = updated }
-        else { items.append(updated) }
-        save()
-        return true
+        var next = items
+        if let index = next.firstIndex(where: { $0.id == updated.id }) { next[index] = updated }
+        else { next.append(updated) }
+        return save(next)
     }
 
     func setEnabled(_ item: MemoryItem, _ enabled: Bool) {
-        guard let index = items.firstIndex(where: { $0.id == item.id }) else { return }
-        items[index].enabled = enabled
-        items[index].updatedAt = Date()
-        save()
+        guard var current = items.first(where: { $0.id == item.id }) else { return }
+        current.enabled = enabled
+        saveDraft(current)
     }
 
-    func setGoalStatus(_ item: MemoryItem, _ status: GoalStatus) {
-        guard let index = items.firstIndex(where: { $0.id == item.id }),
-              items[index].kind == .goal else { return }
-        items[index].goalStatus = status
-        items[index].updatedAt = Date()
-        save()
+    @discardableResult
+    func setGoalStatus(_ item: MemoryItem, _ status: GoalStatus) -> Bool {
+        guard var current = items.first(where: { $0.id == item.id }), current.kind == .goal else { return false }
+        current.goalStatus = status
+        return saveDraft(current)
     }
 
-    func remove(_ item: MemoryItem) {
-        items.removeAll { $0.id == item.id }
-        save()
+    @discardableResult
+    func remove(_ item: MemoryItem) -> Bool {
+        guard items.contains(where: { $0.id == item.id }) else { return false }
+        return save(items.filter { $0.id != item.id })
     }
 
     func clearCompletedGoals() {
-        items.removeAll { $0.kind == .goal && $0.goalStatus == .completed }
-        save()
+        _ = save(items.filter { $0.kind != .goal || $0.goalStatus != .completed })
     }
 
-    func reload() {
-        load()
-    }
+    func reload() { load() }
 
     private func load() {
-        guard let data = try? Data(contentsOf: fileURL),
-              let decoded = try? JSONDecoder().decode([MemoryItem].self, from: data) else {
+        do {
+            items = try JSONDecoder().decode([MemoryItem].self, from: Data(contentsOf: fileURL))
+        } catch let error as CocoaError where error.code == .fileReadNoSuchFile || error.code == .fileNoSuchFile {
             items = []
+        } catch {
+            // Only a successful reload can release the write lock on an unreadable store.
+            readFailed = true
+            storageError = String(localized: "Memories could not be read. The original file was preserved.")
             return
         }
-        items = decoded
+        readFailed = false
+        storageError = nil
     }
 
-    private func save() {
-        guard let data = try? JSONEncoder().encode(items) else { return }
+    private func save(_ next: [MemoryItem]) -> Bool {
+        guard !readFailed else { return false }
         do {
+            let data = try JSONEncoder().encode(next)
             try FileManager.default.createDirectory(at: fileURL.deletingLastPathComponent(), withIntermediateDirectories: true)
             try data.write(to: fileURL, options: .atomic)
+            items = next
+            storageError = nil
+            return true
         } catch {
-            // Keep in-memory context available if persistence is unavailable.
+            storageError = String(localized: "Could not save memories. Check the folder permissions and available space.")
+            return false
         }
     }
 }

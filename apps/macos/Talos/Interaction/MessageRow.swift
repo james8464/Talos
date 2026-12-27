@@ -387,4 +387,3 @@ struct PlanStrip: View {
         }
     }
 }
-

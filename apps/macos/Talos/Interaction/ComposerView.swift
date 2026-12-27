@@ -102,8 +102,10 @@ struct ComposerView: View {
                         VStack(alignment: .leading, spacing: 1) {
                             ForEach(slashMatches) { command in
                                 Button {
-                                    draft = ""
-                                    model.submit(command.id)
+                                    if command.requiresInput {
+                                        draft = command.id + " "
+                                        composerFocused.wrappedValue = true
+                                    } else if model.submit(command.id) { draft = "" }
                                 } label: {
                                     HStack(spacing: 8) {
                                         Text(command.id)
@@ -201,21 +203,22 @@ struct ComposerView: View {
 
                     Menu {
                         Picker("Mode", selection: Binding(
-                            get: { model.selected?.chatOnly ?? false },
-                            set: { model.setChatOnly($0) }
+                            get: { model.selected?.mode ?? .agent },
+                            set: { model.setMode($0) }
                         )) {
-                            Label("Agent", systemImage: "terminal").tag(false)
-                            Label("Chat only", systemImage: "bubble.left").tag(true)
+                            Label("Agent", systemImage: "terminal").tag(ConversationMode.agent)
+                            Label("Plan", systemImage: "checklist").tag(ConversationMode.plan)
+                            Label("Chat only", systemImage: "bubble.left").tag(ConversationMode.chat)
                         }
                         .pickerStyle(.inline)
                     } label: {
-                        Text(model.selected?.chatOnly == true ? String(localized: "Chat only") : String(localized: "Agent"))
+                        Text((model.selected?.mode ?? .agent).title)
                             .font(.callout.weight(.medium))
                     }
                     .menuStyle(.borderlessButton)
                     .fixedSize()
                     .disabled(model.isStreaming || model.submitting || model.selected?.queue.isEmpty == false)
-                    .help("Chat only prevents the model from running tools.")
+                    .help("Plan allows workspace inspection. Chat only disables model tools.")
                     Spacer(minLength: 8)
                     ModelPickerButton()
                     Menu {
@@ -263,8 +266,7 @@ struct ComposerView: View {
                 }
             }
             .dropDestination(for: URL.self) { urls, _ in
-                let files = urls.filter { FileManager.default.fileExists(atPath: $0.path) }
-                let new = files.filter { !attachments.contains($0) }
+                let new = TextAttachments.additions(urls, excluding: attachments)
                 attachments.append(contentsOf: new)
                 for url in new { model.recentDocuments.record(url) }
                 return !new.isEmpty
@@ -294,7 +296,7 @@ struct ComposerView: View {
             allowsMultipleSelection: true
         ) { result in
             if case .success(let urls) = result {
-                let added = urls.filter { !attachments.contains($0) }
+                let added = TextAttachments.additions(urls, excluding: attachments)
                 attachments.append(contentsOf: added)
                 for url in added { model.recentDocuments.record(url) }
             }
@@ -307,8 +309,12 @@ struct ComposerView: View {
                     .split(separator: "|")
                     .map { URL(fileURLWithPath: String($0)) }
                     .filter { FileManager.default.fileExists(atPath: $0.path) }
-                attachments.append(contentsOf: urls)
+                attachments.append(contentsOf: TextAttachments.additions(urls, excluding: attachments))
             }
+        }
+        .onChange(of: model.selectedID) {
+            dictation.onTranscript = nil
+            dictation.cancel()
         }
         .onDisappear {
             dictation.onTranscript = nil
@@ -477,7 +483,7 @@ private struct ComposerAttachmentTile: View {
                         }
                         .frame(width: 64, height: 64)
                         .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                    } else if let image = NSImage(contentsOf: url) {
+                    } else if !TextAttachments.isTextCandidate(url), let image = NSImage(contentsOf: url) {
                         Image(nsImage: image)
                             .resizable()
                             .scaledToFill()
@@ -533,7 +539,7 @@ struct AttachmentPill: View {
         HStack(spacing: 5) {
             if url.pathExtension.lowercased() == "pdf" {
                 Image(systemName: "doc.richtext")
-            } else if let image = NSImage(contentsOf: url) {
+            } else if !TextAttachments.isTextCandidate(url), let image = NSImage(contentsOf: url) {
                 Image(nsImage: image)
                     .resizable()
                     .scaledToFill()
@@ -568,4 +574,3 @@ struct AttachmentPill: View {
         .help(url.path)
     }
 }
-

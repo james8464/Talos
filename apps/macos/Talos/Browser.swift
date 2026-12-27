@@ -226,7 +226,7 @@ final class BrowserController {
         return .ok("Browser screenshot saved to \(path.path).\n\nPage text from screenshot:\n\(ocr)", attachment: path.path)
     }
 
-    private static let browserBundleIDs = [
+    nonisolated static let browserBundleIDs = [
         "com.apple.Safari",
         "com.apple.SafariTechnologyPreview",
         "com.google.Chrome",

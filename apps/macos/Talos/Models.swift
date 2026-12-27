@@ -82,6 +82,7 @@ struct ChatMessage: Identifiable, Codable, Equatable {
     var attachmentPath: String? = nil
     var attachments: [String] = []
     var attachmentText: String?
+    var mediaFingerprints: [String: Data]?
     var createdAt = Date()
     var parentID: UUID? = nil
     var revisionOf: UUID? = nil
@@ -89,13 +90,13 @@ struct ChatMessage: Identifiable, Codable, Equatable {
 
     private enum CodingKeys: String, CodingKey {
         case id, role, text, isStreaming, model, toolName, toolActivity, toolStatus
-        case attachmentPath, attachments, attachmentText, createdAt
+        case attachmentPath, attachments, attachmentText, mediaFingerprints, createdAt
         case parentID, revisionOf, retryOf
     }
 
     init(id: UUID = UUID(), role: Role, text: String, isStreaming: Bool = false,
          model: String? = nil, toolName: String? = nil, toolActivity: String? = nil, toolStatus: ToolStatus? = nil,
-         attachmentPath: String? = nil, attachments: [String] = [], createdAt: Date = Date(),
+         attachmentPath: String? = nil, attachments: [String] = [], mediaFingerprints: [String: Data]? = nil, createdAt: Date = Date(),
          parentID: UUID? = nil, revisionOf: UUID? = nil, retryOf: UUID? = nil) {
         self.id = id
         self.role = role
@@ -106,6 +107,7 @@ struct ChatMessage: Identifiable, Codable, Equatable {
         self.toolActivity = toolActivity
         self.toolStatus = toolStatus
         self.attachmentPath = attachmentPath
+        self.mediaFingerprints = mediaFingerprints
         self.attachments = attachments
         self.createdAt = createdAt
         self.parentID = parentID
@@ -120,11 +122,18 @@ struct ChatMessage: Identifiable, Codable, Equatable {
         text = try container.decodeIfPresent(String.self, forKey: .text) ?? ""
         isStreaming = try container.decodeIfPresent(Bool.self, forKey: .isStreaming) ?? false
         model = try container.decodeIfPresent(String.self, forKey: .model)
+        // Older /remote responses stored the device control token. Redact only
+        // command-generated links, before compaction, export or provider replay.
+        if role == .assistant, model == "Command", text.hasPrefix("Phone control:\nhttp://"),
+           text.contains("/?token=") || text.contains("/#token=") {
+            text = "Phone control link removed. Open Settings → Remote for the current link."
+        }
         toolName = try container.decodeIfPresent(String.self, forKey: .toolName)
         toolActivity = try container.decodeIfPresent(String.self, forKey: .toolActivity)
         toolStatus = try container.decodeIfPresent(ToolStatus.self, forKey: .toolStatus)
         attachmentPath = try container.decodeIfPresent(String.self, forKey: .attachmentPath)
         attachmentText = try container.decodeIfPresent(String.self, forKey: .attachmentText)
+        mediaFingerprints = try container.decodeIfPresent([String: Data].self, forKey: .mediaFingerprints)
         attachments = try container.decodeIfPresent([String].self, forKey: .attachments) ?? []
         createdAt = try container.decodeIfPresent(Date.self, forKey: .createdAt) ?? Date()
         parentID = try container.decodeIfPresent(UUID.self, forKey: .parentID)
@@ -138,6 +147,7 @@ struct QueuedPrompt: Identifiable, Codable, Equatable {
     var text: String
     var attachments: [String] = []
     var attachmentText: String?
+    var mediaFingerprints: [String: Data]?
     var createdAt = Date()
 
     var provider: String?
@@ -150,7 +160,7 @@ struct QueuedPrompt: Identifiable, Codable, Equatable {
     }
 
     private enum CodingKeys: String, CodingKey {
-        case id, text, attachments, attachmentText, createdAt, provider, model, destination
+        case id, text, attachments, attachmentText, mediaFingerprints, createdAt, provider, model, destination
     }
 
     init(id: UUID = UUID(), text: String, attachments: [String] = [], createdAt: Date = Date(),
@@ -168,6 +178,7 @@ struct QueuedPrompt: Identifiable, Codable, Equatable {
         id = try container.decodeIfPresent(UUID.self, forKey: .id) ?? UUID()
         text = try container.decodeIfPresent(String.self, forKey: .text) ?? ""
         attachmentText = try container.decodeIfPresent(String.self, forKey: .attachmentText)
+        mediaFingerprints = try container.decodeIfPresent([String: Data].self, forKey: .mediaFingerprints)
         attachments = try container.decodeIfPresent([String].self, forKey: .attachments) ?? []
         destination = try container.decodeIfPresent(Data.self, forKey: .destination)
         provider = try container.decodeIfPresent(String.self, forKey: .provider)
@@ -359,6 +370,15 @@ struct Session: Identifiable, Codable, Equatable {
     var plan: [PlanStep] = []
     var queue: [QueuedPrompt] = []
     var chatOnly = false
+    private var planOnly = false
+    var mode: ConversationMode {
+        get { chatOnly ? .chat : (planOnly ? .plan : .agent) }
+        set {
+            if newValue != mode { approvedTools = [] }
+            chatOnly = newValue == .chat
+            planOnly = newValue == .plan
+        }
+    }
     var approvedTools: [String] = []
     var archived = false
     var createdAt = Date()
@@ -412,7 +432,7 @@ struct Session: Identifiable, Codable, Equatable {
     }
 
     private enum CodingKeys: String, CodingKey {
-        case id, title, titleSource, isPinned, projectPath, messages, plan, queue, chatOnly, approvedTools, archived, createdAt, updatedAt
+        case id, title, titleSource, isPinned, projectPath, messages, plan, queue, chatOnly, planOnly, approvedTools, archived, createdAt, updatedAt
         case forkedFromSessionID, forkedFromMessageID, runCheckpoint, fileWriteCheckpoint, patchCheckpoint, editHistory, compactionAnchor
     }
 
@@ -448,6 +468,7 @@ struct Session: Identifiable, Codable, Equatable {
         plan = try container.decodeIfPresent([PlanStep].self, forKey: .plan) ?? []
         queue = try container.decodeIfPresent([QueuedPrompt].self, forKey: .queue) ?? []
         chatOnly = try container.decodeIfPresent(Bool.self, forKey: .chatOnly) ?? false
+        planOnly = try container.decodeIfPresent(Bool.self, forKey: .planOnly) ?? false
         approvedTools = try container.decodeIfPresent([String].self, forKey: .approvedTools) ?? []
         archived = try container.decodeIfPresent(Bool.self, forKey: .archived) ?? false
         createdAt = try container.decodeIfPresent(Date.self, forKey: .createdAt) ?? Date()
@@ -552,6 +573,7 @@ struct GenerationSettings {
     var reasoning: String?
     var keepAlive: String
     var allowImages = false
+    var fileTools: NativeFileTools = .disabled
 }
 
 struct TokenUsage: Codable, Equatable, Sendable {
@@ -600,6 +622,10 @@ enum TokenEstimator {
 }
 
 struct SlashCommand: Identifiable {
+    var requiresInput: Bool {
+        ["/goal", "/goal-run", "/rename", "/merge", "/implement-parallel", "/subagent", "/fanout"].contains(id)
+    }
+
     let id: String
     let detail: String
 }
@@ -629,6 +655,10 @@ enum SlashCommands {
         SlashCommand(id: "/subagent", detail: "Delegate a read-only research task"),
         SlashCommand(id: "/implement-parallel", detail: "Run two or three coding tasks in separate local worktrees"),
         SlashCommand(id: "/fanout", detail: "Run parallel read-only research tasks"),
+        SlashCommand(id: "/plan", detail: "Inspect this project and propose a plan without editing files"),
+        SlashCommand(id: "/agent", detail: "Switch to Agent mode"),
+        SlashCommand(id: "/chat", detail: "Switch to Chat only"),
+        SlashCommand(id: "/goal", detail: "Run a goal and check the outcome"),
         SlashCommand(id: "/goal-run", detail: "Run a goal with a larger budget and safe relaunch recovery"),
         SlashCommand(id: "/security-review", detail: "Review changes for security risks"),
         SlashCommand(id: "/rewind", detail: "Remove the last turn"),
@@ -640,7 +670,7 @@ enum SlashCommands {
         SlashCommand(id: "/doctor", detail: "Check local configuration"),
         SlashCommand(id: "/instructions", detail: "Open active project instructions"),
         SlashCommand(id: "/init", detail: "Create AGENTS.md"),
-        SlashCommand(id: "/resume", detail: "List recent tasks"),
+        SlashCommand(id: "/resume", detail: "Search and reopen a conversation"),
         SlashCommand(id: "/memory", detail: "Edit persistent memories and goals"),
         SlashCommand(id: "/chronicle", detail: "Review activity and ambient suggestions"),
         SlashCommand(id: "/permissions", detail: "Open approvals and sandbox"),
@@ -746,6 +776,118 @@ enum SandboxMode: String, CaseIterable, Identifiable, Codable {
     }
 }
 
+/// Marshal native calls through the normal parser. Check that appending calls
+/// to visible prose neither duplicates a write nor changes a fence boundary.
+private struct NativeCalls {
+    private var calls: [String] = []
+    mutating func append(_ name: String, arguments: [String: Any], invalid: ToolError) throws {
+        guard calls.count < 8, !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { throw invalid }
+        let encoded = try JSONSerialization.data(withJSONObject: ["name": name, "arguments": arguments],
+                                                 options: [.sortedKeys])
+        let json = String(decoding: encoded, as: UTF8.self)
+        guard !calls.contains(json) else { throw invalid }
+        calls.append(json)
+    }
+
+    func suffix(after text: String, invalid: ToolError) throws -> String {
+        guard !calls.isEmpty else { return "" }
+        let suffix = calls.map { "\n```tool\n" + $0 + "\n```" }.joined()
+        let parsed = ToolParser.extractAll(from: text + suffix)
+        let expected = ToolParser.extractAll(from: suffix)
+        guard parsed.rejectedCallCount == 0, parsed.calls.count == calls.count,
+              parsed.calls.elementsEqual(expected.calls, by: {
+                  $0.name == $1.name && $0.arguments == $1.arguments
+              }) else {
+            // Ambiguous hybrid response. Never replay a write in two formats.
+            throw invalid
+        }
+        return suffix
+    }
+}
+
+/// Function arguments can span many SSE events and several interleaved calls.
+/// Keep them out of the visible transcript until the provider confirms success.
+private struct HostedCalls {
+    struct Fragment {
+        var name: String
+        var id: String
+        var arguments = ""
+        var closed = false
+    }
+    let tools: NativeFileTools
+    private var fragments: [Int: Fragment] = [:]
+    private var ids: Set<String> = []
+    var isEmpty: Bool { fragments.isEmpty }
+    private var invalid: ToolError { .message(String(localized: "The provider returned an invalid response.")) }
+
+    init(_ tools: NativeFileTools) { self.tools = tools }
+
+    mutating func start(_ index: Int?, name: Any?, id: Any?) throws {
+        guard tools != .disabled, let index, index >= 0, fragments.count < 8,
+              fragments[index] == nil, let name = name as? String, !name.isEmpty,
+              let id = id as? String, !id.isEmpty, ids.insert(id).inserted else { throw invalid }
+        fragments[index] = Fragment(name: name, id: id)
+    }
+
+    mutating func add(_ value: Any?, at index: Int?) throws {
+        guard let index, let delta = value as? String, fragments[index]?.closed == false,
+              let count = fragments[index]?.arguments.utf8.count, count + delta.utf8.count <= 1_048_576
+        else { throw invalid }
+        fragments[index]?.arguments += delta
+    }
+
+    mutating func chat(_ value: Any) throws {
+        guard let calls = value as? [[String: Any]] else { throw invalid }
+        for call in calls {
+            guard let index = call["index"] as? Int, (0..<8).contains(index),
+                  let function = call["function"] as? [String: Any] else { throw invalid }
+            if fragments[index] == nil {
+                guard call["type"] as? String == "function" else { throw invalid }
+                try start(index, name: function["name"], id: call["id"])
+            } else if call["id"] != nil || function["name"] != nil {
+                throw invalid
+            }
+            if let arguments = function["arguments"] { try add(arguments, at: index) }
+        }
+    }
+
+    mutating func close(_ index: Int?) throws {
+        guard let index, fragments[index] != nil else { return }
+        guard fragments[index]?.closed == false else { throw invalid }
+        fragments[index]?.closed = true
+    }
+
+    // Responses supplies the complete, ordered output at response.completed.
+    // Use it once, checking any earlier argument deltas against that snapshot.
+    mutating func snapshot(_ response: [String: Any]) throws {
+        let output = response["output"] as? [[String: Any]] ?? []
+        for (index, item) in output.enumerated() where item["type"] as? String == "function_call" {
+            guard item["status"] as? String == "completed", let json = item["arguments"] as? String else { throw invalid }
+            if let prior = fragments[index] {
+                guard prior.name == item["name"] as? String, prior.id == item["call_id"] as? String,
+                      prior.arguments.isEmpty || prior.arguments.utf8.elementsEqual(json.utf8) else { throw invalid }
+                fragments[index]?.arguments = ""
+            } else {
+                try start(index, name: item["name"], id: item["call_id"])
+            }
+            try add(json, at: index)
+            try close(index)
+        }
+    }
+
+    func suffix(after text: String, chat: Bool = false) throws -> String? {
+        guard !isEmpty else { return nil }
+        var calls = NativeCalls()
+        for (offset, index) in fragments.keys.sorted().enumerated() {
+            guard let fragment = fragments[index], chat ? index == offset : fragment.closed,
+                  let arguments = try? JSONSerialization.jsonObject(with: Data(fragment.arguments.utf8)) as? [String: Any],
+                  tools.accepts(fragment.name, arguments: arguments) else { throw invalid }
+            try calls.append(fragment.name, arguments: arguments, invalid: invalid)
+        }
+        return try calls.suffix(after: text, invalid: invalid)
+    }
+}
+
 /// Stream text for display, but require a successful end before parsing tools.
 struct HostedResponseStream {
     enum Format { case chat, responses, anthropic }
@@ -753,10 +895,14 @@ struct HostedResponseStream {
     private var stopped = false
     private var prompt: Int?
     private var responseText = ""
+    private var calls: HostedCalls
     private(set) var finished = false
     private(set) var usage: TokenUsage?
 
-    init(_ format: Format) { self.format = format }
+    init(_ format: Format, tools: NativeFileTools = .disabled) {
+        self.format = format
+        self.calls = HostedCalls(tools)
+    }
 
     private var invalid: ToolError {
         .message(String(localized: "The provider returned an invalid response."))
@@ -773,9 +919,10 @@ struct HostedResponseStream {
         }
         let raw = line.dropFirst(5).trimmingCharacters(in: .whitespaces)
         if raw == "[DONE]" {
-            guard format == .chat else { throw incomplete }
+            guard format == .chat, calls.isEmpty || stopped else { throw incomplete }
+            let suffix = try calls.suffix(after: responseText, chat: true)
             finished = true
-            return nil
+            return suffix
         }
         guard let event = try? JSONSerialization.jsonObject(with: Data(raw.utf8)) as? [String: Any] else {
             throw invalid
@@ -791,20 +938,29 @@ struct HostedResponseStream {
             guard let choices = event["choices"] as? [[String: Any]] else { throw invalid }
             guard let choice = choices.first else { return nil }
             guard !stopped else { throw invalid }
+            let delta = choice["delta"] as? [String: Any]
+            if let tools = delta?["tool_calls"], !(tools is NSNull) { try calls.chat(tools) }
             if let reason = choice["finish_reason"], !(reason is NSNull) {
-                guard reason as? String == "stop" else { throw incomplete }
+                guard reason as? String == (calls.isEmpty ? "stop" : "tool_calls") else { throw incomplete }
                 stopped = true // Usage can arrive in a final chunk with empty choices.
             }
-            guard let delta = choice["delta"] as? [String: Any] else {
+            guard let delta else {
                 if stopped { return nil }
                 throw invalid
             }
             guard let content = delta["content"], !(content is NSNull) else { return nil }
             guard let text = content as? String else { throw invalid }
+            if calls.tools != .disabled { responseText += text }
             return text
         case .responses:
             guard let type else { throw invalid }
             switch type {
+            case "response.output_item.added":
+                if let item = event["item"] as? [String: Any], item["type"] as? String == "function_call" {
+                    try calls.start(event["output_index"] as? Int, name: item["name"], id: item["call_id"])
+                }
+            case "response.function_call_arguments.delta":
+                try calls.add(event["delta"], at: event["output_index"] as? Int)
             case "response.output_text.delta":
                 guard let text = event["delta"] as? String else { throw invalid }
                 responseText += text
@@ -823,7 +979,10 @@ struct HostedResponseStream {
                 if let counts = response["usage"] as? [String: Any] {
                     record(counts["input_tokens"] as? Int, counts["output_tokens"] as? Int)
                 }
+                try calls.snapshot(response)
+                let suffix = try calls.suffix(after: snapshot ?? responseText)
                 finished = true
+                if let suffix { return (responseText.isEmpty ? snapshot ?? "" : "") + suffix }
                 return responseText.isEmpty ? snapshot : nil
             case "response.incomplete", "response.failed", "response.cancelled": throw incomplete
             default: break
@@ -839,23 +998,41 @@ struct HostedResponseStream {
                 guard let block = event["content_block"] as? [String: Any] else { throw invalid }
                 if block["type"] as? String == "text" {
                     guard let text = block["text"] as? String else { throw invalid }
+                    if calls.tools != .disabled { responseText += text }
                     return text.isEmpty ? nil : text
+                }
+                if block["type"] as? String == "tool_use" {
+                    guard !stopped, let input = block["input"] as? [String: Any], input.isEmpty else { throw invalid }
+                    try calls.start(event["index"] as? Int, name: block["name"], id: block["id"])
                 }
             case "content_block_delta":
                 guard let delta = event["delta"] as? [String: Any],
                       let kind = delta["type"] as? String else { throw invalid }
                 if kind == "text_delta" {
                     guard let text = delta["text"] as? String else { throw invalid }
+                    if calls.tools != .disabled { responseText += text }
                     return text
                 }
+                if kind == "input_json_delta" {
+                    guard !stopped else { throw invalid }
+                    try calls.add(delta["partial_json"], at: event["index"] as? Int)
+                }
+            case "content_block_stop":
+                try calls.close(event["index"] as? Int)
             case "message_delta":
                 let delta = event["delta"] as? [String: Any]
                 if let reason = delta?["stop_reason"] as? String {
-                    guard reason == "end_turn" || reason == "stop_sequence" else { throw incomplete }
+                    guard !stopped, calls.isEmpty ? ["end_turn", "stop_sequence"].contains(reason) : reason == "tool_use"
+                    else { throw incomplete }
+                    stopped = true
                 }
                 let counts = event["usage"] as? [String: Any]
                 record(prompt, counts?["output_tokens"] as? Int)
-            case "message_stop": finished = true
+            case "message_stop":
+                guard calls.isEmpty || stopped else { throw incomplete }
+                let suffix = try calls.suffix(after: responseText)
+                finished = true
+                return suffix
             default: break
             }
         }
@@ -895,7 +1072,7 @@ struct HostedResponseStream {
     }
 
     func validateEnd() throws {
-        guard finished || stopped else { throw URLError(.networkConnectionLost) }
+        guard finished || (format == .chat && stopped && calls.isEmpty) else { throw URLError(.networkConnectionLost) }
     }
 }
 
@@ -916,12 +1093,15 @@ struct LocalResponseStream {
     }
 
     private let decoder = JSONDecoder()
+    private let tools: NativeFileTools
     private var pending = ""
     private var insideReasoning = false
     private var visibleText = ""
-    private var nativeCalls: [String] = []
+    private var nativeCalls = NativeCalls()
     private(set) var finished = false
     private(set) var usage: TokenUsage?
+
+    init(tools: NativeFileTools = .disabled) { self.tools = tools }
 
     mutating func receive(_ data: Data) throws -> String {
         guard !finished, let event = try? decoder.decode(Event.self, from: data) else {
@@ -945,7 +1125,8 @@ struct LocalResponseStream {
             usage = TokenUsage(prompt: prompt, completion: completion, estimated: false)
         }
         let tail = insideReasoning ? "" : pending
-        let suffix = try nativeSuffix(after: visibleText + tail)
+        let suffix = try nativeCalls.suffix(after: visibleText + tail,
+            invalid: .message(String(localized: "The local model returned an invalid response.")))
         finished = true
         return visible + tail + suffix
     }
@@ -958,7 +1139,7 @@ struct LocalResponseStream {
         guard let root = try JSONSerialization.jsonObject(with: data) as? [String: Any],
               let message = root["message"] as? [String: Any],
               let calls = message["tool_calls"] as? [[String: Any]],
-              nativeCalls.count + calls.count <= 8 else { throw invalid }
+              calls.count <= 8 else { throw invalid }
         for call in calls {
             guard var function = call["function"] as? [String: Any] else { throw invalid }
             // Gemma may wrap the requested {name, arguments} envelope in a
@@ -970,28 +1151,10 @@ struct LocalResponseStream {
             }
             guard let name = function["name"] as? String,
                   !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-                  let arguments = function["arguments"] as? [String: Any] else { throw invalid }
-            let encoded = try JSONSerialization.data(withJSONObject: ["name": name, "arguments": arguments],
-                                                     options: [.sortedKeys])
-            let json = String(decoding: encoded, as: UTF8.self)
-            guard !nativeCalls.contains(json) else { throw invalid }
-            nativeCalls.append(json)
+                  let arguments = function["arguments"] as? [String: Any],
+                  tools == .disabled || tools.accepts(name, arguments: arguments) else { throw invalid }
+            try nativeCalls.append(name, arguments: arguments, invalid: invalid)
         }
-    }
-
-    private func nativeSuffix(after text: String) throws -> String {
-        guard !nativeCalls.isEmpty else { return "" }
-        let suffix = nativeCalls.map { "\n```tool\n" + $0 + "\n```" }.joined()
-        let parsed = ToolParser.extractAll(from: text + suffix)
-        let expected = ToolParser.extractAll(from: suffix)
-        guard parsed.rejectedCallCount == 0, parsed.calls.count == nativeCalls.count,
-              parsed.calls.elementsEqual(expected.calls, by: {
-                  $0.name == $1.name && $0.arguments == $1.arguments
-              }) else {
-            // Ambiguous hybrid response. Never replay a write in two formats.
-            throw ToolError.message(String(localized: "The local model returned an invalid response."))
-        }
-        return suffix
     }
 
     func requireCompletion() throws {

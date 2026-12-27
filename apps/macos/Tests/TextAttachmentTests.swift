@@ -59,3 +59,33 @@ final class TextAttachmentTests: XCTestCase {
         XCTAssertNil(TextAttachments.capture(["example.pdf", "photo.png"]))
     }
 }
+
+extension TextAttachmentTests {
+    func testMediaReplayRequiresOriginalBoundedRegularFile() throws {
+        let fixture = try TestWorkspace()
+        defer { fixture.remove() }
+        let file = fixture.root.appendingPathComponent("capture.png")
+        let png = try XCTUnwrap(Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="))
+        try png.write(to: file)
+        let paths = [file.path]
+        var queue = QueuedPrompt(text: "image", attachments: paths)
+        queue.mediaFingerprints = ImageLoader.fingerprints(paths)
+        let restored = try JSONDecoder().decode(QueuedPrompt.self, from: JSONEncoder().encode(queue))
+        let hashes = try XCTUnwrap(restored.mediaFingerprints)
+        XCTAssertEqual(ImageLoader.load(paths: paths, fingerprints: hashes).first?.mediaType, "image/png")
+        XCTAssertTrue(ImageLoader.load(paths: paths, fingerprints: [:]).isEmpty)
+        XCTAssertTrue(ImageLoader.load(paths: paths, fingerprints: hashes, maxBytes: 10).isEmpty)
+        try (png + Data([0])).write(to: file)
+        XCTAssertTrue(ImageLoader.load(paths: paths, fingerprints: hashes).isEmpty)
+        try Data("unrelated text".utf8).write(to: file)
+        XCTAssertTrue(ImageLoader.load(paths: paths).isEmpty)
+        let original = fixture.root.appendingPathComponent("original.png")
+        try png.write(to: original)
+        try FileManager.default.removeItem(at: file)
+        try FileManager.default.createSymbolicLink(at: file, withDestinationURL: original)
+        XCTAssertTrue(ImageLoader.load(paths: paths, fingerprints: hashes).isEmpty)
+        let remote = try XCTUnwrap(URL(string: "https://example.invalid" + original.path))
+        XCTAssertEqual(TextAttachments.additions([remote, file, original, original, fixture.root], excluding: []), [original])
+        XCTAssertTrue(TextAttachments.additions([original], excluding: [original]).isEmpty)
+    }
+}

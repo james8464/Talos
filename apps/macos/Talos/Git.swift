@@ -105,7 +105,7 @@ enum GitService {
     }
 
     static func listWorktrees(in root: URL) async -> [GitWorktreeInfo] {
-        let result = await run(["worktree", "list", "--porcelain"], in: root)
+        let result = await run(["worktree", "list", "--porcelain", "-z"], in: root)
         guard result.code == 0 else { return [] }
         let current = root.resolvingSymlinksInPath().standardizedFileURL.path
         var items: [GitWorktreeInfo] = []
@@ -131,7 +131,7 @@ enum GitService {
             ))
         }
 
-        for line in result.text.components(separatedBy: "\n") {
+        for line in result.text.components(separatedBy: "\0") {
             if line.isEmpty {
                 flush()
                 path = nil
@@ -187,7 +187,7 @@ enum GitService {
         }
 
         let title = message?.trimmingCharacters(in: .whitespacesAndNewlines)
-        let arguments = ["merge", "--no-ff", trimmed, "-m", (title?.isEmpty == false ? title! : "Merge branch '\(trimmed)'")]
+        let arguments = ["merge", "--no-ff", "-m", (title?.isEmpty == false ? title! : "Merge branch '\(trimmed)'"), "--", trimmed]
         let result = await run(arguments, in: root)
         guard result.code == 0 else {
             _ = await run(["merge", "--abort"], in: root)
@@ -204,10 +204,11 @@ enum GitService {
         force: Bool = false,
         deleteBranch: Bool = false
     ) async -> Result<String, Error> {
-        let target = URL(fileURLWithPath: path).standardizedFileURL
-        let rootPath = root.standardizedFileURL.path
-        guard target.path != rootPath else {
-            return .failure(GitError.message("The main worktree cannot be removed."))
+        let target = URL(fileURLWithPath: path).resolvingSymlinksInPath().standardizedFileURL
+        let worktrees = await listWorktrees(in: root)
+        guard let item = worktrees.dropFirst().first(where: { $0.path == target.path }),
+              !item.isCurrent, item.branch == branch else {
+            return .failure(GitError.message("The worktree or branch changed, or this is the current or main checkout. Refresh before removing it."))
         }
 
         var arguments = ["worktree", "remove"]
@@ -218,11 +219,9 @@ enum GitService {
             let text = removal.text.trimmingCharacters(in: .whitespacesAndNewlines)
             return .failure(GitError.message(text.isEmpty ? "git worktree remove failed." : text))
         }
-        _ = await run(["worktree", "prune"], in: root)
-
         var notes = ["Removed worktree \(target.lastPathComponent)."]
-        if let branch, !branch.isEmpty {
-            let deletion = await run(["branch", force ? "-D" : "-d", branch], in: root)
+        if deleteBranch, let branch, !branch.isEmpty {
+            let deletion = await run(["branch", force ? "-D" : "-d", "--", branch], in: root)
             if deletion.code == 0 {
                 notes.append("Deleted branch \(branch).")
             } else {
@@ -234,10 +233,14 @@ enum GitService {
     }
 
     static func status(in root: URL) async -> GitStatus {
-        let result = await run(["status", "--porcelain=v1", "-b"], in: root)
+        let result = await run(["status", "--porcelain=v1", "-b", "-z"], in: root)
         guard result.code == 0 else { return GitStatus() }
         var status = GitStatus(isRepository: true)
-        for (index, line) in result.text.components(separatedBy: "\n").enumerated() {
+        // NUL-delimited paths preserve spaces, newlines and non-ASCII names.
+        // In this format a rename or copy gets a separate source-path field.
+        var skipSourcePath = false
+        for (index, line) in result.text.split(separator: "\0").enumerated() {
+            if skipSourcePath { skipSourcePath = false; continue }
             if index == 0, line.hasPrefix("## ") {
                 let branchInfo = String(line.dropFirst(3))
                 if let range = branchInfo.range(of: "...") {
@@ -245,7 +248,8 @@ enum GitService {
                 } else if let range = branchInfo.range(of: " [") {
                     status.branch = String(branchInfo[..<range.lowerBound])
                 } else {
-                    status.branch = branchInfo
+                    let unborn = "No commits yet on "
+                    status.branch = branchInfo.hasPrefix(unborn) ? String(branchInfo.dropFirst(unborn.count)) : branchInfo
                 }
                 if let ahead = regexInt("ahead (\\d+)", in: branchInfo) { status.ahead = ahead }
                 if let behind = regexInt("behind (\\d+)", in: branchInfo) { status.behind = behind }
@@ -253,6 +257,7 @@ enum GitService {
             }
             guard line.count >= 3 else { continue }
             let code = String(line.prefix(2))
+            skipSourcePath = code.contains("R") || code.contains("C")
             let path = String(line.dropFirst(3))
             let staged = code.first != " " && code.first != "?"
             status.files.append(GitChangedFile(path: path, status: code.trimmingCharacters(in: .whitespaces), staged: staged))
@@ -261,13 +266,12 @@ enum GitService {
     }
 
     static func diff(in root: URL, path: String? = nil) async -> String {
-        var arguments = ["diff", "--no-ext-diff"]
-        if let path { arguments.append(contentsOf: ["--", path]) }
-        let unstaged = await run(arguments, in: root)
-        var argumentsStaged = ["diff", "--cached", "--no-ext-diff"]
-        if let path { argumentsStaged.append(contentsOf: ["--", path]) }
-        let staged = await run(argumentsStaged, in: root)
-        let combined = [staged.text, unstaged.text]
+        let selection = path.map { ["--", $0] } ?? []
+        let arguments = ["--literal-pathspecs", "diff", "--no-ext-diff"] + selection
+        let argumentsStaged = ["--literal-pathspecs", "diff", "--cached", "--no-ext-diff"] + selection
+        async let staged = ToolRunner.runProcessDirect("/usr/bin/git", argumentsStaged, directory: root, timeout: 30)
+        async let unstaged = ToolRunner.runProcessDirect("/usr/bin/git", arguments, directory: root, timeout: 30)
+        let combined = await [staged.text, unstaged.text]
             .filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
             .joined(separator: "\n")
         if combined.isEmpty {

@@ -1,4 +1,5 @@
 import Foundation
+import TalosToolParser
 
 /// Only one run can present interactive requests at a time. Waiters are
 /// identified by generation so stopping a chat cannot cancel its replacement.
@@ -60,5 +61,60 @@ struct ActiveChatRun {
               let second = try? ancestor.resourceValues(forKeys: [.fileResourceIdentifierKey]).fileResourceIdentifier
         else { return false }
         return first.isEqual(second)
+    }
+}
+
+/// Apply the selected mode before hooks, approval sheets or special-case tools.
+/// New tools stay unavailable to planning runs until reviewed for side effects.
+enum ConversationMode: String {
+    case agent, plan, chat
+
+    var title: String {
+        switch self {
+        case .agent: return String(localized: "Agent")
+        case .plan: return String(localized: "Plan")
+        case .chat: return String(localized: "Chat only")
+        }
+    }
+
+    func allows(_ call: ToolCall) -> Bool {
+        switch self {
+        case .chat: return false
+        case .agent: return true
+        case .plan:
+            switch call.name {
+            case "read_file", "list_files", "search_files", "view_image", "update_plan", "ask_user":
+                return true
+            case "search_codebase":
+                return ["search", "status"].contains(call.string("action")?.lowercased() ?? "search")
+            default: return false
+            }
+        }
+    }
+}
+
+struct AgentQuestion: Identifiable {
+    let id = UUID()
+    let sessionID: UUID
+    let model: String
+    let question: String
+    let options: [String]
+
+    init?(_ call: ToolCall, sessionID: UUID, model: String) {
+        guard let question = call.string("question")?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !question.isEmpty, question.count <= 1_000 else { return nil }
+        self.sessionID = sessionID
+        self.model = model
+        self.question = question
+        var options: [String] = []
+        if call.arguments["options"] != nil {
+            guard let raw = call.array("options"), raw.count <= 6 else { return nil }
+            for item in raw {
+                guard let option = item.string?.trimmingCharacters(in: .whitespacesAndNewlines),
+                      !option.isEmpty, option.count <= 160, !options.contains(option) else { return nil }
+                options.append(option)
+            }
+        }
+        self.options = options
     }
 }

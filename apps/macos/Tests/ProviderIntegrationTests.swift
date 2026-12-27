@@ -1,6 +1,7 @@
 import Foundation
 import Network
 import XCTest
+import TalosToolParser
 
 /// Single-use HTTP server on an ephemeral loopback port. No provider account required.
 private final class ProviderFixture {
@@ -114,8 +115,41 @@ final class ProviderIntegrationTests: XCTestCase {
             }
         }
 
-        func stream(_ url: URL) -> AsyncThrowingStream<ModelStreamEvent, Error> {
-            let settings = GenerationSettings(temperature: 0, maxTokens: 64, reasoning: nil, keepAlive: "1m")
+        var writeCall: String {
+            switch self {
+            case .chat:
+                return #"""
+                data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"a","type":"function","function":{"name":"write_file","arguments":"{\"path\":\"A.swift\","}}]}}]}
+                data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\"content\":\"🌲\",\"old_text\":\"tree\"}"}}]}}]}
+                data: {"choices":[{"delta":{},"finish_reason":"tool_calls"}]}
+                data: {"choices":[],"usage":{"prompt_tokens":20,"completion_tokens":30}}
+                """# + "\n\n"
+            case .anthropic:
+                return #"""
+                data: {"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"a","name":"write_file","input":{}}}
+                data: {"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"{\"path\":\"A.swift\","}}
+                data: {"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"\"content\":\"🌲\",\"old_text\":\"tree\"}"}}
+                data: {"type":"content_block_stop","index":1}
+                data: {"type":"message_delta","delta":{"stop_reason":"tool_use"}}
+                """# + "\n\n"
+            case .responses:
+                return #"""
+                data: {"type":"response.output_item.added","output_index":0,"item":{"type":"function_call","call_id":"a","name":"write_file"}}
+                data: {"type":"response.function_call_arguments.delta","output_index":0,"delta":"{\"path\":\"A.swift\","}
+                data: {"type":"response.function_call_arguments.delta","output_index":0,"delta":"\"content\":\"🌲\",\"old_text\":\"tree\"}"}
+                """# + "\n\n"
+            case .ollama:
+                return #"{"message":{"tool_calls":[{"function":{"name":"write_file","arguments":{"path":"A.swift","content":"🌲","old_text":"tree"}}}]},"done":false}"# + "\n"
+            }
+        }
+
+        var writeEnd: String {
+            guard self == .responses else { return end }
+            return #"data: {"type":"response.completed","response":{"status":"completed","output":[{"type":"function_call","call_id":"a","status":"completed","name":"write_file","arguments":"{\"path\":\"A.swift\",\"content\":\"🌲\",\"old_text\":\"tree\"}"}]}}"# + "\n\n"
+        }
+
+        func stream(_ url: URL, tools: NativeFileTools = .disabled) -> AsyncThrowingStream<ModelStreamEvent, Error> {
+            let settings = GenerationSettings(temperature: 0, maxTokens: 64, reasoning: nil, keepAlive: "1m", fileTools: tools)
             let turns = [ChatTurn(role: .user, text: "test")]
             switch self {
             case .chat:
@@ -136,7 +170,7 @@ final class ProviderIntegrationTests: XCTestCase {
 
     func testStreamingRequestsAndReplies() async throws {
         for api in API.allCases {
-            let fixture = try ProviderFixture(api.rawValue, body: api.delta + api.end)
+            let fixture = try ProviderFixture(api.rawValue, body: api.delta + api.end) { XCTAssertNil($0["tools"]) }
             defer { fixture.stop() }
             let url = try await fixture.start()
             var reply = ""
@@ -145,6 +179,78 @@ final class ProviderIntegrationTests: XCTestCase {
             }
             XCTAssertEqual(reply, "hello 🌲")
         }
+    }
+
+    func testNativeFileToolsUseProviderSchemasAndNormalApprovals() async throws {
+        for api in API.allCases {
+            let fixture = try ProviderFixture(api.rawValue, body: api.writeCall + api.writeEnd) { payload in
+                let schemas = payload["tools"] as? [[String: Any]] ?? []
+                let functions = schemas.map { $0["function"] as? [String: Any] ?? $0 }
+                XCTAssertEqual(functions.compactMap { $0["name"] as? String },
+                               ["read_file", "list_files", "search_files", "write_file", "apply_patch"])
+                let write = functions.first { $0["name"] as? String == "write_file" }
+                let schema = write?[api == .anthropic ? "input_schema" : "parameters"] as? [String: Any]
+                XCTAssertEqual(schema?["required"] as? [String], ["path", "content"])
+                let fields = schema?["properties"] as? [String: [String: String]]
+                XCTAssertEqual(fields?["old_text"]?["type"], "string")
+            }
+            defer { fixture.stop() }
+            let url = try await fixture.start()
+            var reply = ""
+            for try await event in api.stream(url, tools: .readWrite) {
+                if case .text(let text) = event { reply += text }
+            }
+            let parsed = ToolParser.extractAll(from: reply)
+            XCTAssertEqual(parsed.calls.count, 1)
+            let call = try XCTUnwrap(parsed.calls.first)
+            XCTAssertTrue(ToolRunner.requiresApproval(call))
+            XCTAssertEqual(call.name, "write_file")
+            XCTAssertEqual(call.string("path"), "A.swift")
+            XCTAssertEqual(call.string("content"), "🌲")
+            XCTAssertEqual(call.string("old_text"), "tree")
+            XCTAssertTrue(ToolParser.extractAll(from: reply, toolsEnabled: false).calls.isEmpty)
+        }
+    }
+
+    func testHostedToolsWaitForCompletionAndRejectUnadvertisedOrAmbiguousCalls() throws {
+        for (api, format) in [(API.chat, HostedResponseStream.Format.chat), (.anthropic, .anthropic), (.responses, .responses)] {
+            func receive(_ text: String, _ stream: inout HostedResponseStream) throws {
+                for line in text.split(separator: "\n") {
+                    let chunk = try stream.receive(String(line))
+                    XCTAssertNil(chunk)
+                }
+            }
+            var stream = HostedResponseStream(format, tools: .readWrite)
+            try receive(api.writeCall, &stream)
+            XCTAssertThrowsError(try stream.validateEnd())
+            for tools in [NativeFileTools.disabled, .readOnly] {
+                var limited = HostedResponseStream(format, tools: tools)
+                XCTAssertThrowsError(try receive(api.writeCall + api.writeEnd, &limited))
+                XCTAssertThrowsError(try limited.validateEnd())
+            }
+            var invalid = HostedResponseStream(format, tools: .readWrite)
+            let malformed = (api.writeCall + api.writeEnd).replacingOccurrences(of: "old_text", with: "typo")
+            XCTAssertThrowsError(try receive(malformed, &invalid))
+            XCTAssertThrowsError(try invalid.validateEnd())
+        }
+    }
+
+    func testChatInterleavedFunctionsRunInIndexOrderAndRejectDuplicates() throws {
+        let first = #"data: {"choices":[{"delta":{"tool_calls":[{"index":1,"type":"function","id":"b","function":{"name":"read_file","arguments":"{\"path\":"}},{"index":0,"type":"function","id":"a","function":{"name":"list_files","arguments":"{}"}}]}}]}"#
+        let last = #"data: {"choices":[{"delta":{"tool_calls":[{"index":1,"function":{"arguments":"\"A.swift\"}"}}]},"finish_reason":"tool_calls"}]}"#
+        var stream = HostedResponseStream(.chat, tools: .readOnly)
+        XCTAssertNil(try stream.receive(first))
+        XCTAssertNil(try stream.receive(last))
+        let result = try XCTUnwrap(stream.receive("data: [DONE]"))
+        XCTAssertEqual(ToolParser.extractAll(from: result).calls.map(\.name), ["list_files", "read_file"])
+        var repeated = HostedResponseStream(.chat, tools: .readOnly)
+        XCTAssertThrowsError(try repeated.receive(first.replacingOccurrences(of: #""id":"b""#, with: #""id":"a""#)))
+        var mixed = HostedResponseStream(.chat, tools: .readOnly)
+        _ = try mixed.receive(#"data: {"choices":[{"delta":{"content":"```tool\n{\"name\":\"list_files\",\"arguments\":{}}\n```"}}]}"#)
+        _ = try mixed.receive(first)
+        _ = try mixed.receive(last)
+        XCTAssertThrowsError(try mixed.receive("data: [DONE]"))
+        XCTAssertThrowsError(try mixed.validateEnd())
     }
 
     func testOpenCodeCatalogRoutesStayOnTheCatalogOrigin() {
@@ -280,5 +386,16 @@ final class ProviderIntegrationTests: XCTestCase {
             await fulfillment(of: [disconnected], timeout: 3)
             _ = await task.result
         }
+    }
+}
+
+extension ProviderIntegrationTests {
+    func testMCPArgumentsPreserveLiteralPathsAndRejectUnclosedQuotes() {
+        XCTAssertEqual(MCPServerConfig.parseArguments(#"--path "/my files/🌲" --name='two words' "" x\ y '$HOME'"#),
+                       ["--path", "/my files/🌲", "--name=two words", "", "x y", "$HOME"])
+        XCTAssertEqual(MCPServerConfig.parseArguments(#"--pattern "\d+" "a\"b""#), ["--pattern", #"\d+"#, #"a"b"#])
+        XCTAssertNil(MCPServerConfig.parseArguments("anything 'unclosed"))
+        XCTAssertNil(MCPServerConfig.parseArguments("anything \\"))
+        XCTAssertEqual(MCPServerConfig.parseArguments("   "), [])
     }
 }

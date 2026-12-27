@@ -442,3 +442,47 @@ final class RunCoordinationTests: XCTestCase {
         XCTAssertFalse(session.messages.contains(where: \.isStreaming))
     }
 }
+
+extension LongRunningStateTests {
+    @MainActor
+    func testMemoryStoreProtectsUnreadableDataAndOnlyPublishesDurableChanges() throws {
+        let fixture = try TestWorkspace()
+        defer { fixture.remove() }
+        let file = fixture.root.appendingPathComponent("memory.json")
+        try fixture.write("memory.json", "invalid json")
+        let store = MemoryStore(fileURL: file)
+        XCTAssertNotNil(store.storageError)
+        XCTAssertNil(store.add(kind: .memory, text: "test"))
+        XCTAssertEqual(try String(contentsOf: file, encoding: .utf8), "invalid json")
+        try fixture.write("memory.json", "[]")
+        store.reload()
+        XCTAssertNil(store.storageError)
+        let goal = try XCTUnwrap(store.add(kind: .goal, text: "test"))
+        try FileManager.default.removeItem(at: file)
+        try FileManager.default.createDirectory(at: file, withIntermediateDirectories: false)
+        XCTAssertFalse(store.setGoalStatus(goal, .completed))
+        XCTAssertFalse(store.remove(goal))
+        XCTAssertNotNil(store.storageError)
+        XCTAssertEqual(store.activeGoals.map(\.id), [goal.id])
+    }
+}
+
+extension LongRunningStateTests {
+    func testMalformedSignedPolicyCannotFallBackToUnsignedFields() throws {
+        let fixture = try TestWorkspace()
+        defer { fixture.remove() }
+        let url = fixture.root.appendingPathComponent("policy.json")
+        for json in [#"{"payload":"AA==","network":true}"#,
+                     #"{"signature":"AA==","approval":"never"}"#,
+                     #"{"payload":null,"signature":false,"sandbox":"fullAccess"}"#] {
+            try fixture.write("policy.json", json)
+            let result = ManagedPolicyLoader.load(url: url)
+            XCTAssertNil(result.policy)
+            XCTAssertNotNil(result.error)
+        }
+        try fixture.write("policy.json", #"{"network":false}"#)
+        let local = ManagedPolicyLoader.load(url: url)
+        XCTAssertEqual(local.policy?.network, false)
+        XCTAssertFalse(local.verifiedSignature)
+    }
+}

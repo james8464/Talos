@@ -4,6 +4,99 @@ import LocalAuthentication
 import TalosToolParser
 
 final class ToolExecutionTests: XCTestCase {
+    func testTargetedReplacementPreservesOtherBytesPermissionsAndUndo() async throws {
+        let fixture = try TestWorkspace()
+        defer { fixture.remove() }
+        var context = runner(fixture.root).context
+        context.trackFileWrites = true
+        let tool = ToolRunner(context: context)
+        let path = fixture.root.appendingPathComponent("script.sh")
+        let original = "#!/bin/sh\r\nprintf '🥕'\r\n"
+        try fixture.write("script.sh", original)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: path.path)
+        let call = ToolCall(name: "write_file", arguments: [
+            "path": .string("script.sh"), "old_text": .string("🥕"), "content": .string("🫛")
+        ])
+        XCTAssertTrue(ToolRunner.requiresApproval(call))
+        XCTAssertTrue(call.summary.contains("🥕") && call.summary.contains("🫛"))
+        let result = await tool.run(call)
+        XCTAssertEqual(result.status, .succeeded, result.output)
+        XCTAssertNotNil(result.fileWriteCheckpoint)
+        XCTAssertEqual(try Data(contentsOf: path), Data("#!/bin/sh\r\nprintf '🫛'\r\n".utf8))
+        XCTAssertTrue(FileManager.default.isExecutableFile(atPath: path.path))
+        var history = EditHistory()
+        history.record(result, turnID: UUID())
+        try history.undo(in: fixture.root)
+        XCTAssertEqual(try Data(contentsOf: path), Data(original.utf8))
+    }
+
+    func testTargetedReplacementRejectsMissingMalformedAmbiguousAndOverlappingMatches() async throws {
+        let fixture = try TestWorkspace()
+        defer { fixture.remove() }
+        try fixture.write("file", "aaaa")
+        for old: ToolValue in [.string(""), .null, .bool(false), .string("ab"), .string("a"), .string("aaa")] {
+            let result = await runner(fixture.root).run(ToolCall(name: "write_file", arguments: [
+                "path": .string("file"), "old_text": old, "content": .string("wrong")
+            ]))
+            XCTAssertEqual(result.status, .failed, result.output)
+            XCTAssertEqual(try String(contentsOf: fixture.root.appendingPathComponent("file"), encoding: .utf8), "aaaa")
+        }
+    }
+
+    func testLanguageServerValidatesAllTargetsRangesAndFileVersionsBeforeWriting() throws {
+        let fixture = try TestWorkspace()
+        defer { fixture.remove() }
+        let source = fixture.root.appendingPathComponent("file.c")
+        let other = fixture.root.appendingPathComponent("other.c")
+        try fixture.write("file.c", "😀ok\r\n123\n")
+        try fixture.write("other.c", "untouched")
+        let target = try EditHistory.TextEdit(file: source, in: fixture.root)
+        func change(_ start: Int, _ end: Int, line: Int = 0, text: String = "x") -> [String: Any] {
+            ["range": ["start": ["line": line, "character": start], "end": ["line": line, "character": end]], "newText": text]
+        }
+        func apply(_ edits: [[String: Any]], alsoOther: Bool = false) throws {
+            var changes = [source.absoluteString: edits]
+            if alsoOther { changes[other.absoluteString] = [change(0, 1)] }
+            _ = try LSPManager.applyWorkspaceEdit(["changes": changes], target: target)
+        }
+        XCTAssertThrowsError(try apply([change(2, 3)], alsoOther: true))
+        XCTAssertThrowsError(try apply([change(0, 1)]))
+        XCTAssertThrowsError(try apply([change(2, 4), change(3, 4)]))
+        XCTAssertThrowsError(try apply([change(2, 3), change(4, Int.max)]))
+        XCTAssertEqual(try String(contentsOf: source, encoding: .utf8), "😀ok\r\n123\n")
+        XCTAssertEqual(try String(contentsOf: other, encoding: .utf8), "untouched")
+        try apply([change(2, 4), change(1, 2, line: 1, text: "🍒")])
+        XCTAssertEqual(try String(contentsOf: source, encoding: .utf8), "😀x\r\n1🍒3\n")
+        XCTAssertThrowsError(try apply([change(0, 2)]))
+        XCTAssertEqual(try String(contentsOf: source, encoding: .utf8), "😀x\r\n1🍒3\n")
+    }
+
+    func testBrowserShortcutsPinOnlySupportedForegroundApplications() {
+        for action in ["key", "reload", "back", "forward"] {
+            let call = ToolCall(name: "browser", arguments: ["action": .string(action)])
+            XCTAssertTrue(call.requiresKeyboardTarget)
+            XCTAssertTrue(DesktopApprovalFocus.matchesTarget(call, bundleID: "com.apple.Safari", name: "Safari"))
+            XCTAssertFalse(DesktopApprovalFocus.matchesTarget(call, bundleID: "com.apple.Safari.other", name: "Safari"))
+            XCTAssertFalse(DesktopApprovalFocus.matchesTarget(call, bundleID: nil, name: "Chrome"))
+        }
+        let call = ToolCall(name: "browser", arguments: ["action": .string("back"), "expected_app": .string("Google Chrome")])
+        XCTAssertFalse(DesktopApprovalFocus.matchesTarget(call, bundleID: "com.apple.Safari", name: "Safari"))
+    }
+
+    func testNetworkSettingAppliesToFullAccessWebTools() async throws {
+        let fixture = try TestWorkspace()
+        defer { fixture.remove() }
+        let context = ToolContext(workspace: fixture.root.path, sandbox: .fullAccess, network: false,
+            enabledShell: false, enabledFileEdits: true, enabledComputerUse: false, enabledWeb: true,
+            enabledBrowser: false, enabledPlan: true, skills: [], mcpTools: [])
+        for name in ["web_fetch", "web_search"] {
+            let result = await ToolRunner(context: context).run(ToolCall(name: name, arguments: [:]))
+            XCTAssertEqual(result.status, .failed)
+            XCTAssertTrue(result.output.contains("Network access is disabled"))
+            XCTAssertFalse(ToolPrompt.system(context: context).contains("- \(name):"))
+        }
+    }
+
     func testBackgroundKeychainRequestsNeverAskForAuthentication() throws {
         let key = kSecUseAuthenticationContext as String
         XCTAssertNil(try Keychain.query(account: "fixture", interactive: true)[key])
@@ -148,6 +241,23 @@ final class ToolExecutionTests: XCTestCase {
             "path": .string("file"), "start_line": .number(3)
         ]))
         XCTAssertEqual(pastEnd.status, .failed)
+    }
+
+    func testReadFileBoundsOutputAndCanResumeDenseLineRanges() async throws {
+        let fixture = try TestWorkspace()
+        defer { fixture.remove() }
+        try fixture.write("many", String(repeating: "\n", count: 100_000) + "😀\n")
+        let tool = runner(fixture.root)
+        let read = await tool.run(ToolCall(name: "read_file", arguments: [
+            "path": .string("many"), "end_line": .number(100_001)
+        ]))
+        XCTAssertTrue(read.output.contains("100001 lines"))
+        XCTAssertTrue(read.output.contains("Continue with start_line="))
+        XCTAssertLessThan(read.output.utf8.count, 31_000)
+        let last = await tool.run(ToolCall(name: "read_file", arguments: [
+            "path": .string("many"), "start_line": .number(100_001)
+        ]))
+        XCTAssertTrue(last.output.hasSuffix("100001| 😀"))
     }
 
     func testListFilesPrunesAtDepthAndReportsMissingDirectories() async throws {
@@ -527,6 +637,28 @@ final class ToolExecutionTests: XCTestCase {
             XCTAssertTrue(output.contains("done"), output)
             let next = try await session.run("printf ready", timeout: 2)
             XCTAssertEqual(next.output, "ready")
+            await session.close()
+        } catch { await session.close(); throw error }
+    }
+
+    func testInteractiveTerminalInputCannotConsumeCompletionMarker() async throws {
+        let fixture = try TestWorkspace()
+        defer { fixture.remove() }
+        let session = TerminalSession(workspace: fixture.root)
+        do {
+            try await session.start()
+            let waiting = try await session.run("read -r reply; printf 'input: %s' \"$reply\"", timeout: 0.2)
+            XCTAssertTrue(waiting.timedOut)
+            try await session.send("received")
+            var output = ""
+            for _ in 0..<40 {
+                try await Task.sleep(for: .milliseconds(50))
+                output = await session.read()
+                if output.contains("input: received") { break }
+            }
+            XCTAssertTrue(output.contains("input: received"), output)
+            let result = try await session.run("false", timeout: 3)
+            XCTAssertEqual(result.exitCode, 1)
             await session.close()
         } catch { await session.close(); throw error }
     }

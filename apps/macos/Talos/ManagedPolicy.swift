@@ -113,6 +113,7 @@ struct ManagedPolicyLoad: Sendable {
     let sourcePath: String?
     let signatureStatus: String
     let error: String?
+    var verifiedSignature = false
 }
 
 struct ManagedPreferencesResult: Sendable {
@@ -170,8 +171,8 @@ enum ManagedPolicyLoader {
             source = "Managed preferences: \(preferences.domain)"
         }
         let signature: String
-        switch (fileResult.policy != nil, fileResult.signatureStatus) {
-        case (true, _) where fileResult.signatureStatus.contains("Signed"):
+        switch (fileResult.policy != nil, fileResult.verifiedSignature) {
+        case (true, true):
             signature = "Signed (Ed25519) + MDM managed preferences"
         case (true, _):
             signature = "Local file (unsigned) + MDM managed preferences"
@@ -182,7 +183,8 @@ enum ManagedPolicyLoader {
             policy: merged,
             sourcePath: source,
             signatureStatus: signature,
-            error: nil
+            error: fileResult.error,
+            verifiedSignature: fileResult.verifiedSignature
         )
     }
 
@@ -292,7 +294,11 @@ enum ManagedPolicyLoader {
             return managedError(url, "The policy file is not valid JSON.")
         }
 
-        if let payload = object["payload"] as? String, let signature = object["signature"] as? String {
+        if object["payload"] != nil || object["signature"] != nil {
+            guard let payload = object["payload"] as? String, let signature = object["signature"] as? String,
+                  !payload.isEmpty, !signature.isEmpty else {
+                return managedError(url, "A signed policy requires both a payload and a signature.")
+            }
             guard let payloadData = decodeBase64(payload),
                   let signatureData = decodeBase64(signature) else {
                 return managedError(url, "The signed policy envelope is not valid base64.")
@@ -311,7 +317,8 @@ enum ManagedPolicyLoader {
                 policy: policy,
                 sourcePath: url.path,
                 signatureStatus: String(localized: "Signed (Ed25519)"),
-                error: nil
+                error: nil,
+                verifiedSignature: true
             )
         }
 

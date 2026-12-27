@@ -6,6 +6,12 @@ struct MemorySettingsView: View {
 
     var body: some View {
         Form {
+            if let issue = model.memories.storageError {
+                Section {
+                    Text(issue).foregroundStyle(.red)
+                    Button("Reload") { model.memories.reload() }
+                }
+            }
             Section("Memories") {
                 HStack {
                     Text(String(localized: "\(model.memories.memories.count) saved · injected into every task"))
@@ -130,11 +136,12 @@ struct MemorySettingsView: View {
 private struct MemoryEditor: View {
     @Environment(\.dismiss) private var dismiss
     let isNew: Bool
-    let onSave: (MemoryItem) -> Void
+    let onSave: (MemoryItem) -> Bool
+    @EnvironmentObject private var model: AppModel
     @State private var draft: MemoryItem
     @State private var status: GoalStatus
 
-    init(item: MemoryItem, isNew: Bool, onSave: @escaping (MemoryItem) -> Void) {
+    init(item: MemoryItem, isNew: Bool, onSave: @escaping (MemoryItem) -> Bool) {
         self.isNew = isNew
         self.onSave = onSave
         _draft = State(initialValue: item)
@@ -178,14 +185,16 @@ private struct MemoryEditor: View {
             }
             .formStyle(.grouped)
 
+            if let issue = model.memories.storageError {
+                Text(issue).foregroundStyle(.red).font(.caption)
+            }
             HStack {
                 Spacer()
                 Button("Cancel") { dismiss() }
                 Button("Save") {
                     var value = draft
                     value.goalStatus = value.kind == .goal ? status : nil
-                    onSave(value)
-                    dismiss()
+                    if onSave(value) { dismiss() }
                 }
                 .keyboardShortcut(.defaultAction)
                 .disabled(draft.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)

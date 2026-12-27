@@ -10,6 +10,11 @@ struct DiagnosticsPanel: View {
     @State private var busy = false
     @State private var checked = 0
     @State private var ran = false
+    @State private var refreshID = UUID()
+    private struct Check: Equatable {
+        let files: [URL]
+        let id: UUID
+    }
 
     private var files: [URL] {
         model.gitStatus.files.map {
@@ -31,7 +36,7 @@ struct DiagnosticsPanel: View {
                 Label("Diagnostics", systemImage: "stethoscope")
                     .font(.title3.weight(.semibold))
                 Spacer()
-                Button(LocalizedStringKey(busy ? "Checking…" : "Check Changed Files")) { run() }
+                Button(LocalizedStringKey(busy ? "Checking…" : "Check Changed Files")) { refreshID = UUID() }
                     .disabled(busy || files.isEmpty)
                 Button("Done") { dismiss() }
                     .keyboardShortcut(.cancelAction)
@@ -58,7 +63,7 @@ struct DiagnosticsPanel: View {
                     .progressViewStyle(.linear)
             }
 
-            if groups.isEmpty && !busy {
+            if groups.isEmpty && !busy && failures.isEmpty {
                 Text(LocalizedStringKey(ran
                      ? "No diagnostics reported."
                      : "Run a check to query the language servers for the changed files."))
@@ -111,41 +116,33 @@ struct DiagnosticsPanel: View {
         }
         .padding(16)
         .frame(width: 660, height: 560)
-        .task(id: files.count) {
-            if !files.isEmpty { run() }
+        .task(id: Check(files: files, id: refreshID)) {
+            await run(files)
         }
     }
 
-    private func run() {
-        let targets = files
-        guard !targets.isEmpty else { return }
-        busy = true
+    @MainActor
+    private func run(_ targets: [URL]) async {
         groups = []
         failures = []
         checked = 0
-        ran = true
-        Task {
-            var collected: [String: [LSPDiagnostic]] = [:]
-            var problems: [String] = []
-            for url in targets {
-                do {
-                    let rows = try await LSPManager.shared.diagnostics(path: url.path, timeout: 10)
-                    if !rows.isEmpty { collected[url.path] = rows }
-                } catch {
-                    problems.append("\(url.lastPathComponent): \(error.localizedDescription)")
+        ran = !targets.isEmpty
+        busy = ran
+        for url in targets {
+            guard !Task.isCancelled else { return }
+            do {
+                let rows = try await LSPManager.shared.diagnostics(path: url.path, timeout: 10)
+                guard !Task.isCancelled else { return }
+                if !rows.isEmpty {
+                    groups.append((path: url.path, rows: rows.sorted { ($0.line, $0.column) < ($1.line, $1.column) }))
                 }
-                await MainActor.run { checked += 1 }
+            } catch {
+                guard !Task.isCancelled else { return }
+                failures.append("\(url.lastPathComponent): \(error.localizedDescription)")
             }
-            let ordered = targets.compactMap { url -> (String, [LSPDiagnostic])? in
-                guard let rows = collected[url.path] else { return nil }
-                return (url.path, rows.sorted { ($0.line, $0.column) < ($1.line, $1.column) })
-            }
-            await MainActor.run {
-                groups = ordered.map { (path: $0.0, rows: $0.1) }
-                failures = problems
-                busy = false
-            }
+            checked += 1
         }
+        busy = false
     }
 
     private func icon(for severity: Int) -> String {

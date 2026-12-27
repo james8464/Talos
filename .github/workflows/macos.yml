@@ -7,11 +7,25 @@ on:
       - "talos/**"
   pull_request:
 
+permissions:
+  contents: read
+
+concurrency:
+  group: macos-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   build:
     runs-on: macos-26
+    timeout-minutes: 35
     steps:
       - uses: actions/checkout@v4
+      - name: Verify comparison worksheet and browser extension
+        run: |
+          node --test tools/comparison.test.mjs
+          node --check apps/macos/Extension/talos-browser/background.js
+          node --check apps/macos/Extension/talos-browser/popup.js
+          bash -n apps/macos/scripts/install-native-host.sh
       - name: Build and test Talos
         run: make check
       - name: Evaluate semantic search

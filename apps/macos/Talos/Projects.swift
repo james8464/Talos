@@ -90,9 +90,13 @@ enum DocumentWriter {
             throw ToolError.message("Give the file a name.")
         }
         let ext = format.lowercased()
-        let fileName = trimmed.contains(".") ? trimmed : "\(trimmed).\(ext)"
+        guard !ext.contains("/"), !ext.contains("\0") else {
+            throw ToolError.message("Invalid document format.")
+        }
+        let fileName = (trimmed as NSString).lastPathComponent.contains(".") ? trimmed : "\(trimmed).\(ext)"
         let url = workspace.appendingPathComponent(fileName).standardizedFileURL
-        guard WorkspacePath.contains(url, in: workspace) else {
+        guard !trimmed.hasSuffix("/"), url != workspace.standardizedFileURL,
+              WorkspacePath.contains(url, in: workspace) else {
             throw ToolError.message("New files must stay inside the project folder.")
         }
         try FileManager.default.createDirectory(
@@ -100,6 +104,10 @@ enum DocumentWriter {
             withIntermediateDirectories: true
         )
 
+        // Stage beside the destination. moveItem fails if another writer
+        // already created that path, including while textutil was converting.
+        let staging = url.deletingLastPathComponent().appendingPathComponent(".talos-\(UUID().uuidString).\(ext)")
+        defer { try? FileManager.default.removeItem(at: staging) }
         switch ext {
         case "rtf", "docx":
             let temp = FileManager.default.temporaryDirectory
@@ -108,19 +116,20 @@ enum DocumentWriter {
             defer { try? FileManager.default.removeItem(at: temp) }
             let process = Process()
             process.executableURL = URL(fileURLWithPath: "/usr/bin/textutil")
-            process.arguments = ["-convert", ext, "-output", url.path, temp.path]
+            process.arguments = ["-convert", ext, "-output", staging.path, temp.path]
             let pipe = Pipe()
             process.standardError = pipe
             try process.run()
+            let diagnostics = pipe.fileHandleForReading.readDataToEndOfFile()
             process.waitUntilExit()
             guard process.terminationStatus == 0 else {
-                let error = String(decoding: pipe.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+                let error = String(decoding: diagnostics, as: UTF8.self)
                 throw ToolError.message(error.isEmpty ? "textutil could not create the document." : error)
             }
-            return url
         default:
-            try content.write(to: url, atomically: true, encoding: .utf8)
-            return url
+            try content.write(to: staging, atomically: true, encoding: .utf8)
         }
+        try FileManager.default.moveItem(at: staging, to: url)
+        return url
     }
 }

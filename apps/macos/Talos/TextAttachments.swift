@@ -5,6 +5,16 @@ import UniformTypeIdentifiers
 /// Capture text only on explicit submission. Replaying history must never read
 /// newly changed files or expand paths from legacy sessions.
 enum TextAttachments {
+    static func additions(_ urls: [URL], excluding current: [URL]) -> [URL] {
+        var seen = Set(current.map { $0.standardizedFileURL.path })
+        return urls.filter { url in
+            guard url.isFileURL, ["", "localhost"].contains(url.host?.lowercased() ?? ""),
+                  let values = try? url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey]),
+                  values.isRegularFile == true, values.isSymbolicLink != true else { return false }
+            return seen.insert(url.standardizedFileURL.path).inserted
+        }
+    }
+
     static func isTextCandidate(_ url: URL) -> Bool {
         !PDFLoader.isPDF(path: url.path)
             && UTType(filenameExtension: url.pathExtension)?.conforms(to: .image) != true

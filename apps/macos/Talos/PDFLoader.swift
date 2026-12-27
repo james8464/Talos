@@ -20,12 +20,13 @@ enum PDFLoader {
     }
 
     static func text(
-        path: String,
+        path: String, fingerprints: [String: Data]? = nil,
         maxPages: Int = 40,
         maxCharacters: Int = 20_000
     ) -> PDFTextExtract? {
         guard isPDF(path: path),
-              let document = PDFDocument(url: URL(fileURLWithPath: path)) else {
+              let data = ImageLoader.bytes(path, limit: 10_000_000, fingerprints: fingerprints),
+              let document = PDFDocument(data: data) else {
             return nil
         }
         let pagesToRead = min(document.pageCount, max(1, maxPages))
@@ -51,12 +52,12 @@ enum PDFLoader {
         )
     }
 
-    static func extractedText(paths: [String], maxCharacters: Int = 12_000) -> String {
+    static func extractedText(paths: [String], fingerprints: [String: Data]? = nil, maxCharacters: Int = 12_000) -> String {
         var sections: [String] = []
         var remaining = maxCharacters
         for path in paths where isPDF(path: path) {
             guard remaining > 0,
-                  let extract = text(path: path, maxCharacters: remaining) else { continue }
+                  let extract = text(path: path, fingerprints: fingerprints, maxCharacters: remaining) else { continue }
             guard !extract.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
                 sections.append("[\(URL(fileURLWithPath: path).lastPathComponent): no selectable text on \(extract.pageCount) page(s)]")
                 continue
@@ -72,13 +73,14 @@ enum PDFLoader {
     }
 
     static func pageImages(
-        path: String,
+        path: String, fingerprints: [String: Data]? = nil,
         maxPages: Int = 8,
         maxDimension: CGFloat = 1_600,
         maxBytes: Int = 4_000_000
     ) -> [ImagePayload] {
         guard isPDF(path: path),
-              let document = PDFDocument(url: URL(fileURLWithPath: path)) else {
+              let data = ImageLoader.bytes(path, limit: 10_000_000, fingerprints: fingerprints),
+              let document = PDFDocument(data: data) else {
             return []
         }
         var images: [ImagePayload] = []
@@ -86,7 +88,7 @@ enum PDFLoader {
         for index in 0..<pages {
             guard let page = document.page(at: index) else { continue }
             let bounds = page.bounds(for: .mediaBox)
-            guard bounds.width > 1, bounds.height > 1 else { continue }
+            guard bounds.width.isFinite, bounds.height.isFinite, bounds.width > 1, bounds.height > 1 else { continue }
             let scale = min(maxDimension / max(bounds.width, bounds.height), 2.0)
             let width = max(Int((bounds.width * scale).rounded()), 1)
             let height = max(Int((bounds.height * scale).rounded()), 1)

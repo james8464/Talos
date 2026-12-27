@@ -74,3 +74,29 @@ final class InteractionTests: XCTestCase {
     }
 
 }
+
+extension InteractionTests {
+    func testResumeSearchFindsOlderMessagesAndProjectsWithoutArchivedChats() {
+        let early = Session(title: "Earlier", projectPath: "/tmp/early",
+                            messages: [ChatMessage(role: .user, text: "Specific phrase"),
+                                       ChatMessage(role: .assistant, text: "Done")],
+                            updatedAt: Date(timeIntervalSince1970: 1))
+        let recent = Session(title: "Recent", updatedAt: Date(timeIntervalSince1970: 10))
+        let archived = Session(title: "Specific phrase", archived: true)
+        let all = [early, archived, recent]
+        XCTAssertEqual(SessionSearch.results(all, query: "", resuming: true).map(\.id), [recent.id, early.id])
+        XCTAssertEqual(SessionSearch.results(all, query: "specific PHRASE", resuming: true), [early])
+        XCTAssertEqual(SessionSearch.results(all, query: "/tmp/early", resuming: true), [early])
+    }
+
+    func testRemoteCommandLinkRedactedOnDecodeWithoutChangingUserMessages() throws {
+        for suffix in ["/?token=fixture", "/#token=fixture"] {
+            let text = "Phone control:\nhttp://localhost:8000" + suffix
+            let original = [ChatMessage(role: .assistant, text: text, model: "Command"),
+                            ChatMessage(role: .user, text: text)]
+            let restored = try JSONDecoder().decode([ChatMessage].self, from: JSONEncoder().encode(original))
+            XCTAssertFalse(restored[0].text.contains("fixture"))
+            XCTAssertEqual(restored[1], original[1])
+        }
+    }
+}

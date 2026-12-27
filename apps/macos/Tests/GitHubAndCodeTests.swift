@@ -1,6 +1,38 @@
 import XCTest
 
 final class GitHubAndCodeTests: XCTestCase {
+    func testStatusAndDiffPreserveLiteralRenamedPaths() async throws {
+        let fixture = try TestWorkspace()
+        defer { fixture.remove() }
+        _ = try fixture.git(["init", "-b", "main"])
+        let original = "old file\nname.txt"
+        let destination = "é [new]\nfile.txt"
+        try fixture.write(original, "original content\n")
+        _ = try fixture.git(["add", "."])
+        _ = try fixture.git(["-c", "user.name=Talos Test", "-c", "user.email=fixture@example.invalid", "commit", "-m", "Baseline"])
+        _ = try fixture.git(["mv", original, destination])
+        let status = await GitService.status(in: fixture.root)
+        XCTAssertEqual(status.files.map(\.path), [destination])
+        XCTAssertEqual(status.files.first?.status, "R")
+        let content = await GitService.diff(in: fixture.root, path: destination)
+        XCTAssertTrue(content.contains("original content"), content)
+    }
+
+    func testWorktreeRemovalHonorsKeepBranchAndRejectsMismatchedSelection() async throws {
+        let fixture = try TestWorkspace()
+        defer { fixture.remove() }
+        let repo = try TestWorkspace(root: fixture.root.appendingPathComponent("repo"))
+        _ = try repo.git(["init", "-b", "main"])
+        _ = try repo.git(["-c", "user.name=Talos Test", "-c", "user.email=fixture@example.invalid", "commit", "--allow-empty", "-m", "Baseline"])
+        let tree = try await GitService.createWorktree(in: repo.root, name: "keep", branchPrefix: "fixture/").get()
+        let stale = await GitService.removeWorktree(in: repo.root, path: tree.path, branch: "wrong", deleteBranch: true)
+        XCTAssertThrowsError(try stale.get())
+        XCTAssertTrue(FileManager.default.fileExists(atPath: tree.path))
+        _ = try await GitService.removeWorktree(in: repo.root, path: tree.path, branch: tree.branch).get()
+        XCTAssertFalse(FileManager.default.fileExists(atPath: tree.path))
+        XCTAssertTrue(try repo.git(["branch", "--list", tree.branch]).contains(tree.branch))
+    }
+
     func testPushPublishesOnlyTheRequestedBranchAndSetsUpstream() async throws {
         let fixture = try TestWorkspace()
         defer { fixture.remove() }

@@ -116,9 +116,25 @@ actor CDPClient {
         return result["description"]
     }
 
-    func snapshot() async throws -> CDPPageSnapshot {
+    // Never read a password or hidden input value into a model-visible label.
+    private static let labelScript = """
+    function label(el) {
+      if (el.type === "password" || el.type === "hidden") { return ""; }
+      return String(el.innerText || el.value || el.getAttribute("aria-label") ||
+        el.getAttribute("placeholder") || "").trim().slice(0, 200);
+    }
+    """
+
+    private func pageGuard(_ expectedURL: String?) -> String {
+        guard let expectedURL else { return "" }
+        return "if (location.href !== \(jsonString(expectedURL))) { throw new Error('The active page changed.'); }"
+    }
+
+    func snapshot(expectedURL: String? = nil) async throws -> CDPPageSnapshot {
         let script = """
         (() => {
+          \(pageGuard(expectedURL))
+          \(Self.labelScript)
           function cssPath(node) {
             if (!node || node.nodeType !== 1) { return ""; }
             if (node.id) { return "#" + CSS.escape(node.id); }
@@ -145,8 +161,7 @@ actor CDPClient {
           const elements = nodes.map((el) => ({
             tag: el.tagName.toLowerCase(),
             type: el.getAttribute("type") || "",
-            text: (el.innerText || el.value || el.getAttribute("aria-label") ||
-                   el.getAttribute("placeholder") || "").trim().slice(0, 200),
+            text: label(el),
             selector: cssPath(el)
           }));
           return {
@@ -161,12 +176,18 @@ actor CDPClient {
         guard let object = value as? [String: Any] else {
             throw CDPError.message("Chrome returned an unreadable page snapshot.")
         }
-        let elements = (object["elements"] as? [[String: Any]] ?? []).map {
-            CDPElementInfo(
-                tag: $0["tag"] as? String ?? "",
-                type: $0["type"] as? String ?? "",
-                text: $0["text"] as? String ?? "",
-                selector: $0["selector"] as? String ?? ""
+        return Self.decodeSnapshot(object)
+    }
+
+    static func decodeSnapshot(_ object: [String: Any]) -> CDPPageSnapshot {
+        let elements = (object["elements"] as? [[String: Any]] ?? []).map { item in
+            let type = item["type"] as? String ?? ""
+            let sensitive = ["password", "hidden"].contains(type.lowercased())
+            return CDPElementInfo(
+                tag: item["tag"] as? String ?? "",
+                type: type,
+                text: sensitive ? "" : (item["text"] as? String ?? ""),
+                selector: item["selector"] as? String ?? ""
             )
         }
         return CDPPageSnapshot(
@@ -178,23 +199,28 @@ actor CDPClient {
     }
 
     func navigate(to url: String) async throws -> CDPPageSnapshot {
-        _ = try await send("Page.navigate", ["url": url])
+        let navigation = try await send("Page.navigate", ["url": url])
+        if let error = navigation["errorText"] as? String, !error.isEmpty {
+            throw CDPError.message("Chrome could not navigate: \(error)")
+        }
         for _ in 0..<60 {
-            try? await Task.sleep(nanoseconds: 200_000_000)
+            try await Task.sleep(nanoseconds: 200_000_000)
             if let state = try? await evaluate("document.readyState") as? String,
                state == "complete" {
                 break
             }
         }
-        try? await Task.sleep(nanoseconds: 200_000_000)
+        try await Task.sleep(nanoseconds: 200_000_000)
         return try await snapshot()
     }
 
-    func click(selector: String?, text: String?) async throws -> String {
+    func click(selector: String?, text: String?, expectedURL: String? = nil) async throws -> String {
         let encodedSelector = selector.map(jsonString) ?? "null"
         let encodedText = text.map(jsonString) ?? "null"
         let script = """
         (() => {
+          \(pageGuard(expectedURL))
+          \(Self.labelScript)
           const selector = \(encodedSelector);
           const wanted = \(encodedText);
           let el = selector ? document.querySelector(selector) : null;
@@ -203,13 +229,15 @@ actor CDPClient {
               'a,button,[role="button"],input[type="submit"],input[type="button"]'
             ));
             el = candidates.find((candidate) =>
-              (candidate.innerText || candidate.value || "").trim().includes(wanted)
+              label(candidate).includes(wanted)
             ) || null;
           }
           if (!el) { return { ok: false, error: "No matching element." }; }
+          if (el.matches(":disabled")) { return { ok: false, error: "The element is disabled." }; }
+          const name = label(el) || el.tagName;
           el.scrollIntoView({ block: "center" });
           el.click();
-          return { ok: true, label: (el.innerText || el.value || el.tagName).trim().slice(0, 200) };
+          return { ok: true, label: name };
         })()
         """
         let value = try await evaluate(script)
@@ -220,15 +248,33 @@ actor CDPClient {
         return "Clicked \(object["label"] as? String ?? "element")."
     }
 
-    func type(selector: String, text: String) async throws -> String {
+    func type(selector: String, text: String, expectedURL: String? = nil) async throws -> String {
         let script = """
         (() => {
+          \(pageGuard(expectedURL))
           const el = document.querySelector(\(jsonString(selector)));
-          if (!el) { return { ok: false, error: "No element matched \(selector.replacingOccurrences(of: "\"", with: "\\\""))" }; }
+          if (!el) { return { ok: false, error: "No matching element." }; }
+          const input = el instanceof HTMLInputElement;
+          const textarea = el instanceof HTMLTextAreaElement;
+          const types = ["text", "email", "url", "tel", "search", "password", "number"];
+          if (el.matches(":disabled") || el.readOnly || (input && !types.includes(el.type)) ||
+              (!input && !textarea && !el.isContentEditable)) {
+            return { ok: false, error: "The selected element is not editable." };
+          }
+          const wanted = \(jsonString(text));
           el.focus();
-          el.value = \(jsonString(text));
+          if (input || textarea) {
+            const proto = input ? HTMLInputElement.prototype : HTMLTextAreaElement.prototype;
+            Object.getOwnPropertyDescriptor(proto, "value").set.call(el, wanted);
+          } else {
+            el.textContent = wanted;
+          }
           el.dispatchEvent(new Event("input", { bubbles: true }));
           el.dispatchEvent(new Event("change", { bubbles: true }));
+          const actual = input || textarea ? el.value : el.textContent;
+          if (!el.isConnected || actual !== wanted) {
+            return { ok: false, error: "Could not verify the field value after typing." };
+          }
           return { ok: true, tag: el.tagName.toLowerCase() };
         })()
         """
@@ -241,12 +287,6 @@ actor CDPClient {
     }
 
     func screenshot() async throws -> String {
-        _ = try? await send("Emulation.setDeviceMetricsOverride", [
-            "width": 1280,
-            "height": 900,
-            "deviceScaleFactor": 1,
-            "mobile": false,
-        ])
         let response = try await send("Page.captureScreenshot", [
             "format": "png",
             "captureBeyondViewport": false,
@@ -324,6 +364,7 @@ actor CDPController {
     func perform(
         action: String,
         endpoint: String,
+        expectedURL: String? = nil,
         url: String? = nil,
         expression: String? = nil,
         selector: String? = nil,
@@ -332,17 +373,17 @@ actor CDPController {
         let endpoint = normalized(endpoint)
         switch action {
         case "status":
-            let targets = try await Self.targets(endpoint: endpoint)
+            let targets = try await Self.targets(endpoint: endpoint).filter { $0.type == "page" }
             let lines = targets.map { "- \($0.type): \($0.title) — \($0.url)" }
             return CDPResult(output: "Chrome debugging endpoint \(endpoint)\n" + lines.joined(separator: "\n"))
         case "read":
-            return try await withClient(endpoint: endpoint) { client in
-                let snapshot = try await client.snapshot()
+            return try await withClient(endpoint: endpoint, expectedURL: expectedURL) { client, page in
+                let snapshot = try await client.snapshot(expectedURL: page)
                 return CDPResult(output: Self.render(snapshot))
             }
         case "navigate":
             guard let url, !url.isEmpty else { throw CDPError.message("navigate requires a url.") }
-            return try await withClient(endpoint: endpoint) { client in
+            return try await withClient(endpoint: endpoint, expectedURL: expectedURL) { client, _ in
                 let snapshot = try await client.navigate(to: url)
                 return CDPResult(output: "Navigated to \(snapshot.url)\n\n" + Self.render(snapshot))
             }
@@ -350,27 +391,28 @@ actor CDPController {
             guard let expression, !expression.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
                 throw CDPError.message("eval requires an expression.")
             }
-            return try await withClient(endpoint: endpoint) { client in
+            return try await withClient(endpoint: endpoint, expectedURL: expectedURL) { client, _ in
                 let value = try await client.evaluate(expression)
                 let text = Self.describe(value)
                 return CDPResult(output: text)
             }
         case "click":
-            return try await withClient(endpoint: endpoint) { client in
-                let message = try await client.click(selector: selector, text: text)
-                let snapshot = try await client.snapshot()
+            return try await withClient(endpoint: endpoint, expectedURL: expectedURL) { client, page in
+                let message = try await client.click(selector: selector, text: text, expectedURL: page)
+                if page != nil { return CDPResult(output: message + " Read the current page to verify the result.") }
+                let snapshot = try await client.snapshot(expectedURL: page)
                 return CDPResult(output: message + "\n\n" + Self.render(snapshot))
             }
         case "type":
             guard let selector, !selector.isEmpty, let text else {
                 throw CDPError.message("type requires selector and text.")
             }
-            return try await withClient(endpoint: endpoint) { client in
-                let message = try await client.type(selector: selector, text: text)
+            return try await withClient(endpoint: endpoint, expectedURL: expectedURL) { client, page in
+                let message = try await client.type(selector: selector, text: text, expectedURL: page)
                 return CDPResult(output: message)
             }
         case "screenshot":
-            return try await withClient(endpoint: endpoint) { client in
+            return try await withClient(endpoint: endpoint, expectedURL: expectedURL) { client, _ in
                 let path = try await client.screenshot()
                 return CDPResult(output: "Chrome screenshot saved to \(path).", attachment: path)
             }
@@ -379,18 +421,39 @@ actor CDPController {
         }
     }
 
-    private func withClient<T>(
-        endpoint: String,
-        _ body: (CDPClient) async throws -> T
-    ) async throws -> T {
-        let targets = try await Self.targets(endpoint: endpoint)
-        guard let target = targets.first(where: { $0.type == "page" }) ?? targets.first else {
+    static func pageTarget(in targets: [CDPTarget], expectedURL: String?) throws -> CDPTarget {
+        let pages = targets.filter { $0.type == "page" }
+        guard let first = pages.first else {
             throw CDPError.message("Chrome has no page target. Open a tab or start Chrome with --remote-debugging-port.")
         }
+        guard let expectedURL else { return first }
+        let matches = pages.filter { BrowserController.matchesPage($0.url, expected: expectedURL) }
+        guard matches.count == 1, let match = matches.first else {
+            throw CDPError.message("Expected exactly one Chrome page matching expected_url. Check browser_cdp status.")
+        }
+        return match
+    }
+
+    private func withClient<T>(
+        endpoint: String,
+        expectedURL: String?,
+        _ body: (CDPClient, String?) async throws -> T
+    ) async throws -> T {
+        let targets = try await Self.targets(endpoint: endpoint)
+        let target = try Self.pageTarget(in: targets, expectedURL: expectedURL)
         let client = CDPClient(webSocketURL: target.webSocketURL)
         try await client.connect()
         defer { Task { await client.close() } }
-        return try await body(client)
+        var verifiedURL: String?
+        if let expectedURL {
+            guard let current = try await client.evaluate("location.href") as? String,
+                  BrowserController.matchesPage(current, expected: expectedURL) else {
+                throw CDPError.message("The Chrome page changed before the action. Check browser_cdp status.")
+            }
+            verifiedURL = current
+        }
+        try Task.checkCancellation()
+        return try await body(client, verifiedURL)
     }
 
     private func normalized(_ endpoint: String) -> String {

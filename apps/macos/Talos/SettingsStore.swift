@@ -65,8 +65,8 @@ final class SettingsStore: ObservableObject {
 
     @Published var approvalPolicy: ApprovalPolicy {
         didSet {
-            if let forced = managed?.approval, approvalPolicy != forced {
-                approvalPolicy = forced
+            if let forced = managed?.approval {
+                if approvalPolicy != forced { approvalPolicy = forced }
                 return
             }
             defaults.set(approvalPolicy.rawValue, forKey: "approvalPolicy")
@@ -74,8 +74,8 @@ final class SettingsStore: ObservableObject {
     }
     @Published var sandboxMode: SandboxMode {
         didSet {
-            if let forced = managed?.sandbox, sandboxMode != forced {
-                sandboxMode = forced
+            if let forced = managed?.sandbox {
+                if sandboxMode != forced { sandboxMode = forced }
                 return
             }
             defaults.set(sandboxMode.rawValue, forKey: "sandboxMode")
@@ -83,8 +83,8 @@ final class SettingsStore: ObservableObject {
     }
     @Published var networkAccess: Bool {
         didSet {
-            if let forced = managed?.network, networkAccess != forced {
-                networkAccess = forced
+            if let forced = managed?.network {
+                if networkAccess != forced { networkAccess = forced }
                 return
             }
             defaults.set(networkAccess, forKey: "networkAccess")
@@ -100,10 +100,8 @@ final class SettingsStore: ObservableObject {
         didSet {
             if let forced = managed?.maxToolSteps {
                 let value = min(max(forced, 1), 24)
-                if maxToolSteps != value {
-                    maxToolSteps = value
-                    return
-                }
+                if maxToolSteps != value { maxToolSteps = value }
+                return
             }
             defaults.set(maxToolSteps, forKey: "maxToolSteps")
         }
@@ -117,8 +115,8 @@ final class SettingsStore: ObservableObject {
 
     @Published var enableShell: Bool {
         didSet {
-            if let forced = managed?.enableShell, enableShell != forced {
-                enableShell = forced
+            if let forced = managed?.enableShell {
+                if enableShell != forced { enableShell = forced }
                 return
             }
             defaults.set(enableShell, forKey: "enableShell")
@@ -126,8 +124,8 @@ final class SettingsStore: ObservableObject {
     }
     @Published var enableFileEdits: Bool {
         didSet {
-            if let forced = managed?.enableFileEdits, enableFileEdits != forced {
-                enableFileEdits = forced
+            if let forced = managed?.enableFileEdits {
+                if enableFileEdits != forced { enableFileEdits = forced }
                 return
             }
             defaults.set(enableFileEdits, forKey: "enableFileEdits")
@@ -135,8 +133,8 @@ final class SettingsStore: ObservableObject {
     }
     @Published var enableComputerUse: Bool {
         didSet {
-            if let forced = managed?.enableComputerUse, enableComputerUse != forced {
-                enableComputerUse = forced
+            if let forced = managed?.enableComputerUse {
+                if enableComputerUse != forced { enableComputerUse = forced }
                 return
             }
             defaults.set(enableComputerUse, forKey: "enableComputerUse")
@@ -144,8 +142,8 @@ final class SettingsStore: ObservableObject {
     }
     @Published var enableWeb: Bool {
         didSet {
-            if let forced = managed?.enableWeb, enableWeb != forced {
-                enableWeb = forced
+            if let forced = managed?.enableWeb {
+                if enableWeb != forced { enableWeb = forced }
                 return
             }
             defaults.set(enableWeb, forKey: "enableWeb")
@@ -153,8 +151,8 @@ final class SettingsStore: ObservableObject {
     }
     @Published var enableBrowser: Bool {
         didSet {
-            if let forced = managed?.enableBrowser, enableBrowser != forced {
-                enableBrowser = forced
+            if let forced = managed?.enableBrowser {
+                if enableBrowser != forced { enableBrowser = forced }
                 return
             }
             defaults.set(enableBrowser, forKey: "enableBrowser")
@@ -162,8 +160,8 @@ final class SettingsStore: ObservableObject {
     }
     @Published var enablePlan: Bool {
         didSet {
-            if let forced = managed?.enablePlan, enablePlan != forced {
-                enablePlan = forced
+            if let forced = managed?.enablePlan {
+                if enablePlan != forced { enablePlan = forced }
                 return
             }
             defaults.set(enablePlan, forKey: "enablePlan")
@@ -188,8 +186,8 @@ final class SettingsStore: ObservableObject {
 
     @Published var autoReviewTools: Bool {
         didSet {
-            if let forced = managed?.autoReview, autoReviewTools != forced {
-                autoReviewTools = forced
+            if let forced = managed?.autoReview {
+                if autoReviewTools != forced { autoReviewTools = forced }
                 return
             }
             defaults.set(autoReviewTools, forKey: "autoReviewTools")
@@ -422,33 +420,44 @@ final class SettingsStore: ObservableObject {
         }
     }
 
+    // Managed values are temporary overrides. Never write them to personal
+    // defaults or leave an unlocked managed server behind when policy changes.
+    private var personal = ManagedPolicy()
+
     func applyManagedPolicy(_ policy: ManagedPolicy) {
-        managed = policy
-        if let value = policy.sandbox { sandboxMode = value }
-        if let value = policy.approval { approvalPolicy = value }
-        if let value = policy.network { networkAccess = value }
-        if let value = policy.enableShell { enableShell = value }
-        if let value = policy.enableFileEdits { enableFileEdits = value }
-        if let value = policy.enableComputerUse { enableComputerUse = value }
-        if let value = policy.enableWeb { enableWeb = value }
-        if let value = policy.enableBrowser { enableBrowser = value }
-        if let value = policy.enablePlan { enablePlan = value }
-        if let value = policy.autoReview { autoReviewTools = value }
-        if let value = policy.maxToolSteps { maxToolSteps = min(max(value, 1), 24) }
-        if let servers = policy.mcpServers {
-            mcpServers = servers
-        } else if let data = defaults.data(forKey: "mcpServers"),
-                  let decoded = try? JSONDecoder().decode([MCPServerConfig].self, from: data) {
-            mcpServers = decoded
-        }
+        var policy = policy
+        if let steps = policy.maxToolSteps { policy.maxToolSteps = min(max(steps, 1), 24) }
+        replacePolicy(policy)
     }
 
     func clearManagedPolicy() {
-        managed = nil
-        if let data = defaults.data(forKey: "mcpServers"),
-           let decoded = try? JSONDecoder().decode([MCPServerConfig].self, from: data) {
-            mcpServers = decoded
+        replacePolicy(nil)
+    }
+
+    private func replacePolicy(_ policy: ManagedPolicy?) {
+        managed = policy
+        func update<Value: Equatable>(_ field: WritableKeyPath<ManagedPolicy, Value?>,
+                                      _ setting: ReferenceWritableKeyPath<SettingsStore, Value>) {
+            if let forced = policy?[keyPath: field] {
+                if personal[keyPath: field] == nil { personal[keyPath: field] = self[keyPath: setting] }
+                if self[keyPath: setting] != forced { self[keyPath: setting] = forced }
+            } else if let previous = personal[keyPath: field] {
+                personal[keyPath: field] = nil
+                self[keyPath: setting] = previous
+            }
         }
+        update(\.approval, \.approvalPolicy)
+        update(\.sandbox, \.sandboxMode)
+        update(\.network, \.networkAccess)
+        update(\.maxToolSteps, \.maxToolSteps)
+        update(\.enableShell, \.enableShell)
+        update(\.enableFileEdits, \.enableFileEdits)
+        update(\.enableComputerUse, \.enableComputerUse)
+        update(\.enableWeb, \.enableWeb)
+        update(\.enableBrowser, \.enableBrowser)
+        update(\.enablePlan, \.enablePlan)
+        update(\.autoReview, \.autoReviewTools)
+        update(\.mcpServers, \.mcpServers)
     }
 
     func addMCPServer(_ server: MCPServerConfig) {

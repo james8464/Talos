@@ -57,11 +57,7 @@ func windows(_ app: AXUIElement) -> [AXUIElement] {
     children(app).filter { string($0, kAXRoleAttribute) == "AXWindow" }
 }
 
-func normalized(_ text: String) -> String {
-    String(String.UnicodeScalarView(text.unicodeScalars.filter {
-        !(0x064B...0x065F).contains($0.value) && $0.value != 0x0670
-    }))
-}
+func normalized(_ text: String) -> String { text.precomposedStringWithCanonicalMapping }
 
 var frenchValues = Set<String>()
 
@@ -71,12 +67,16 @@ func isLocalized(_ text: String) -> Bool {
 }
 
 func key(_ code: CGKeyCode, flags: CGEventFlags) {
-    let down = CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: true)!
+    guard let fixture, fixture.isActive, !fixture.isTerminated,
+          let down = CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: true),
+          let up = CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: false) else {
+        print("The test app lost focus or could not receive a keyboard event.")
+        finish(1)
+    }
     down.flags = flags
-    let up = CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: false)!
     up.flags = flags
-    down.post(tap: .cghidEventTap)
-    up.post(tap: .cghidEventTap)
+    down.postToPid(fixture.processIdentifier)
+    up.postToPid(fixture.processIdentifier)
 }
 
 func activate(_ pid: pid_t) {
@@ -133,6 +133,26 @@ guard Bundle(url: appURL)?.bundleIdentifier == bundleID else {
 }
 var fixture: NSRunningApplication?
 
+// Keep launches away from real conversations, project folders, providers and
+// credentials. A fresh Git repository enables the worktree sheet offline.
+let fixtureHome = FileManager.default.temporaryDirectory
+    .appendingPathComponent("TalosLocalization-\(UUID().uuidString)", isDirectory: true)
+    .resolvingSymlinksInPath()
+let workspace = fixtureHome.appendingPathComponent("Project", isDirectory: true)
+do {
+    try FileManager.default.createDirectory(at: workspace, withIntermediateDirectories: true)
+    let git = Process()
+    git.executableURL = URL(fileURLWithPath: "/usr/bin/git")
+    git.arguments = ["init", "--quiet", "--template=", workspace.path]
+    git.environment = ["HOME": fixtureHome.path, "PATH": "/usr/bin:/bin", "GIT_CONFIG_NOSYSTEM": "1"]
+    try git.run()
+    git.waitUntilExit()
+    guard git.terminationStatus == 0 else { finish(2) }
+} catch {
+    print("Could not prepare the isolated workspace: \(error.localizedDescription)")
+    finish(2)
+}
+
 func terminateApp() {
     guard let app = fixture else { return }
     fixture = nil
@@ -143,6 +163,7 @@ func terminateApp() {
 
 func finish(_ code: Int32) -> Never {
     terminateApp()
+    try? FileManager.default.removeItem(at: fixtureHome)
     exit(code)
 }
 
@@ -151,9 +172,13 @@ func launchApp(surface: String? = nil) -> NSRunningApplication? {
     let existing = Set(NSRunningApplication.runningApplications(withBundleIdentifier: bundleID).map(\.processIdentifier))
     let launch = Process()
     launch.executableURL = URL(fileURLWithPath: "/usr/bin/open")
-    var arguments = ["-n", "-a", appURL.path]
+    var arguments = ["-n", "-a", appURL.path,
+                     "--env", "HOME=\(fixtureHome.path)", "--env", "CFFIXED_USER_HOME=\(fixtureHome.path)"]
     if let surface { arguments += ["--env", "TALOS_TEST_SURFACE=\(surface)"] }
-    arguments += ["--args", "-AppleLanguages", "(fr)", "-AppleLocale", "fr_FR"]
+    arguments += ["--args", "-AppleLanguages", "(fr)", "-AppleLocale", "fr_FR",
+                  "-workspacePath", workspace.path, "-localURL", "http://127.0.0.1:1",
+                  "-selectedProvider", "local", "-remoteEnabled", "NO", "-automaticChatTitles", "NO",
+                  "-exactProviderTokenCounting", "NO", "-NSQuitAlwaysKeepsWindows", "NO"]
     launch.arguments = arguments
     do {
         try launch.run()
@@ -183,6 +208,12 @@ guard let running = launchApp() else {
 activate(running.processIdentifier)
 var appElement: AXUIElement! = AXUIElementCreateApplication(running.processIdentifier)
 usleep(1_000_000)
+let fixtureHistory = fixtureHome.appendingPathComponent("Library/Application Support/Talos/sessions.json")
+for _ in 0..<40 where !FileManager.default.fileExists(atPath: fixtureHistory.path) { usleep(100_000) }
+guard FileManager.default.fileExists(atPath: fixtureHistory.path) else {
+    print("Could not verify isolated chat storage. Stopping before UI interaction.")
+    finish(1)
+}
 
 var violations: [Violation] = []
 var visited = Set<CFHashCode>()
@@ -245,7 +276,7 @@ let mainWindows = windows(appElement)
 if let main = mainWindows.first {
     let result = collect(main, page: "Main")
     let required = [
-        french("Write a message to get started."),
+        french("What should we work on?"),
         french("Send message"),
         french("Attach files"),
     ]
@@ -300,25 +331,25 @@ func checkMenuBar() {
 
 checkMenuBar()
 
-// Rename task from the Task menu.
-if pressMenuItem(french("Rename Task…")) {
+// Rename chat from the Chat menu.
+if pressMenuItem(french("Rename chat…")) {
     usleep(800_000)
-    checkSurface("Rename Task", required: [french("Rename Task"), french("Task name")])
+    checkSurface("Rename chat", required: [french("Rename chat"), french("Chat name")])
     dismissSheet()
 } else {
-    violations.append(Violation(page: "Rename Task", message: "Could not open from the Task menu"))
+    violations.append(Violation(page: "Rename chat", message: "Could not open from the Chat menu"))
 }
 
-// Delete task confirmation from the Task menu.
-if pressMenuItem(french("Delete Task…")) {
+// Delete chat confirmation from the Chat menu.
+if pressMenuItem(french("Delete chat…")) {
     usleep(800_000)
-    checkSurface("Delete Task", required: [
+    checkSurface("Delete chat", required: [
         french("Delete"),
-        french("This removes the task and its messages. This cannot be undone."),
+        french("This removes the task and its messages. You can undo this with Edit > Undo."),
     ])
     dismissSheet()
 } else {
-    violations.append(Violation(page: "Delete Task", message: "Could not open from the Task menu"))
+    violations.append(Violation(page: "Delete chat", message: "Could not open from the Chat menu"))
 }
 
 // Sheets and panels outside Settings. These are held-out surfaces: the
@@ -435,7 +466,7 @@ func findAllElements(_ root: AXUIElement, _ depth: Int = 0, matching: (AXUIEleme
 key(40, flags: .maskCommand)
 usleep(900_000)
 checkSurface("Quick Switcher", required: [
-        french("New Task"), french("Review Changes"), french("Settings"),
+        french("New chat"), french("Review Changes"), french("Settings"),
     ])
 dismissSheet()
 

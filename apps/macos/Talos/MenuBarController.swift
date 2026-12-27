@@ -81,8 +81,13 @@ final class MenuBarController: NSObject, ObservableObject {
     func showMainWindow() {
         popover.performClose(nil)
         NSApp.activate(ignoringOtherApps: true)
-        if let window = NSApp.windows.first(where: { $0.canBecomeMain }) {
+        if let window = NSApp.windows.first(where: {
+            $0.canBecomeMain && ($0.isVisible || $0.isMiniaturized) && !($0 is NSPanel)
+        }) {
+            if window.isMiniaturized { window.deminiaturize(nil) }
             window.makeKeyAndOrderFront(nil)
+        } else {
+            WindowBridge.shared.openMainWindow()
         }
     }
 

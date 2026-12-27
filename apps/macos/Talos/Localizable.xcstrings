@@ -1,6 +1,166 @@
 {
   "sourceLanguage" : "en",
   "strings" : {
+    "Close all quotes and finish any escape sequence in Arguments." : {
+      "localizations" : {
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Fermez tous les guillemets et terminez les séquences d’échappement dans Arguments."
+          }
+        }
+      }
+    },
+    "Memories could not be read. The original file was preserved." : {
+      "localizations" : {
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Lecture des souvenirs impossible. Le fichier d’origine a été conservé."
+          }
+        }
+      }
+    },
+    "Could not save memories. Check the folder permissions and available space." : {
+      "localizations" : {
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Impossible d’enregistrer les souvenirs. Vérifiez les autorisations du dossier et l’espace disponible."
+          }
+        }
+      }
+    },
+    "Finish the current run and clear the queue before changing modes." : {
+      "localizations" : {
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Terminez la tâche en cours et videz la file d’attente avant de changer de mode."
+          }
+        }
+      }
+    },
+    "Enter a request and finish the current run first." : {
+      "localizations" : {
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Saisissez une demande et terminez d’abord la tâche en cours."
+          }
+        }
+      }
+    },
+    "A question for you" : {
+      "localizations" : {
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Une question pour vous"
+          }
+        }
+      }
+    },
+    "Your answer" : {
+      "localizations" : {
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Votre réponse"
+          }
+        }
+      }
+    },
+    "Your reply is saved in this chat and sent to the model. Don’t share credentials." : {
+      "localizations" : {
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Votre réponse sera enregistrée dans cette discussion et envoyée au modèle. Ne partagez pas vos identifiants."
+          }
+        }
+      }
+    },
+    "Skip and pause" : {
+      "localizations" : {
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Ignorer et suspendre"
+          }
+        }
+      }
+    },
+    "Send answer" : {
+      "localizations" : {
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Envoyer la réponse"
+          }
+        }
+      }
+    },
+    "Resume a chat" : {
+      "localizations" : {
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Reprendre une discussion"
+          }
+        }
+      }
+    },
+    "Plan allows workspace inspection. Chat only disables model tools." : {
+      "localizations" : {
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Le mode Plan permet d’examiner le projet. Le mode Discussion seule désactive les outils du modèle."
+          }
+        }
+      }
+    },
+    "Plan mode blocked an action. Switch to Agent to make changes." : {
+      "localizations" : {
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Le mode Plan a bloqué une action. Passez au mode Agent pour effectuer des modifications."
+          }
+        }
+      }
+    },
+    "Question skipped. Send more details when you’re ready." : {
+      "localizations" : {
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Question ignorée. Envoyez plus de détails quand vous le souhaitez."
+          }
+        }
+      }
+    },
+    "A hook stopped the run after the last action." : {
+      "localizations" : {
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Un hook a arrêté la tâche après la dernière action."
+          }
+        }
+      }
+    },
+    "Waiting for your answer" : {
+      "localizations" : {
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "En attente de votre réponse"
+          }
+        }
+      }
+    },
     "Key rejected" : {
       "localizations" : {
         "fr" : {

@@ -141,8 +141,14 @@ struct GitHubService: Sendable {
     }
 
     static func push(in root: URL, branch: String) async -> Result<String, Error> {
+        guard !branch.isEmpty, !branch.hasPrefix("-"), !branch.hasPrefix("+"),
+              !branch.contains(":"), !branch.contains("*"), !branch.contains("\0"),
+              await GitService.currentBranch(in: root) == branch else {
+            return .failure(GitHubError.message("The selected branch is no longer checked out. Refresh before pushing."))
+        }
+        let ref = "refs/heads/" + branch
         let result = await ToolRunner.runProcessDirect(
-            "/usr/bin/git", ["push", "--set-upstream", "--", "origin", branch],
+            "/usr/bin/git", ["push", "--set-upstream", "--", "origin", "\(ref):\(ref)"],
             directory: root, timeout: 120, environment: ["GIT_TERMINAL_PROMPT": "0"]
         )
         if result.timedOut {

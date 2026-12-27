@@ -8,6 +8,7 @@ struct ProjectBrowserView: View {
     @State private var tree: [FileNode] = []
     @State private var selected: URL?
     @State private var loading = true
+    @State private var refreshID = UUID()
     @State private var showNewFile = false
 
     private var root: URL {
@@ -52,6 +53,7 @@ struct ProjectBrowserView: View {
             .frame(minWidth: 280, idealWidth: 330)
 
             FilePreview(url: selected, root: root)
+                .id(refreshID)
                 .frame(minWidth: 420, maxWidth: .infinity, maxHeight: .infinity)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -63,6 +65,7 @@ struct ProjectBrowserView: View {
             }
         }
         .onAppear(perform: refresh)
+        .onChange(of: root) { selected = nil; refresh() }
         .onChange(of: selected) { _, url in
             if let url, !url.hasDirectoryPath {
                 model.recentDocuments.record(url)
@@ -73,11 +76,14 @@ struct ProjectBrowserView: View {
 
     private func refresh() {
         loading = true
+        let id = UUID()
+        refreshID = id
         let root = self.root
         Task {
             let result = await Task.detached(priority: .userInitiated) {
                 ProjectFileTree.build(root: root)
             }.value
+            guard id == refreshID, root == self.root else { return }
             tree = result
             loading = false
         }
@@ -99,6 +105,13 @@ struct ProjectBrowserView: View {
 private struct FilePreview: View {
     let url: URL?
     let root: URL
+    @State private var preview: Preview?
+
+    private enum Preview {
+        case image(NSImage)
+        case text(String)
+        case unavailable
+    }
 
     var body: some View {
         Group {
@@ -107,6 +120,14 @@ private struct FilePreview: View {
                     folderPreview(url)
                 } else {
                     filePreview(url)
+                        .task(id: url) {
+                            preview = nil
+                            let workspace = root
+                            let result = await Task.detached(priority: .userInitiated) {
+                                Self.load(url, root: workspace)
+                            }.value
+                            if !Task.isCancelled { preview = result }
+                        }
                 }
             } else {
                 ContentUnavailableView(
@@ -163,7 +184,10 @@ private struct FilePreview: View {
 
             Divider()
 
-            if let image = NSImage(contentsOf: url) {
+            switch preview {
+            case .none:
+                ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)
+            case .image(let image):
                 ScrollView([.horizontal, .vertical]) {
                     Image(nsImage: image)
                         .resizable()
@@ -172,7 +196,7 @@ private struct FilePreview: View {
                         .padding()
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else if let text = readText(url) {
+            case .text(let text):
                 ScrollView {
                     Text(text)
                         .font(.system(size: 12, design: .monospaced))
@@ -181,7 +205,7 @@ private struct FilePreview: View {
                         .padding(12)
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else {
+            case .unavailable:
                 ContentUnavailableView(
                     "Preview Unavailable",
                     systemImage: "doc",
@@ -191,9 +215,16 @@ private struct FilePreview: View {
         }
     }
 
-    private func readText(_ url: URL) -> String? {
-        guard let data = try? Data(contentsOf: url), data.count <= 500_000 else { return nil }
-        return String(data: data, encoding: .utf8)
+    private nonisolated static func load(_ url: URL, root: URL) -> Preview {
+        guard WorkspacePath.contains(url, in: root),
+              let attributes = try? url.resolvingSymlinksInPath().resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]),
+              attributes.isRegularFile == true, let size = attributes.fileSize,
+              size <= 10_000_000, let handle = try? FileHandle(forReadingFrom: url) else { return .unavailable }
+        defer { try? handle.close() }
+        guard let bytes = try? handle.read(upToCount: size + 1), bytes.count == size else { return .unavailable }
+        if let image = NSImage(data: bytes) { return .image(image) }
+        if bytes.count <= 500_000, let text = String(data: bytes, encoding: .utf8) { return .text(text) }
+        return .unavailable
     }
 }
 
@@ -250,14 +281,18 @@ private struct NewFileSheet: View {
         }
         .padding(20)
         .frame(width: 620, height: 460)
-        .onChange(of: format) {
-            switch format {
-            case "html": content = "<!doctype html>\n<html>\n<body>\n\n</body>\n</html>\n"
-            case "csv": content = "Column 1,Column 2\n"
-            case "json": content = "{}\n"
-            case "txt", "rtf", "docx": content = ""
-            default: content = "# Untitled\n\n"
-            }
+        .onChange(of: format) { old, new in
+            if content == template(old) { content = template(new) }
+        }
+    }
+
+    private func template(_ format: String) -> String {
+        switch format {
+        case "html": return "<!doctype html>\n<html>\n<body>\n\n</body>\n</html>\n"
+        case "csv": return "Column 1,Column 2\n"
+        case "json": return "{}\n"
+        case "txt", "rtf", "docx": return ""
+        default: return "# Untitled\n\n"
         }
     }
 

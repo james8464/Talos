@@ -74,6 +74,7 @@ struct WorktreePanel: View {
                     .keyboardShortcut(.defaultAction)
             }
         }
+        .disabled(busyID != nil)
         .padding(20)
         .frame(width: 700, height: 500)
         .onAppear {
@@ -181,6 +182,7 @@ struct WorktreePanel: View {
     }
 
     private func merge(_ worktree: GitWorktreeInfo) {
+        guard busyID == nil else { return }
         busyID = worktree.id
         notice = nil
         error = nil
@@ -197,6 +199,7 @@ struct WorktreePanel: View {
     }
 
     private func remove(_ worktree: GitWorktreeInfo, force: Bool) {
+        guard busyID == nil else { return }
         busyID = worktree.id
         notice = nil
         error = nil

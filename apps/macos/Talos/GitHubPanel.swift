@@ -162,6 +162,7 @@ struct GitHubPanel: View {
                 }
             }
             .formStyle(.grouped)
+            .disabled(busy)
         }
         .padding(16)
         .frame(width: 640, height: 720)
@@ -171,6 +172,7 @@ struct GitHubPanel: View {
     private func refresh() {
         busy = true
         service = nil
+        notice = nil
         error = nil
         let root = model.projectURL
         let configured = settings.githubAPIBase
@@ -208,6 +210,7 @@ struct GitHubPanel: View {
     private func push() {
         guard let workspace else { return }
         busy = true
+        notice = nil
         error = nil
         Task {
             defer { busy = false }
@@ -223,8 +226,8 @@ struct GitHubPanel: View {
     private func create() {
         guard let repository, let service else { return }
         busy = true
-        error = nil
         notice = nil
+        error = nil
         Task {
             do {
                 let created = try await service.createPullRequest(
@@ -252,6 +255,7 @@ struct GitHubPanel: View {
     private func addComment() {
         guard let repository, let pullRequest, let commit = pullRequest.headSHA, let service else { return }
         busy = true
+        notice = nil
         error = nil
         Task {
             do {
@@ -278,6 +282,7 @@ struct GitHubPanel: View {
     private func submitReview() {
         guard let repository, let pullRequest, let commit = pullRequest.headSHA, let service else { return }
         busy = true
+        notice = nil
         error = nil
         Task {
             var comments: [GitHubReviewCommentInput] = []

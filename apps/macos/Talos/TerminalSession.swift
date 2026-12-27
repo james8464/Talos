@@ -88,14 +88,10 @@ actor TerminalSession {
         }
 
         // Wait for the shell to source its rc file and answer a probe.
-        try write("printf '__TALOS_READY__\\n'\n")
+        try write("printf '__TALOS_%s__\\n' READY\n")
         for _ in 0..<80 {
             try await Task.sleep(nanoseconds: 100_000_000)
             if buffer.contains("__TALOS_READY__") {
-                buffer = ""
-                // Re-apply quiet terminal modes once zsh has finished initialising.
-                try write("stty -echo 2>/dev/null\n")
-                try await Task.sleep(nanoseconds: 300_000_000)
                 buffer = ""
                 return
             }
@@ -123,8 +119,15 @@ actor TerminalSession {
         let marker = "__TALOS_DONE_\(UUID().uuidString)__"
         pendingMarker = marker
         buffer = ""
-        try write(command + "\n")
-        try write("printf '\\n\(marker):%s\\n' $?\n")
+        // Parse the marker and command together so an interactive command
+        // cannot consume the marker as its first line of user input.
+        let quoted = command.replacingOccurrences(of: "'", with: "'\\''")
+        do {
+            try write("builtin eval '\(quoted)'; builtin printf '\\n\(marker):%s\\n' $?\n")
+        } catch {
+            pendingMarker = nil
+            throw error
+        }
 
         let deadline = Date().addingTimeInterval(timeout)
         while Date() < deadline {
@@ -175,6 +178,7 @@ actor TerminalSession {
     }
 
     func close() {
+        defer { removeStartupDirectory() }
         guard started, !closed else { return }
         closed = true
         try? write("exit\n")
@@ -182,9 +186,6 @@ actor TerminalSession {
             DispatchQueue.global().asyncAfter(deadline: .now() + 1) { [process] in
                 if process.isRunning { process.terminate() }
             }
-        }
-        if let startupDirectory {
-            try? FileManager.default.removeItem(at: startupDirectory)
         }
     }
 
@@ -222,6 +223,14 @@ actor TerminalSession {
 
     private func markClosed() {
         closed = true
+        removeStartupDirectory()
+    }
+
+    private func removeStartupDirectory() {
+        if let startupDirectory {
+            try? FileManager.default.removeItem(at: startupDirectory)
+            self.startupDirectory = nil
+        }
     }
 
     private func write(_ text: String) throws {

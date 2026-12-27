@@ -20,7 +20,7 @@ final class RemoteServer: ObservableObject {
             if running { restart() }
         }
     }
-    @Published var token: String {
+    @Published private(set) var token: String {
         didSet { defaults.set(token, forKey: "remoteToken") }
     }
 
@@ -58,14 +58,14 @@ final class RemoteServer: ObservableObject {
                 return
             }
             let listener = try NWListener(using: parameters, on: nwPort)
-            listener.stateUpdateHandler = { [weak self] state in
+            listener.stateUpdateHandler = { [weak self, weak listener] state in
                 Task { @MainActor in
-                    guard let self else { return }
+                    guard let self, let listener, self.listener === listener else { return }
                     switch state {
                     case .ready:
                         self.running = true
                         self.status = String(localized: "Serving on \(self.address)")
-                        self.url = "http://\(self.address):\(self.port)/?token=\(self.token)"
+                        self.url = "http://\(self.address):\(self.port)/#token=\(self.token)"
                     case .failed(let error):
                         self.running = false
                         self.status = error.localizedDescription
@@ -81,9 +81,13 @@ final class RemoteServer: ObservableObject {
                     }
                 }
             }
-            listener.newConnectionHandler = { [weak self] connection in
+            listener.newConnectionHandler = { [weak self, weak listener] connection in
                 Task { @MainActor in
-                    self?.handle(connection)
+                    guard let self, let listener, self.listener === listener else {
+                        connection.cancel()
+                        return
+                    }
+                    self.handle(connection, listener: listener)
                 }
             }
             self.listener = listener
@@ -122,37 +126,63 @@ final class RemoteServer: ObservableObject {
         } ?? "127.0.0.1"
     }
 
-    private func handle(_ connection: NWConnection) {
+    private func handle(_ connection: NWConnection, listener: NWListener) {
         connection.start(queue: queue)
-        receive(connection, buffer: Data())
+        queue.asyncAfter(deadline: .now() + 15) { [weak connection] in connection?.cancel() }
+        receive(connection, listener: listener, buffer: Data())
     }
 
-    private func receive(_ connection: NWConnection, buffer: Data) {
+    private func receive(_ connection: NWConnection, listener: NWListener, buffer: Data) {
         connection.receive(minimumIncompleteLength: 1, maximumLength: 128 * 1024) { [weak self] data, _, complete, error in
             var buffer = buffer
             if let data { buffer.append(data) }
-
-            if let headerRange = buffer.range(of: Data("\r\n\r\n".utf8)),
-               let header = String(data: buffer[..<headerRange.lowerBound], encoding: .utf8) {
-                let length = Self.contentLength(header)
-                let bodyStart = headerRange.upperBound
-                if buffer.count - bodyStart >= length {
-                    let body = buffer[bodyStart..<bodyStart + length]
-                    Task { @MainActor in
-                        self?.route(connection: connection, header: header, body: Data(body))
-                    }
+            let frame = Self.parse(buffer)
+            Task { @MainActor [buffer] in
+                guard let self, self.listener === listener else {
+                    connection.cancel()
                     return
                 }
-            }
-
-            if complete || error != nil {
-                connection.cancel()
-                return
-            }
-            Task { @MainActor in
-                self?.receive(connection, buffer: buffer)
+                switch frame {
+                case .invalid:
+                    self.respond(connection, status: 400, contentType: "text/plain", body: "Bad request")
+                case let .request(header, body):
+                    self.route(connection: connection, header: header, body: body)
+                case .incomplete:
+                    if complete || error != nil { connection.cancel() }
+                    else { self.receive(connection, listener: listener, buffer: buffer) }
+                }
             }
         }
+    }
+
+    enum Frame: Equatable, Sendable {
+        case incomplete
+        case invalid
+        case request(String, Data)
+    }
+
+    nonisolated static func parse(_ buffer: Data) -> Frame {
+        let headerLimit = 16_384
+        guard let separator = buffer.range(of: Data("\r\n\r\n".utf8)) else {
+            return buffer.count > headerLimit ? .invalid : .incomplete
+        }
+        guard separator.upperBound <= headerLimit,
+              let header = String(data: buffer[..<separator.lowerBound], encoding: .utf8) else { return .invalid }
+        var length: Int?
+        for line in header.components(separatedBy: "\r\n").dropFirst() {
+            guard let colon = line.firstIndex(of: ":") else { return .invalid }
+            switch line[..<colon].lowercased() {
+            case "transfer-encoding": return .invalid
+            case "content-length":
+                let value = line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces)
+                guard length == nil, let size = Int(value), (0...1_048_576).contains(size) else { return .invalid }
+                length = size
+            default: continue
+            }
+        }
+        let body = buffer[separator.upperBound...]
+        guard body.count >= (length ?? 0) else { return .incomplete }
+        return .request(header, Data(body.prefix(length ?? 0)))
     }
 
     private func route(connection: NWConnection, header: String, body: Data) {
@@ -174,7 +204,7 @@ final class RemoteServer: ObservableObject {
         let auth = queryToken
             ?? lines.first(where: { $0.lowercased().hasPrefix("authorization: bearer ") })
                 .map { String($0.dropFirst("authorization: bearer ".count)) }
-        let authorized = auth == token
+        let authorized = !token.isEmpty && auth == token
 
         if method == "GET" && path == "/" {
             respond(connection, status: 200, contentType: "text/html; charset=utf-8", body: page)
@@ -215,7 +245,9 @@ final class RemoteServer: ObservableObject {
             + "Content-Type: \(contentType)\r\n"
             + "Content-Length: \(data.count)\r\n"
             + "Connection: close\r\n"
-            + "Access-Control-Allow-Origin: *\r\n"
+            + "Cache-Control: no-store\r\n"
+            + "Referrer-Policy: no-referrer\r\n"
+            + "X-Content-Type-Options: nosniff\r\n"
             + "\r\n"
         var response = Data(header.utf8)
         response.append(data)
@@ -235,6 +267,7 @@ final class RemoteServer: ObservableObject {
         main { max-width: 680px; margin: 0 auto; padding: 24px; }
         h1 { font-size: 24px; margin: 0 0 4px; color:#d48c45; }
         .sub { color:#999; font-size:13px; margin-bottom:20px; }
+        #status { white-space: pre-wrap; }
         .card { background:#1d2024; border:1px solid #30343a; border-radius:12px; padding:14px; margin:12px 0; }
         textarea { width:100%; min-height:120px; box-sizing:border-box; background:#111317; color:#eee; border:1px solid #34383f; border-radius:8px; padding:10px; font:15px inherit; }
         button { background:#b87333; color:#fff; border:0; border-radius:8px; padding:10px 16px; font-weight:600; margin-right:8px; }
@@ -254,29 +287,38 @@ final class RemoteServer: ObservableObject {
         </div>
         </main>
         <script>
-        const token = new URLSearchParams(location.search).get('token') || '';
-        const api = (path) => path + '?token=' + encodeURIComponent(token);
+        const token = new URLSearchParams(location.hash.slice(1)).get('token')
+          || new URLSearchParams(location.search).get('token') || '';
+        const statusBox = document.getElementById('status');
+        async function api(path, body) {
+          const headers = { Authorization: 'Bearer ' + token };
+          if (body) headers['Content-Type'] = 'application/json';
+          const r = await fetch('/api/' + path, { method: path === 'status' ? 'GET' : 'POST', headers, body });
+          if (!r.ok) throw new Error(r.status === 401 ? 'Invalid token. Scan the current QR code.' : 'Request failed (' + r.status + ')');
+          return r.json();
+        }
         async function refresh() {
           try {
-            const r = await fetch(api('/api/status'));
-            const d = await r.json();
-            document.getElementById('status').innerHTML =
-              '<b>' + (d.project || 'Project') + '</b><br>' +
-              (d.model || '') + '<br>' +
-              'State: ' + (d.streaming ? 'Working' : 'Idle') + '<br>' +
-              'Queue: ' + (d.queue || 0) + '<br>' +
-              (d.context || '');
-          } catch (e) { document.getElementById('status').textContent = 'Offline'; }
+            const d = await api('status');
+            statusBox.textContent = [d.project || 'Project', d.model || '',
+              'State: ' + (d.streaming ? 'Working' : 'Idle'),
+              'Queue: ' + (d.queue || 0), d.context || ''].join('\\n');
+          } catch (e) { statusBox.textContent = e.message; }
+        }
+        async function action(name, body) {
+          try { await api(name, body); refresh(); return true; }
+          catch (e) { statusBox.textContent = e.message; return false; }
         }
         async function send() {
-          const text = document.getElementById('text').value;
-          if (!text.trim()) return;
-          await fetch(api('/api/send'), { method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({text}) });
-          document.getElementById('text').value = '';
-          refresh();
+          const input = document.getElementById('text');
+          const text = input.value;
+          if (!text.trim() || input.disabled) return;
+          input.disabled = true;
+          if (await action('send', JSON.stringify({text}))) input.value = '';
+          input.disabled = false;
         }
-        async function stopTask() { await fetch(api('/api/stop'), {method:'POST'}); refresh(); }
-        async function compact() { await fetch(api('/api/compact'), {method:'POST'}); refresh(); }
+        function stopTask() { action('stop'); }
+        function compact() { action('compact'); }
         refresh(); setInterval(refresh, 2500);
         </script></body></html>
         """
@@ -288,16 +330,6 @@ final class RemoteServer: ObservableObject {
             return "{}"
         }
         return string
-    }
-
-    nonisolated private static func contentLength(_ header: String) -> Int {
-        for line in header.components(separatedBy: "\r\n") {
-            let parts = line.split(separator: ":", maxSplits: 1).map(String.init)
-            if parts.count == 2, parts[0].lowercased() == "content-length" {
-                return Int(parts[1].trimmingCharacters(in: .whitespaces)) ?? 0
-            }
-        }
-        return 0
     }
 
     private static func randomToken() -> String {

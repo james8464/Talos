@@ -106,3 +106,42 @@ enum CodexMCPImport {
     }
 }
 
+extension MCPServerConfig {
+    /// Split a local launcher argument list without invoking a shell or
+    /// expanding variables. Preserve empty quoted arguments and literal paths.
+    static func parseArguments(_ input: String) -> [String]? {
+        var arguments: [String] = []
+        var current = ""
+        var quote: Character?
+        var escaped = false
+        var started = false
+        for character in input {
+            if escaped {
+                if character != "\\" && character != "\"" && character != "'" && !character.isWhitespace {
+                    current.append("\\")
+                }
+                current.append(character)
+                escaped = false
+            } else if character == "\\", quote != "'" {
+                escaped = true
+                started = true
+            } else if let delimiter = quote {
+                if character == delimiter { quote = nil }
+                else { current.append(character) }
+            } else if character == "'" || character == "\"" {
+                quote = character
+                started = true
+            } else if character.isWhitespace {
+                if started { arguments.append(current) }
+                current = ""
+                started = false
+            } else {
+                current.append(character)
+                started = true
+            }
+        }
+        guard !escaped, quote == nil else { return nil }
+        if started { arguments.append(current) }
+        return arguments
+    }
+}

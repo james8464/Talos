@@ -89,7 +89,8 @@ public struct ToolCall: Sendable {
     public func array(_ key: String) -> [ToolValue]? { arguments[key]?.array }
 
     public var requiresKeyboardTarget: Bool {
-        name == "computer" && (string("action") == "key" || string("action") == "type")
+        if name == "browser" { return ["key", "back", "forward", "reload"].contains(string("action") ?? "") }
+        return name == "computer" && (string("action") == "key" || string("action") == "type")
     }
 
     public var summary: String {
@@ -100,6 +101,13 @@ public struct ToolCall: Sendable {
             return [string("action") ?? "run", string("command") ?? string("text")]
                 .compactMap { $0 }
                 .joined(separator: ": ")
+        case "write_file" where arguments["old_text"] != nil:
+            func preview(_ key: String) -> String {
+                guard let text = string(key) else { return "(invalid)" }
+                let value = String(text.prefix(160)).debugDescription
+                return value + (text.dropFirst(160).isEmpty ? "" : "…")
+            }
+            return "Replace one match in \(string("path") ?? "(missing path)")\n− \(preview("old_text"))\n+ \(preview("content"))"
         case "read_file", "write_file", "view_image", "create_document":
             return string("path") ?? name
         case "list_files":
@@ -126,7 +134,7 @@ public struct ToolCall: Sendable {
         case "web_search":
             return string("query") ?? "Search the web"
         case "browser":
-            let target = int("index").map { "element [\($0)]" } ?? string("url") ?? string("query")
+            let target = int("index").map { "element [\($0)]" } ?? string("url") ?? string("query") ?? string("key")
             let input = string("action") == "type" ? string("text").map { "\($0.count) characters" } : nil
             return [string("action") ?? "browser", target, input].compactMap { $0 }.joined(separator: " ")
         case "browser_cdp":
@@ -239,7 +247,7 @@ public enum ToolParser {
         var searchStart = text.startIndex
         while let fenceStart = text.range(of: #"(?m)^[ \t]*```"#, options: .regularExpression, range: searchStart..<text.endIndex) {
             let afterFence = fenceStart.upperBound
-            let languageEnd = text[afterFence...].firstIndex(of: "\n") ?? text.endIndex
+            let languageEnd = text[afterFence...].firstIndex(where: \.isNewline) ?? text.endIndex
             let language = text[afterFence..<languageEnd]
                 .trimmingCharacters(in: .whitespacesAndNewlines)
                 .lowercased()
@@ -305,7 +313,8 @@ public enum ToolParser {
                 let body = String(text[bodyRange])
                 var call: ToolCall?
                 if let data = body.data(using: .utf8),
-                   let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+                   let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                   object["arguments"] == nil || object["arguments"] is [String: Any] {
                     let rawArguments: [String: Any]
                     if let nested = object["arguments"] as? [String: Any] {
                         rawArguments = nested
@@ -398,7 +407,8 @@ public enum ToolParser {
             return nil
         }
         let rawArguments: [String: Any]
-        if let nested = object["arguments"] as? [String: Any] {
+        if let value = object["arguments"] {
+            guard let nested = value as? [String: Any] else { return nil }
             rawArguments = nested
         } else {
             rawArguments = object.filter { key, _ in
@@ -436,15 +446,11 @@ public enum ToolParser {
         if action == "key", has("key"), has("expected_app") { return "computer" }
         if (action == "click" || action == "type"), has("index"), has("snapshot_id") { return "browser" }
         if has("path"), action == "list" { return "list_files" }
+        if has("query") { return "search_files" }
         if has("path"), action == nil || action == "read" || action == "view" {
             return "read_file"
         }
         if has("command") { return "shell" }
-        if has("query") {
-            if has("glob") { return "search_files" }
-            if has("path") || has("limit") { return "search_files" }
-            return "search_files"
-        }
         if has("url") { return "web_fetch" }
         return nil
     }

@@ -3,18 +3,19 @@
 QA_DIR := $(CURDIR)/apps/macos/.build/qa
 TEST_DERIVED_DATA := $(QA_DIR)/xctest
 MACOS_PROJECT := apps/macos/Talos.xcodeproj
+XCODEBUILD := xcodebuild $(if $(XCODE_JOBS),-jobs $(XCODE_JOBS))
 SWIFT_QA := swiftc -module-cache-path "$(QA_DIR)/module-cache"
 
 build:
 	@cd apps/macos && if [ -n "$$TALOS_SIGN_IDENTITY" ]; then \
-	  xcodebuild -project Talos.xcodeproj -scheme Talos -configuration Debug -derivedDataPath .build \
+	  $(XCODEBUILD) -project Talos.xcodeproj -scheme Talos -configuration Debug -derivedDataPath .build \
 	    CODE_SIGNING_ALLOWED=YES CODE_SIGN_IDENTITY="$$TALOS_SIGN_IDENTITY" build; \
 	else \
-	  xcodebuild -project Talos.xcodeproj -scheme Talos -configuration Debug -derivedDataPath .build CODE_SIGNING_ALLOWED=NO build; \
+	  $(XCODEBUILD) -project Talos.xcodeproj -scheme Talos -configuration Debug -derivedDataPath .build CODE_SIGNING_ALLOWED=NO build; \
 	fi
 
 release-local:
-	xcodebuild -project "$(MACOS_PROJECT)" -scheme Talos -configuration Release -destination 'generic/platform=macOS' \
+	$(XCODEBUILD) -project "$(MACOS_PROJECT)" -scheme Talos -configuration Release -destination 'generic/platform=macOS' \
 	  -derivedDataPath "$(QA_DIR)/release" CODE_SIGNING_ALLOWED=NO build
 	mkdir -p "$(CURDIR)/apps/macos/.build/Release"
 	ditto "$(QA_DIR)/release/Build/Products/Release/Talos.app" "$(CURDIR)/apps/macos/.build/Release/Talos.app"
@@ -22,7 +23,7 @@ release-local:
 	codesign --verify --deep --strict "$(CURDIR)/apps/macos/.build/Release/Talos.app"
 
 test:
-	xcodebuild -project "$(MACOS_PROJECT)" -scheme TalosTests -configuration Debug -destination 'platform=macOS' \
+	$(XCODEBUILD) -project "$(MACOS_PROJECT)" -scheme TalosTests -configuration Debug -destination 'platform=macOS' \
 	  -derivedDataPath "$(TEST_DERIVED_DATA)" CODE_SIGNING_ALLOWED=NO build-for-testing
 	"$$(xcode-select -p)/Platforms/MacOSX.platform/Developer/Library/Xcode/Agents/xctest" \
 	  "$(TEST_DERIVED_DATA)/Build/Products/Debug/TalosTests.xctest"
@@ -46,7 +47,7 @@ agent-stress: build
 	TALOS_SMOKE_CYCLES=50 python3 -B apps/macos/Tools/AgentSmoke/run.py
 
 test-xcode:
-	xcodebuild -project "$(MACOS_PROJECT)" -scheme TalosTests -configuration Debug -destination 'platform=macOS' \
+	$(XCODEBUILD) -project "$(MACOS_PROJECT)" -scheme TalosTests -configuration Debug -destination 'platform=macOS' \
 	  -derivedDataPath "$(QA_DIR)/xcode-test" CODE_SIGNING_ALLOWED=NO test
 
 run: build

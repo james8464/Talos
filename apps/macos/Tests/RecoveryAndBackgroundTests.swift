@@ -641,3 +641,52 @@ extension RecoveryAndBackgroundTests {
         XCTAssertEqual(session.runCheckpoint?.resumeAfterRelaunch, false)
     }
 }
+
+extension RecoveryAndBackgroundTests {
+    func testPlanModeUsesAnExplicitReadOnlyToolSetAndClearsApprovals() throws {
+        var session = Session(title: "Planning", approvedTools: ["shell", "write_file"])
+        session.mode = .plan
+        XCTAssertTrue(session.approvedTools.isEmpty)
+        let restored = try JSONDecoder().decode(Session.self, from: JSONEncoder().encode(session))
+        XCTAssertEqual(restored.mode, .plan)
+        for name in ["ask_user", "update_plan", "view_image", "read_file", "list_files", "search_files", "search_codebase"] {
+            let call = ToolCall(name: name, arguments: [:])
+            XCTAssertTrue(restored.mode.allows(call), name)
+            XCTAssertFalse(ConversationMode.chat.allows(call), name)
+        }
+        for name in ["write_file", "create_document", "apply_patch", "mcp__server__action", "shell",
+                     "terminal", "lsp", "computer", "browser", "browser_cdp", "background_task", "remember",
+                     "update_goal", "fanout", "subagent", "implement_parallel", "web_fetch", "future_tool"] {
+            XCTAssertFalse(restored.mode.allows(ToolCall(name: name, arguments: [:])), name)
+        }
+        XCTAssertFalse(restored.mode.allows(ToolCall(name: "search_codebase", arguments: ["action": .string("rebuild")])))
+        session.mode = .chat
+        XCTAssertTrue(session.chatOnly)
+        session.mode = .agent
+        XCTAssertFalse(session.chatOnly)
+        XCTAssertEqual(session.mode, .agent)
+    }
+
+    func testClarificationValidationAndInterruptionNeverProveCompletionOrReplay() throws {
+        func request(_ text: String, _ choices: [String]) -> AgentQuestion? {
+            AgentQuestion(ToolCall(name: "ask_user", arguments: ["question": .string(text),
+                "options": .array(choices.map(ToolValue.string))]), sessionID: UUID(), model: "fixture")
+        }
+        XCTAssertNil(request(" ", []))
+        XCTAssertNil(request(String(repeating: "?", count: 1001), []))
+        XCTAssertNil(request("Choose", ["Same ", " Same"]))
+        XCTAssertNil(request("Choose", (1...7).map(String.init)))
+        XCTAssertEqual(request(" Choose ", ["Yes", "No "])?.options, ["Yes", "No"])
+        var checkpoint = RunCheckpoint()
+        checkpoint.goalModel = "fixture"
+        checkpoint.record(ToolCall(name: "ask_user", arguments: [:]), status: .succeeded)
+        XCTAssertNotNil(checkpoint.verificationGap)
+        checkpoint.transition(to: .waitingForInput, tool: "ask_user")
+        var session = Session(title: "Clarification")
+        session.runCheckpoint = checkpoint
+        XCTAssertTrue(session.recoverInterruptedRun())
+        XCTAssertEqual(session.runCheckpoint?.status, .interrupted)
+        XCTAssertEqual(session.runCheckpoint?.resumeAfterRelaunch, false)
+        XCTAssertTrue(session.messages.isEmpty)
+    }
+}

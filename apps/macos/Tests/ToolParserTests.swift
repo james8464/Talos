@@ -269,3 +269,22 @@ extension ToolParserTests {
         XCTAssertNil(ToolParser.extractAll(from: example).batchFeedback(limit: 8))
     }
 }
+
+extension ToolParserTests {
+    func testWindowsLineEndingsAndScopedSearchInference() {
+        let reply = "```tool\r\n{\"path\":\"Sources\",\"query\":\"needle\"}\r\n```"
+        let parsed = ToolParser.extractAll(from: reply)
+        XCTAssertEqual(parsed.calls.map(\.name), ["search_files"])
+        XCTAssertEqual(parsed.calls.first?.string("path"), "Sources")
+        XCTAssertTrue(parsed.cleaned.isEmpty)
+    }
+
+    func testInvalidNestedArgumentsCannotFallBackToAnUnintendedFlatCall() {
+        let body = #"{"name":"write_file","arguments":"invalid","path":"a","content":"b"}"#
+        for reply in ["```tool\n\(body)\n```", "<tool>\(body)</tool>"] {
+            let parsed = ToolParser.extractAll(from: reply)
+            XCTAssertTrue(parsed.calls.isEmpty)
+            XCTAssertEqual(parsed.rejectedCallCount, 1)
+        }
+    }
+}

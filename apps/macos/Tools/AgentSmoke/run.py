@@ -43,6 +43,18 @@ class Fixture(BaseHTTPRequestHandler):
         contents = [message["content"] for message in messages]
         assert "fixture-guide" in contents[0]
         last = contents[-1]
+        if contents[1] in ("plan check", "skip question", "stop question"):
+            names = {item["function"]["name"] for item in request["tools"]}
+            assert "read_file" in names
+            assert ("write_file" in names) == (contents[1] == "stop question")
+            if "Tool result (ask_user)" in last:
+                assert "User answer: Two" in last
+                calls = [{"name": "read_file", "arguments": {"path": "source.swift"}},
+                         {"name": "write_file", "arguments": {"path": "result.txt", "content": "blocked"}}]
+            else:
+                calls = [{"name": "ask_user", "arguments": {"question": "Which?", "options": ["One", "Two"]}}]
+            text = "\n".join("```tool\n" + json.dumps(call) + "\n```" for call in calls)
+            return self.respond({"message": {"content": text}, "done": True})
         if contents[1] == "empty after action":
             if last == "empty after action":
                 text = '```tool\n{"name":"read_file","arguments":{"path":"source.swift"}}\n```'

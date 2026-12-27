@@ -139,9 +139,7 @@ final class AgentLoopTests: XCTestCase {
         XCTAssertFalse(result.hitStepLimit)
     }
 
-    func testParallelEditingUsesSeparateWorktreesAndLeavesRootUntouched() async throws {
-        let fixture = try TestWorkspace()
-        defer { fixture.remove() }
+    private func implementationRepository(in fixture: TestWorkspace) throws -> TestWorkspace {
         let repo = try TestWorkspace(root: fixture.root.appendingPathComponent("repository"))
         _ = try repo.git(["init", "-b", "main"])
         _ = try repo.git(["config", "user.name", "Talos Validation"])
@@ -149,6 +147,13 @@ final class AgentLoopTests: XCTestCase {
         try repo.write("answer.txt", "baseline")
         _ = try repo.git(["add", "."])
         _ = try repo.git(["commit", "-m", "Fixture"])
+        return repo
+    }
+
+    func testParallelEditingUsesSeparateWorktreesAndLeavesRootUntouched() async throws {
+        let fixture = try TestWorkspace()
+        defer { fixture.remove() }
+        let repo = try implementationRepository(in: fixture)
         let tasks = ["first", "second"]
         var prepared: [String] = []
         let engine = LocalImplementationEngine(
@@ -174,6 +179,82 @@ final class AgentLoopTests: XCTestCase {
             let file = URL(fileURLWithPath: worktree.path).appendingPathComponent("answer.txt")
             XCTAssertEqual(try String(contentsOf: file, encoding: .utf8), outcome.task)
         }
+    }
+
+    func testParallelImplementationRequiresSuccessfulEditsAndVisibleChanges() async throws {
+        let fixture = try TestWorkspace()
+        defer { fixture.remove() }
+        let repo = try implementationRepository(in: fixture)
+        let tasks = ["prose", "failed", "unchanged"]
+        let engine = LocalImplementationEngine(
+            root: repo.root, tasks: tasks, instructions: { _ in nil },
+            onPrepared: { _ in }, enabledSemanticIndex: false
+        ) { messages in
+            XCTAssertFalse(messages[0].text.contains("- search_codebase:"))
+            let task = messages[1].text
+            if task == "prose" || messages.last?.role == .tool { return ("All done.", self.usage) }
+            let filename = task == "failed" ? "../answer.txt" : "answer.txt"
+            let json = #"{"name":"write_file","arguments":{"path":"\#(filename)","content":"baseline"}}"#
+            return ("```tool\n" + json + "\n```", self.usage)
+        }
+        let results = try await engine.run()
+        XCTAssertEqual(results.map(\.task), tasks)
+        XCTAssertTrue(results.allSatisfy { !$0.succeeded && $0.worktree != nil })
+        XCTAssertTrue(results.first(where: { $0.task == "failed" })?.summary.contains("write_file: failed") == true)
+        XCTAssertTrue(results.first(where: { $0.task == "unchanged" })?.summary.contains("Git did not confirm") == true)
+    }
+
+    func testParallelImplementationRechecksPermissionAfterCompletionAndBetweenTools() async throws {
+        let fixture = try TestWorkspace()
+        defer { fixture.remove() }
+        let repo = try implementationRepository(in: fixture)
+        for revokeDuringCompletion in [true, false] {
+            var allowed = true
+            var folder: URL?
+            let engine = LocalImplementationEngine(
+                root: repo.root, tasks: ["update"], instructions: { _ in nil },
+                onPrepared: { folder = URL(fileURLWithPath: $0.path) }, enabledSemanticIndex: true,
+                isCurrent: {
+                    guard let folder else { return allowed }
+                    return allowed && !FileManager.default.fileExists(atPath: folder.appendingPathComponent("first").path)
+                }
+            ) { messages in
+                XCTAssertTrue(messages[0].text.contains("- search_codebase:"))
+                allowed = !revokeDuringCompletion
+                return (["first", "second"].map { name in
+                    let json = #"{"name":"write_file","arguments":{"path":"\#(name)","content":"new"}}"#
+                    return "```tool\n" + json + "\n```"
+                }.joined(separator: "\n"), self.usage)
+            }
+            let results = try await engine.run()
+            let root = try XCTUnwrap(folder)
+            XCTAssertEqual(results.first?.succeeded, false)
+            XCTAssertEqual(results.first?.summary, RunCheckpoint.PauseReason.destinationChanged.message)
+            XCTAssertEqual(FileManager.default.fileExists(atPath: root.appendingPathComponent("first").path), !revokeDuringCompletion)
+            XCTAssertFalse(FileManager.default.fileExists(atPath: root.appendingPathComponent("second").path))
+        }
+    }
+
+    func testParallelImplementationRejectsWorktreeReplacementDuringProviderRequest() async throws {
+        let fixture = try TestWorkspace()
+        defer { fixture.remove() }
+        let repo = try implementationRepository(in: fixture)
+        var folder: URL?
+        let engine = LocalImplementationEngine(
+            root: repo.root, tasks: ["update"], instructions: { _ in nil },
+            onPrepared: { folder = URL(fileURLWithPath: $0.path) }
+        ) { _ in
+            let original = try XCTUnwrap(folder)
+            try FileManager.default.moveItem(at: original, to: fixture.root.appendingPathComponent("moved"))
+            try FileManager.default.createDirectory(at: original, withIntermediateDirectories: false)
+            let json = #"{"name":"write_file","arguments":{"path":"unexpected","content":"new"}}"#
+            return ("```tool\n" + json + "\n```", self.usage)
+        }
+        let results = try await engine.run()
+        let root = try XCTUnwrap(folder)
+        XCTAssertEqual(results.first?.succeeded, false)
+        XCTAssertEqual(results.first?.summary, RunCheckpoint.PauseReason.destinationChanged.message)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: root.appendingPathComponent("unexpected").path))
     }
 
     func testFanOutFillsFreeSlotBeforeSlowerSiblingCompletes() async throws {
@@ -280,7 +361,8 @@ final class ProviderClientTests: XCTestCase {
         let fixture = try TestWorkspace()
         defer { fixture.remove() }
         let image = fixture.root.appendingPathComponent("capture.png")
-        try Data([1, 2, 3]).write(to: image)
+        let png = try XCTUnwrap(Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="))
+        try png.write(to: image)
         let turns = [ChatTurn(role: .tool, text: "capture", attachments: [image.path])]
         let openAI = OpenAICompatibleClient(baseURL: "", apiKey: "", sendsImages: true)
         let anthropic = AnthropicClient(baseURL: "", apiKey: "", sendsImages: true)

@@ -157,6 +157,12 @@ struct ContentView: View {
         .sheet(isPresented: $model.showBackgroundTasks) {
             BackgroundTasksView(workspace: model.selected?.projectPath ?? model.settings.workspacePath)
         }
+        .sheet(item: Binding(get: { model.pendingQuestion }, set: { _ in })) { request in
+            AgentQuestionSheet(request: request)
+                .environmentObject(model)
+                .environment(\.layoutDirection, resolvedLayoutDirection)
+                .interactiveDismissDisabled()
+        }
         .sheet(item: $model.pendingApproval) { request in
             ApprovalSheet(request: request) { decision in
                 guard model.pendingApproval?.id == request.id else { return }
@@ -176,8 +182,8 @@ struct ContentView: View {
                 .environmentObject(model)
                 .environment(\.layoutDirection, resolvedLayoutDirection)
         }
-        .sheet(isPresented: $model.showQuickSwitcher) {
-            QuickSwitcher()
+        .sheet(isPresented: $model.showQuickSwitcher, onDismiss: { model.resumeQuery = nil }) {
+            QuickSwitcher(resumeQuery: model.resumeQuery)
                 .environmentObject(model)
                 .environmentObject(model.settings)
                 .environment(\.layoutDirection, resolvedLayoutDirection)
@@ -411,8 +417,14 @@ private struct QuickSwitcher: View {
     @Environment(\.openSettings) private var openSettings
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
 
-    @State private var query = ""
+    private let resuming: Bool
+    @State private var query: String
     @State private var selectedResult: String?
+
+    init(resumeQuery: String? = nil) {
+        resuming = resumeQuery != nil
+        _query = State(initialValue: resumeQuery ?? "")
+    }
     @FocusState private var searchFocused: Bool
 
     private struct PaletteCommand: Identifiable {
@@ -429,15 +441,11 @@ private struct QuickSwitcher: View {
     }
 
     private var sessions: [Session] {
-        let base = model.sessions.filter { !$0.archived }
-        guard !trimmedQuery.isEmpty else { return Array(base.prefix(4)) }
-        return base.filter {
-            $0.title.localizedCaseInsensitiveContains(trimmedQuery)
-                || $0.preview.localizedCaseInsensitiveContains(trimmedQuery)
-        }.prefix(8).map { $0 }
+        SessionSearch.results(model.sessions, query: trimmedQuery, resuming: resuming)
     }
 
     private var commands: [PaletteCommand] {
+        guard !resuming else { return [] }
         var list: [PaletteCommand] = [
             PaletteCommand(
                 id: "new",
@@ -504,11 +512,13 @@ private struct QuickSwitcher: View {
     }
 
     var body: some View {
+        let sessions = self.sessions
+        let commands = self.commands
         VStack(spacing: 0) {
             HStack(spacing: 8) {
                 Image(systemName: "magnifyingglass")
                     .foregroundStyle(.secondary)
-                TextField("Search chats and commands", text: $query)
+                TextField(resuming ? String(localized: "Resume a chat") : String(localized: "Search chats and commands"), text: $query)
                     .textFieldStyle(.plain)
                     .font(.title3)
                     .focused($searchFocused)
@@ -1404,5 +1414,61 @@ private struct Inspector: View {
         } label: {
             Label(LocalizedStringKey(name), systemImage: symbol)
         }
+    }
+}
+
+private struct AgentQuestionSheet: View {
+    @EnvironmentObject private var model: AppModel
+    let request: AgentQuestion
+    @State private var answer = ""
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Label("A question for you", systemImage: "questionmark.bubble")
+                .font(.headline)
+            if let session = model.sessions.first(where: { $0.id == request.sessionID }) {
+                Text(verbatim: session.title + " · " + request.model)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(2)
+            }
+            ScrollView {
+                VStack(alignment: .leading, spacing: 10) {
+                    Text(verbatim: request.question)
+                        .textSelection(.enabled)
+                        .fixedSize(horizontal: false, vertical: true)
+                    ForEach(request.options, id: \.self) { option in
+                        Button {
+                            answer = option
+                        } label: {
+                            Label {
+                                Text(verbatim: option).multilineTextAlignment(.leading)
+                            } icon: {
+                                Image(systemName: answer == option ? "checkmark.circle.fill" : "circle")
+                            }
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .frame(maxHeight: 240)
+            TextField("Your answer", text: $answer, axis: .vertical)
+                .lineLimit(2...6)
+                .textFieldStyle(.roundedBorder)
+            Text("Your reply is saved in this chat and sent to the model. Don’t share credentials.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            HStack {
+                Button("Skip and pause") { model.answerQuestion(request.id, answer: nil) }
+                    .keyboardShortcut(.cancelAction)
+                Spacer()
+                Text(verbatim: "\(answer.count) / 4000").font(.caption).foregroundStyle(.secondary)
+                Button("Send answer") { model.answerQuestion(request.id, answer: answer) }
+                    .keyboardShortcut(.defaultAction)
+                    .disabled(answer.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || answer.count > 4_000)
+            }
+        }
+        .padding(22)
+        .frame(width: 480)
     }
 }

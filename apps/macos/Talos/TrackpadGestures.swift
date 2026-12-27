@@ -57,11 +57,8 @@ struct TrackpadGestureRecognizer {
         requireOption: Bool,
         modifiers: NSEvent.ModifierFlags
     ) -> Swipe? {
-        guard enabled else {
+        guard enabled, !phase.contains(.cancelled), !requireOption || modifiers.contains(.option) else {
             reset()
-            return nil
-        }
-        if requireOption, !modifiers.contains(.option) {
             return nil
         }
 
@@ -77,7 +74,7 @@ struct TrackpadGestureRecognizer {
         accumulatedX += deltaX
         accumulatedY += deltaY
 
-        if phase.contains(.ended) || phase.contains(.cancelled) {
+        if phase.contains(.ended) {
             let action = resolve()
             reset()
             return action
@@ -146,7 +143,7 @@ final class TrackpadGestureMonitor {
     }
 
     private func process(_ event: NSEvent) {
-        guard settings.customGesturesEnabled else { return }
+        guard settings.customGesturesEnabled else { recognizer.reset(); return }
         if event.momentumPhase != [] { return }
 
         let swipe = recognizer.handle(

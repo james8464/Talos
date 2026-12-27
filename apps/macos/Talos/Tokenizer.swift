@@ -36,6 +36,13 @@ enum TokenizerFamily: String, Sendable {
             return ["<|endoftext|>", "<|endofprompt|>"]
         }
     }
+
+    private static let cl100kRegex = try? NSRegularExpression(pattern: cl100k.pattern)
+    private static let o200kRegex = try? NSRegularExpression(pattern: o200k.pattern)
+
+    var regex: NSRegularExpression? {
+        self == .cl100k ? Self.cl100kRegex : Self.o200kRegex
+    }
 }
 
 final class BPEVocabulary: @unchecked Sendable {
@@ -130,17 +137,24 @@ private struct TokenPairHeap {
 private final class TokenCountCache: @unchecked Sendable {
     private let cache = NSCache<NSString, NSNumber>()
 
+    init() {
+        cache.countLimit = 2_048
+        cache.totalCostLimit = 8 * 1_024 * 1_024
+    }
+
     func value(_ key: String) -> Int? {
         cache.object(forKey: key as NSString)?.intValue
     }
 
     func store(_ value: Int, for key: String) {
-        cache.setObject(NSNumber(value: value), forKey: key as NSString)
+        let text = key as NSString
+        cache.setObject(NSNumber(value: value), forKey: text, cost: text.length * 2)
     }
 }
 
 enum TokenCounter {
     private static let cache = TokenCountCache()
+    private static let specialRegex = try? NSRegularExpression(pattern: #"<\|[A-Za-z0-9_]+\|>"#)
 
     static func family(provider: String, model: String) -> TokenizerFamily? {
         let provider = provider.lowercased()
@@ -217,7 +231,7 @@ enum TokenCounter {
         family: TokenizerFamily,
         vocabulary: BPEVocabulary
     ) -> Int {
-        guard let regex = try? NSRegularExpression(pattern: #"<\|[A-Za-z0-9_]+\|>"#) else {
+        guard text.contains("<|"), let regex = specialRegex else {
             return encodePlain(text, family: family, vocabulary: vocabulary)
         }
         let nsText = text as NSString
@@ -246,25 +260,25 @@ enum TokenCounter {
         vocabulary: BPEVocabulary
     ) -> Int {
         guard !text.isEmpty else { return 0 }
-        guard let regex = try? NSRegularExpression(pattern: family.pattern) else {
+        guard let regex = family.regex else {
             return text.utf8.count
         }
         let nsText = text as NSString
         var total = 0
-        for match in regex.matches(in: text, range: NSRange(location: 0, length: nsText.length)) {
+        regex.enumerateMatches(in: text, range: NSRange(location: 0, length: nsText.length)) { match, _, _ in
+            guard let match else { return }
             let piece = nsText.substring(with: match.range)
-            total += encodePiece(Data(piece.utf8), ranks: vocabulary.ranks).count
+            total += countPiece(Data(piece.utf8), ranks: vocabulary.ranks)
         }
         return total
     }
 
-    private static func encodePiece(_ data: Data, ranks: [Data: Int]) -> [Int] {
-        guard !data.isEmpty else { return [] }
-        if data.count == 1 {
-            return [ranks[data] ?? 0]
-        }
-        let bytes = [UInt8](data)
-        var parts = bytes.map { Data([$0]) }
+    private static func countPiece(_ data: Data, ranks: [Data: Int]) -> Int {
+        guard !data.isEmpty else { return 0 }
+        // Common words already have a rank. Skip the per-byte heap entirely.
+        if data.count == 1 || ranks[data] != nil { return 1 }
+        var count = data.count
+        var parts = data.map { Data([$0]) }
         var previous = Array<Int?>(repeating: nil, count: parts.count)
         var next = Array<Int?>(repeating: nil, count: parts.count)
         var alive = Array(repeating: true, count: parts.count)
@@ -298,6 +312,7 @@ enum TokenCounter {
                 continue
             }
             parts[left].append(parts[right])
+            count -= 1
             alive[right] = false
             next[left] = next[right]
             if let after = next[left] {
@@ -327,8 +342,6 @@ enum TokenCounter {
             }
         }
 
-        return (0..<parts.count).compactMap { index in
-            alive[index] ? (ranks[parts[index]] ?? 0) : nil
-        }
+        return count
     }
 }

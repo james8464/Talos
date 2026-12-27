@@ -93,3 +93,19 @@ struct ContextTokenCache {
         return count
     }
 }
+
+enum SessionSearch {
+    static func results(_ sessions: [Session], query: String, resuming: Bool) -> [Session] {
+        let matches = sessions.filter { session in
+            guard !session.archived else { return false }
+            if query.isEmpty || session.title.localizedCaseInsensitiveContains(query) { return true }
+            if !resuming { return session.preview.localizedCaseInsensitiveContains(query) }
+            return session.projectPath.localizedCaseInsensitiveContains(query)
+                || session.messages.reversed().contains {
+                    ($0.role == .user || $0.role == .assistant) && $0.text.localizedCaseInsensitiveContains(query)
+                }
+        }
+        if resuming { return matches.sorted { $0.updatedAt > $1.updatedAt } }
+        return Array(matches.prefix(query.isEmpty ? 4 : 8))
+    }
+}

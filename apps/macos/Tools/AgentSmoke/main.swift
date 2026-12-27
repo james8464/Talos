@@ -32,6 +32,21 @@ struct AgentSmoke {
         try FileManager.default.createDirectory(at: personal, withIntermediateDirectories: true)
         try #"[{"name":"audit","description":"Test audit","instructions":"audit-marker","tools":[],"provider":"local","model":"fixture-specialist"}]"#
             .write(to: personal.appendingPathComponent("agents.json"), atomically: true, encoding: .utf8)
+        let policyStore = SettingsStore()
+        let personalSandbox = policyStore.sandboxMode
+        let personalApproval = policyStore.approvalPolicy
+        let managedServer = MCPServerConfig(name: "managed", enabled: false)
+        policyStore.applyManagedPolicy(ManagedPolicy(sandbox: .fullAccess, approval: .never, mcpServers: [managedServer]))
+        let separate = SettingsStore()
+        guard policyStore.mcpServers == [managedServer], policyStore.managedMCPLocked,
+              separate.mcpServers.isEmpty, separate.sandboxMode == personalSandbox,
+              separate.approvalPolicy == personalApproval else { throw Failure("Policy replaced personal preferences") }
+        policyStore.clearManagedPolicy()
+        guard !policyStore.managedMCPLocked, policyStore.mcpServers.isEmpty,
+              policyStore.sandboxMode == personalSandbox, policyStore.approvalPolicy == personalApproval else {
+            throw Failure("Managed preferences survived policy removal")
+        }
+        print("PASS managed overrides preserve personal settings")
         let model = AppModel()
         func wait(_ label: String, until ready: () -> Bool) async throws {
             let deadline = ContinuousClock.now + .seconds(10)
@@ -100,6 +115,45 @@ struct AgentSmoke {
         model.choose(local)
         model.newSession()
         print("PASS loopback inference 401, rejected credential removal and stale response isolation")
+        model.choose(other)
+        await model.refreshCapabilities()
+        guard model.submit("/plan plan check"), model.selected?.mode == .plan else {
+            throw Failure("Cannot start planning")
+        }
+        try await wait("clarification") { model.pendingQuestion != nil }
+        guard let question = model.pendingQuestion, question.options == ["One", "Two"],
+              model.selected?.runCheckpoint?.status == .waitingForInput,
+              !model.setMode(.agent) else { throw Failure("Unexpected input request or mode change") }
+        model.answerQuestion(UUID(), answer: "Stale")
+        guard model.pendingQuestion?.id == question.id else { throw Failure("Accepted a stale answer") }
+        model.answerQuestion(question.id, answer: "Two")
+        try await wait("plan blocked a mixed write batch") { !model.hasActiveRuns }
+        guard model.selected?.runCheckpoint?.pauseReason == .planRestriction, model.pendingApproval == nil,
+              model.selected?.messages.contains(where: { $0.toolName == "read_file" }) == false,
+              !FileManager.default.fileExists(atPath: output.path) else { throw Failure("Plan mode executed a forbidden batch") }
+        model.newSession()
+        guard model.submit("/plan skip question") else { throw Failure("Cannot ask to skip") }
+        try await wait("skip request") { model.pendingQuestion != nil }
+        guard let skipped = model.pendingQuestion else { throw Failure("Missing question") }
+        model.answerQuestion(skipped.id, answer: nil)
+        try await wait("skip pauses") { !model.hasActiveRuns }
+        guard model.selected?.runCheckpoint?.pauseReason == .questionSkipped else { throw Failure("Skip replayed") }
+        model.newSession()
+        guard model.submit("/agent stop question") else { throw Failure("Cannot ask to stop") }
+        try await wait("stop request") { model.pendingQuestion != nil }
+        model.stop()
+        guard model.pendingQuestion == nil, model.selected?.runCheckpoint?.status == .cancelled else {
+            throw Failure("Stopping left a question pending")
+        }
+        let before = model.selected?.messages.count
+        guard model.submit("/resume plan"), model.showQuickSwitcher, model.resumeQuery == "plan",
+              model.selected?.messages.count == before else { throw Failure("Resume polluted the transcript") }
+        model.showQuickSwitcher = false
+        model.resumeQuery = nil
+        model.choose(local)
+        await model.refreshCapabilities()
+        model.newSession()
+        print("PASS native schema scope, read-only planning, question answer/skip/stop, resume search")
         guard let emptyID = model.selectedID, await model.submitWithHooks("empty reply", sessionID: emptyID)
         else { throw Failure("Cannot submit empty response fixture") }
         try await wait("empty reply retry") { !model.isStreaming }

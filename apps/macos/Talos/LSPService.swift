@@ -136,7 +136,7 @@ actor LSPServer {
     private var nextID = 1
     private var pending: [Int: CheckedContinuation<Any, Error>] = [:]
     private var diagnosticsByURI: [String: [[String: Any]]] = [:]
-    private var waiters: [String: [CheckedContinuation<Void, Never>]] = [:]
+    private var waiters: [String: [UUID: CheckedContinuation<Void, Never>]] = [:]
     private var opened: Set<String> = []
     private var versions: [String: Int] = [:]
     private var closed = false
@@ -172,12 +172,14 @@ actor LSPServer {
             if chunk.isEmpty { handle.readabilityHandler = nil }
             else { Task { await self?.recordError(chunk) } }
         }
-        stdoutPipe.fileHandleForReading.readabilityHandler = { [weak self] handle in
-            let chunk = handle.availableData
-            if chunk.isEmpty { handle.readabilityHandler = nil }
-            Task {
-                if chunk.isEmpty { await self?.markClosed() }
-                else { await self?.receive(chunk) }
+        // A response may span reads. Keep a single ordered consumer instead of
+        // scheduling independent tasks that can deliver chunks out of order.
+        let output = stdoutPipe.fileHandleForReading
+        Task.detached(priority: .utility) { [weak self] in
+            while let self {
+                let chunk = output.availableData
+                if chunk.isEmpty { await self.markClosed(); return }
+                await self.receive(chunk)
             }
         }
         _ = try await request("initialize", [
@@ -204,7 +206,6 @@ actor LSPServer {
         notify("shutdown", NSNull())
         notify("exit", NSNull())
         markClosed()
-        stdoutPipe.fileHandleForReading.readabilityHandler = nil
         stderrPipe.fileHandleForReading.readabilityHandler = nil
         try? stdinPipe.fileHandleForWriting.close()
         DispatchQueue.global().asyncAfter(deadline: .now() + 2) { [process] in
@@ -215,7 +216,10 @@ actor LSPServer {
     func open(path: String) async throws {
         let url = URL(fileURLWithPath: path).resolvingSymlinksInPath().standardizedFileURL
         let uri = url.absoluteString
-        if opened.contains(uri) { return }
+        if opened.contains(uri) {
+            try refresh(path: path)
+            return
+        }
         guard let text = try? String(contentsOf: url, encoding: .utf8) else {
             throw LSPError.message("Could not read \(path) as UTF-8.")
         }
@@ -231,11 +235,11 @@ actor LSPServer {
         ])
     }
 
-    func refresh(path: String) {
+    func refresh(path: String) throws {
         let url = URL(fileURLWithPath: path).resolvingSymlinksInPath().standardizedFileURL
         let uri = url.absoluteString
-        guard opened.contains(uri),
-              let text = try? String(contentsOf: url, encoding: .utf8) else { return }
+        guard opened.contains(uri) else { return }
+        let text = try String(contentsOf: url, encoding: .utf8)
         let version = (versions[uri] ?? 1) + 1
         versions[uri] = version
         notify("textDocument/didChange", [
@@ -246,10 +250,9 @@ actor LSPServer {
 
     func diagnostics(path: String, timeout: Double) async throws -> [LSPDiagnostic] {
         let url = URL(fileURLWithPath: path).resolvingSymlinksInPath().standardizedFileURL
-        try await open(path: url.path)
         let uri = url.absoluteString
         diagnosticsByURI[uri] = nil
-        refresh(path: url.path)
+        try await open(path: url.path)
         await waitForDiagnostics(uri: uri, timeout: timeout)
         try Task.checkCancellation()
         guard let rows = diagnosticsByURI[uri] else {
@@ -287,7 +290,7 @@ actor LSPServer {
     func codeActions(path: String, line: Int, character: Int) async throws -> [[String: Any]] {
         let url = URL(fileURLWithPath: path).resolvingSymlinksInPath().standardizedFileURL
         try await open(path: url.path)
-        let start = ["line": max(line - 1, 0), "character": max(character - 1, 0)] as [String: Any]
+        let start = ["line": max(line, 1) - 1, "character": max(character, 1) - 1] as [String: Any]
         let range: [String: Any] = ["start": start, "end": start]
         let result = try await request("textDocument/codeAction", [
             "textDocument": ["uri": url.absoluteString],
@@ -303,20 +306,31 @@ actor LSPServer {
         if closed { throw LSPError.message("The language server for \(language.rawValue) is not running.") }
         let id = nextID
         nextID += 1
-        return try await withCheckedThrowingContinuation { continuation in
-            pending[id] = continuation
-            do {
-                try send(["jsonrpc": "2.0", "id": id, "method": method, "params": params])
-            } catch {
-                pending.removeValue(forKey: id)
-                continuation.resume(throwing: error)
-                return
-            }
-            Task { [weak self] in
-                try? await Task.sleep(nanoseconds: UInt64(timeout * 1_000_000_000))
-                await self?.expire(id: id, method: method)
-            }
+        try Task.checkCancellation()
+        let timer = Task { [weak self] in
+            do { try await Task.sleep(for: .seconds(timeout)) } catch { return }
+            await self?.expire(id: id, method: method)
         }
+        defer { timer.cancel() }
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                pending[id] = continuation
+                do {
+                    try send(["jsonrpc": "2.0", "id": id, "method": method, "params": params])
+                } catch {
+                    pending.removeValue(forKey: id)
+                    continuation.resume(throwing: error)
+                }
+            }
+        } onCancel: {
+            Task { await self.cancel(id: id) }
+        }
+    }
+
+    private func cancel(id: Int) {
+        guard let continuation = pending.removeValue(forKey: id) else { return }
+        continuation.resume(throwing: CancellationError())
+        notify("$/cancelRequest", ["id": id])
     }
 
     func notify(_ method: String, _ params: Any) {
@@ -338,15 +352,19 @@ actor LSPServer {
     private func receive(_ chunk: Data) {
         buffer.append(chunk)
         while true {
-            guard let headerEnd = buffer.range(of: Data("\r\n\r\n".utf8)) else { return }
+            guard let headerEnd = buffer.range(of: Data("\r\n\r\n".utf8)) else {
+                if buffer.count > 8_192 { shutdown() }
+                return
+            }
             let headerData = buffer[buffer.startIndex..<headerEnd.lowerBound]
             guard let header = String(data: headerData, encoding: .utf8),
                   let lengthLine = header.split(separator: "\r\n").first(where: {
                       $0.lowercased().hasPrefix("content-length:")
                   }),
-                  let length = Int(lengthLine.split(separator: ":")[1].trimmingCharacters(in: .whitespaces)) else {
-                buffer.removeSubrange(buffer.startIndex..<headerEnd.upperBound)
-                continue
+                  let length = Int(lengthLine.dropFirst("Content-Length:".count).trimmingCharacters(in: .whitespaces)),
+                  (1...16_777_216).contains(length) else {
+                shutdown()
+                return
             }
             let bodyStart = headerEnd.upperBound
             guard buffer.distance(from: bodyStart, to: buffer.endIndex) >= length else { return }
@@ -360,7 +378,7 @@ actor LSPServer {
     }
 
     private func handle(_ object: [String: Any]) {
-        if let id = object["id"] as? Int, let continuation = pending.removeValue(forKey: id) {
+        if object["method"] == nil, let id = object["id"] as? Int, let continuation = pending.removeValue(forKey: id) {
             if let error = object["error"] as? [String: Any] {
                 continuation.resume(throwing: LSPError.message(error["message"] as? String ?? "Language server error."))
             } else {
@@ -372,10 +390,10 @@ actor LSPServer {
         if method == "textDocument/publishDiagnostics",
            let params = object["params"] as? [String: Any],
            let uri = params["uri"] as? String {
-            diagnosticsByURI[uri] = params["diagnostics"] as? [[String: Any]] ?? []
-            for waiter in waiters.removeValue(forKey: uri) ?? [] {
-                waiter.resume()
-            }
+            if let version = params["version"] as? Int, version != versions[uri] { return }
+            guard let rows = params["diagnostics"] as? [[String: Any]] else { return }
+            diagnosticsByURI[uri] = rows
+            releaseWaiter(uri: uri)
         } else if method == "workspace/configuration" {
             if let id = object["id"] {
                 try? send(["jsonrpc": "2.0", "id": id, "result": [Any]()])
@@ -386,18 +404,28 @@ actor LSPServer {
     }
 
     private func waitForDiagnostics(uri: String, timeout: Double) async {
-        await withCheckedContinuation { continuation in
-            waiters[uri, default: []].append(continuation)
-            Task { [weak self] in
-                try? await Task.sleep(nanoseconds: UInt64(timeout * 1_000_000_000))
-                await self?.releaseWaiter(uri: uri)
+        guard !closed, diagnosticsByURI[uri] == nil else { return }
+        let id = UUID()
+        let timer = Task { [weak self] in
+            do { try await Task.sleep(for: .seconds(timeout)) } catch { return }
+            await self?.releaseWaiter(uri: uri, id: id)
+        }
+        defer { timer.cancel() }
+        await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                waiters[uri, default: [:]][id] = continuation
             }
+        } onCancel: {
+            Task { await self.releaseWaiter(uri: uri, id: id) }
         }
     }
 
-    private func releaseWaiter(uri: String) {
-        for waiter in waiters.removeValue(forKey: uri) ?? [] {
-            waiter.resume()
+    private func releaseWaiter(uri: String, id: UUID? = nil) {
+        if let id {
+            waiters[uri]?.removeValue(forKey: id)?.resume()
+            if waiters[uri]?.isEmpty == true { waiters[uri] = nil }
+        } else if let waiting = waiters.removeValue(forKey: uri) {
+            for waiter in waiting.values { waiter.resume() }
         }
     }
 
@@ -521,6 +549,7 @@ actor LSPManager {
         var results: [LSPDiagnostic] = []
         var failures: [String] = []
         for path in paths.prefix(limit) {
+            if Task.isCancelled { break }
             do {
                 results.append(contentsOf: try await diagnostics(path: path, timeout: timeout))
             } catch {
@@ -549,13 +578,14 @@ actor LSPManager {
                 index: index,
                 title: title,
                 kind: row["kind"] as? String,
-                hasEdit: row["edit"] != nil || (row["command"] as? [String: Any])?["arguments"] != nil
+                hasEdit: row["edit"] is [String: Any]
             )
         }
     }
 
     func applyCodeAction(
         path: String,
+        target: EditHistory.TextEdit,
         line: Int,
         character: Int,
         title: String
@@ -573,18 +603,19 @@ actor LSPManager {
         guard let edit = action["edit"] as? [String: Any] else {
             throw LSPError.message("The code action has no workspace edit; it may require an editor command.")
         }
-        let summary = try Self.applyWorkspaceEdit(edit)
+        let summary = try Self.applyWorkspaceEdit(edit, target: target)
         for file in summary.files {
             if let changedServer = try? await self.server(for: file) {
-                await changedServer.refresh(path: file)
+                try? await changedServer.refresh(path: file)
             }
         }
         return LSPApplyResult(title: title, changedFiles: summary.files, editCount: summary.edits)
     }
 
-    func format(path: String) async throws -> LSPApplyResult {
+    func format(path: String, target: EditHistory.TextEdit) async throws -> LSPApplyResult {
         let server = try await server(for: path)
         let url = URL(fileURLWithPath: path).resolvingSymlinksInPath().standardizedFileURL
+        try await server.open(path: path)
         let raw = try await server.request("textDocument/formatting", [
             "textDocument": ["uri": url.absoluteString],
             "options": ["tabSize": 4, "insertSpaces": true],
@@ -598,9 +629,9 @@ actor LSPManager {
         let workspaceEdit: [String: Any] = [
             "changes": [url.absoluteString: edits],
         ]
-        let summary = try Self.applyWorkspaceEdit(workspaceEdit)
+        let summary = try Self.applyWorkspaceEdit(workspaceEdit, target: target)
         for file in summary.files {
-            await server.refresh(path: file)
+            try? await server.refresh(path: file)
         }
         return LSPApplyResult(title: "Format", changedFiles: summary.files, editCount: summary.edits)
     }
@@ -615,11 +646,12 @@ actor LSPManager {
         var files: [String] = []
         let skipped = Set([".git", ".build", "node_modules", "DerivedData", ".swiftpm", "Pods", "vendor"])
         for case let url as URL in enumerator {
-            if url.pathComponents.contains(where: { skipped.contains($0) }) {
+            if skipped.contains(url.lastPathComponent) {
                 enumerator.skipDescendants()
                 continue
             }
-            guard extensions.contains(url.pathExtension.lowercased()) else { continue }
+            guard extensions.contains(url.pathExtension.lowercased()),
+                  (try? url.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true else { continue }
             files.append(url.resolvingSymlinksInPath().path)
             if files.count >= limit { break }
         }
@@ -660,11 +692,8 @@ actor LSPManager {
             executable: executable,
             arguments: Array(language.command.dropFirst())
         )
-        do {
-            try await server.start()
-        } catch {
-            throw error
-        }
+        do { try await server.start() }
+        catch { await server.shutdown(); throw error }
         servers[key] = server
         return server
     }
@@ -687,80 +716,67 @@ actor LSPManager {
         return file.deletingLastPathComponent()
     }
 
-    static func applyWorkspaceEdit(_ edit: [String: Any]) throws -> (files: [String], edits: Int) {
-        var byPath: [String: [[String: Any]]] = [:]
-        if let changes = edit["changes"] as? [String: [[String: Any]]] {
-            for (uri, edits) in changes {
-                guard let path = fileURL(uri) else { continue }
-                byPath[path, default: []].append(contentsOf: edits)
-            }
+    /// Only the selected file has been approved. Validate the complete response
+    /// before changing disk and resolve all UTF-16 positions against one snapshot.
+    static func applyWorkspaceEdit(_ edit: [String: Any], target: EditHistory.TextEdit) throws -> (files: [String], edits: Int) {
+        let file = target.root.appendingPathComponent(target.path)
+        let expected = WorkspacePath.canonical(file).path
+        let invalid = LSPError.message("The server returned an invalid edit or targeted a different file. No changes were made.")
+        var edits = [[String: Any]]()
+        func append(_ uri: String, _ items: [[String: Any]]) throws {
+            guard let url = URL(string: uri), url.isFileURL, (url.host ?? "").isEmpty,
+                  WorkspacePath.canonical(url).path == expected else { throw invalid }
+            edits.append(contentsOf: items)
         }
-        if let documentChanges = edit["documentChanges"] as? [[String: Any]] {
-            for change in documentChanges {
-                guard let textDocument = change["textDocument"] as? [String: Any],
-                      let uri = textDocument["uri"] as? String,
-                      let edits = change["edits"] as? [[String: Any]],
-                      let path = fileURL(uri) else { continue }
-                byPath[path, default: []].append(contentsOf: edits)
+        if let changes = edit["changes"] as? [String: [[String: Any]]], edit["documentChanges"] == nil {
+            for (uri, items) in changes { try append(uri, items) }
+        } else if let documents = edit["documentChanges"] as? [[String: Any]], edit["changes"] == nil {
+            for document in documents {
+                guard let descriptor = document["textDocument"] as? [String: Any],
+                      let uri = descriptor["uri"] as? String,
+                      let items = document["edits"] as? [[String: Any]] else { throw invalid }
+                try append(uri, items)
             }
-        }
-        var files: [String] = []
-        var count = 0
-        for (path, edits) in byPath {
-            guard let text = try? String(contentsOfFile: path, encoding: .utf8) else {
-                throw LSPError.message("Could not read \(path).")
-            }
-            let mutable = NSMutableString(string: text)
-            let sorted = edits.sorted(by: { startOffset($0, in: text) > startOffset($1, in: text) })
-            for edit in sorted {
-                guard let range = edit["range"] as? [String: Any],
-                      let start = range["start"] as? [String: Any],
-                      let end = range["end"] as? [String: Any],
-                      let startIndex = utf16Offset(in: text, line: start["line"] as? Int ?? 0, character: start["character"] as? Int ?? 0),
-                      let endIndex = utf16Offset(in: text, line: end["line"] as? Int ?? 0, character: end["character"] as? Int ?? 0),
-                      startIndex <= endIndex, endIndex <= mutable.length else { continue }
-                let replacement = edit["newText"] as? String ?? ""
-                mutable.replaceCharacters(
-                    in: NSRange(location: startIndex, length: endIndex - startIndex),
-                    with: replacement
-                )
-                count += 1
-            }
-            do {
-                try (mutable as String).write(toFile: path, atomically: true, encoding: .utf8)
-                files.append(path)
-            } catch {
-                throw LSPError.message("Could not write \(path): \(error.localizedDescription)")
-            }
-        }
-        return (files.sorted(), count)
-    }
+        } else { throw invalid }
 
-    private static func startOffset(_ edit: [String: Any], in text: String) -> Int {
-        guard let range = edit["range"] as? [String: Any],
-              let start = range["start"] as? [String: Any] else { return 0 }
-        return utf16Offset(in: text, line: start["line"] as? Int ?? 0, character: start["character"] as? Int ?? 0) ?? 0
-    }
-
-    static func utf16Offset(in text: String, line: Int, character: Int) -> Int? {
+        let text = String(decoding: target.bytes, as: UTF8.self)
         let units = Array(text.utf16)
-        guard line >= 0, character >= 0 else { return nil }
-        var currentLine = 0
-        var index = 0
-        while currentLine < line {
-            guard index < units.count else { return nil }
-            if units[index] == 10 { currentLine += 1 }
-            index += 1
+        var starts = [0]
+        for index in units.indices where units[index] == 10 || (units[index] == 13 && (index + 1 == units.count || units[index + 1] != 10)) {
+            starts.append(index + 1)
         }
-        let offset = index + character
-        return min(offset, units.count)
-    }
-
-    static func fileURL(_ uri: String) -> String? {
-        if let url = URL(string: uri), url.isFileURL {
-            return url.path
+        func offset(_ position: [String: Any]) throws -> Int {
+            guard let line = position["line"] as? Int, starts.indices.contains(line),
+                  let column = position["character"] as? Int, column >= 0 else { throw invalid }
+            let start = starts[line]
+            var end = line + 1 < starts.count ? starts[line + 1] - 1 : units.count
+            if end > start && units[end - 1] == 13 { end -= 1 }
+            guard column <= end - start else { throw invalid }
+            let index = start + column
+            if index < units.count && (0xDC00...0xDFFF).contains(units[index]) { throw invalid }
+            return index
         }
-        return nil
+        var changes: [(range: NSRange, replacement: String)] = []
+        for edit in edits {
+            guard let range = edit["range"] as? [String: Any],
+                  let start = range["start"] as? [String: Any],
+                  let end = range["end"] as? [String: Any],
+                  let replacement = edit["newText"] as? String else { throw invalid }
+            let lower = try offset(start), upper = try offset(end)
+            guard lower <= upper else { throw invalid }
+            changes.append((NSRange(location: lower, length: upper - lower), replacement))
+        }
+        let mutable = NSMutableString(string: text)
+        var boundary = mutable.length
+        for change in changes.sorted(by: { $0.range.location < $1.range.location }).reversed() {
+            guard NSMaxRange(change.range) <= boundary else { throw invalid }
+            mutable.replaceCharacters(in: change.range, with: change.replacement)
+            boundary = change.range.location
+        }
+        let data = Data((mutable as String).utf8)
+        if data == target.bytes { return ([], 0) }
+        try target.commit(data)
+        return ([file.path], changes.count)
     }
 }
 

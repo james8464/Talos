@@ -42,6 +42,12 @@ final class PluginAndMCPTests: XCTestCase {
         let store = PluginStore(baseDirectory: fixture.root.appendingPathComponent("app"), catalogFile: catalogFile, defaults: defaults)
         try await store.install(feature, catalog: "Fixture")
         XCTAssertEqual(store.installedPlugins.count, 2)
+        try fixture.write("sources/base/plugin.json", "{")
+        var broken = base
+        broken.version = "2.0.0"
+        do { try await store.update(broken, catalog: "Fixture"); XCTFail("Malformed update must fail") } catch {}
+        store.reload()
+        XCTAssertEqual(store.installedPlugin(id: base.id)?.version, "1.0.0")
         XCTAssertEqual(store.enabledMCPServers.first?.name, "Base/echo")
         let skills = SkillStore(directory: fixture.root.appendingPathComponent("empty-skills"), defaults: defaults)
         skills.reload(extraDirectories: store.enabledSkillDirectories)
@@ -86,6 +92,7 @@ final class PluginAndMCPTests: XCTestCase {
         }
         await store.loadRemoteCatalog(urlString: "https://fixture.invalid/catalog", publicKeyBase64: key.publicKey.rawRepresentation.base64EncodedString())
         XCTAssertTrue(store.remoteCatalogError?.contains("signature") == true)
+        XCTAssertFalse(store.catalogs.contains { $0.id == "signed" })
     }
 
     private func server(in fixture: TestWorkspace) throws -> MCPClient {
@@ -197,5 +204,194 @@ extension PluginAndMCPTests {
         let read = await runner.run(ToolCall(name: "read_skill", arguments: ["name": .string("check")]))
         XCTAssertEqual(read.status, .failed)
         XCTAssertFalse(read.output.contains("Private"))
+    }
+}
+
+extension PluginAndMCPTests {
+    func testDiscoveryPaginatesToolsResourcesAndTemplatesAndRejectsCursorLoops() async throws {
+        let session = MockHTTPProtocol.session()
+        defer { session.invalidateAndCancel() }
+        let client = MCPHTTPClient(config: MCPServerConfig(name: "paged"),
+                                   endpoint: URL(string: "https://fixture.invalid/mcp")!, session: session)
+        MockHTTPProtocol.registry.set { request in
+            let body = try MockHTTPProtocol.body(request)
+            let method = body["method"] as? String ?? ""
+            let key = ["tools/list": "tools", "resources/list": "resources",
+                       "resources/templates/list": "resourceTemplates"][method] ?? "unexpected"
+            let cursor = (body["params"] as? [String: Any])?["cursor"] as? String
+            if let cursor { XCTAssertEqual(cursor, "opaque +/=") }
+            let name = cursor == nil ? "first" : "second"
+            var result: [String: Any] = [key: [["name": name, "uri": name, "uriTemplate": name]]]
+            if cursor == nil { result["nextCursor"] = "opaque +/=" }
+            return try MockHTTPResponse(200, ["jsonrpc": "2.0", "id": body["id"]!, "result": result])
+        }
+        let tools = try await client.listTools()
+        let resources = try await client.listResources()
+        let templates = try await client.listResourceTemplates()
+        XCTAssertEqual(tools.map(\.name), ["first", "second"])
+        XCTAssertEqual(resources.map(\.uri), ["first", "second"])
+        XCTAssertEqual(templates.map(\.uriTemplate), ["first", "second"])
+        MockHTTPProtocol.registry.set { request in
+            let body = try MockHTTPProtocol.body(request)
+            let result: [String: Any] = ["tools": [], "nextCursor": "repeat"]
+            return try MockHTTPResponse(200, ["jsonrpc": "2.0", "id": body["id"]!, "result": result])
+        }
+        do { _ = try await client.listTools(); XCTFail("Repeated cursor must fail") }
+        catch { XCTAssertTrue(error.localizedDescription.contains("repeated")) }
+    }
+
+    func testHTTPNegotiatesVersionValidatesReplyAndReturnsStructuredContent() async throws {
+        let session = MockHTTPProtocol.session()
+        defer { session.invalidateAndCancel() }
+        let client = MCPHTTPClient(config: MCPServerConfig(name: "fixture"),
+                                   endpoint: URL(string: "https://fixture.invalid/mcp")!, session: session)
+        MockHTTPProtocol.registry.set { request in
+            let body = try MockHTTPProtocol.body(request)
+            if body["method"] as? String == "initialize" {
+                return try MockHTTPResponse(200, ["id": body["id"]!, "result": ["protocolVersion": "2025-06-18"]])
+            }
+            XCTAssertEqual(request.value(forHTTPHeaderField: "MCP-Protocol-Version"), "2025-06-18")
+            if body["method"] as? String == "notifications/initialized" { return try MockHTTPResponse(202, [:]) }
+            let name = (body["params"] as? [String: Any])?["name"] as? String
+            if name == "rejected" {
+                return try MockHTTPResponse(200, ["id": body["id"]!, "error": ["message": "fixture rejected"]])
+            }
+            let result = ["structuredContent": ["answer": 42]]
+            return try MockHTTPResponse(200, ["id": name == "wrong" ? -1 : body["id"]!, "result": result])
+        }
+        try await client.start()
+        let result = try await client.callTool(name: "structured", arguments: [:])
+        XCTAssertEqual(result, #"{"answer":42}"#)
+        do { _ = try await client.callTool(name: "wrong", arguments: [:]); XCTFail("Wrong ID must fail") }
+        catch { XCTAssertTrue(error.localizedDescription.contains("matching")) }
+        do { _ = try await client.callTool(name: "rejected", arguments: [:]); XCTFail("RPC error must fail") }
+        catch { XCTAssertEqual(error.localizedDescription, "fixture rejected") }
+    }
+
+    func testStdioServerRequestStringIDsAndResourceOwnership() async throws {
+        let fixture = try TestWorkspace()
+        defer { fixture.remove() }
+        try fixture.write("stdio.py", #"""
+import json, sys
+for line in sys.stdin:
+    request=json.loads(line)
+    if 'id' not in request: continue
+    method=request['method']
+    if method=='initialize':
+        print(json.dumps({'jsonrpc':'2.0','method':'ping','id':'server-request'}),flush=True)
+        reply=json.loads(sys.stdin.readline())
+        assert reply['id']=='server-request' and reply['result']=={}
+        result={'protocolVersion':'2025-11-25','capabilities':{'resources':{}}}
+    elif method=='resources/list': result={'resources':[{'uri':'fixture://shared'}]}
+    elif method=='resources/read': result={'contents':[{'uri':'fixture://shared','text':sys.argv[1]}]}
+    elif method=='tools/list': result={'tools':[]}
+    else: result={'resourceTemplates':[]}
+    print(json.dumps({'jsonrpc':'2.0','id':request['id'],'result':result}),flush=True)
+"""#)
+        let configs = ["one", "two"].map { MCPServerConfig(name: $0, command: "/usr/bin/python3",
+                                                            args: [fixture.root.appendingPathComponent("stdio.py").path, $0]) }
+        let manager = MCPManager()
+        let discovery = await manager.connect(configs)
+        XCTAssertTrue(discovery.errors.isEmpty, discovery.errors.joined(separator: ", "))
+        XCTAssertEqual(discovery.resources.count, 2)
+        let ambiguous = await manager.readResource(uri: "fixture://shared")
+        XCTAssertThrowsError(try ambiguous.get())
+        let chosen = await manager.readResource(uri: "fixture://shared", serverID: configs[1].id)
+        XCTAssertEqual(try chosen.get().text, "two")
+        await manager.stopAll()
+    }
+
+    func testElicitationDefaultsAndNumericValidity() throws {
+        let properties: [String: Any] = ["size": ["type": "number"],
+                                         "enabled": ["type": "boolean", "default": true],
+                                         "mode": ["type": "string", "enum": ["one", "two"]]]
+        let schema: [String: Any] = ["properties": properties, "required": ["size"]]
+        let request = try XCTUnwrap(MCPElicitationRequest.make(serverName: "fixture", params: ["requestedSchema": schema]))
+        let fields = Dictionary(uniqueKeysWithValues: request.fields.map { ($0.name, $0) })
+        XCTAssertEqual(fields["enabled"]?.initialValue, "true")
+        XCTAssertEqual(fields["mode"]?.initialValue, "one")
+        let size = try XCTUnwrap(fields["size"])
+        XCTAssertTrue(size.accepts("3.5"))
+        for invalid in ["", "NaN", "infinity", "xyz"] { XCTAssertFalse(size.accepts(invalid)) }
+    }
+
+    func testRemoteFramingHandlesFragmentsAndRejectsInvalidLengths() {
+        let prefix = "POST /api/send HTTP/1.1\r\nContent-Length: "
+        let header = prefix + "3"
+        XCTAssertEqual(RemoteServer.parse(Data((header + "\r\n\r\nhi").utf8)), .incomplete)
+        XCTAssertEqual(RemoteServer.parse(Data((header + "\r\n\r\nhi!").utf8)), .request(header, Data("hi!".utf8)))
+        for value in ["-4", "3\r\nContent-Length: 3", "abc", "2000000", "2\r\nTransfer-Encoding: chunked"] {
+            XCTAssertEqual(RemoteServer.parse(Data((prefix + value + "\r\n\r\n").utf8)), .invalid)
+        }
+        XCTAssertEqual(RemoteServer.parse(Data(repeating: 65, count: 16_385)), .invalid)
+    }
+
+    func testHookPumpsAllPipesAndKeepsJSONDecisionSeparateFromDiagnostics() async throws {
+        let fixture = try TestWorkspace()
+        defer { fixture.remove() }
+        let command = #"""
+/usr/bin/python3 -c 'import json, sys
+sys.stderr.write("warning"*40000)
+sys.stderr.flush()
+payload = json.load(sys.stdin)
+print(json.dumps({"decision": "block", "reason": str(len(payload["tool_arguments"]["content"]))}))'
+"""#
+        let hook = HookDefinition(name: "guard", event: .preToolUse, command: command, timeout: 6)
+        let tool = ToolCall(name: "write_file", arguments: ["content": .string(String(repeating: "x", count: 300_000))])
+        let result = await HookRunner.run(hook, event: hook.event, workspace: fixture.root, sessionID: UUID(), tool: tool)
+        XCTAssertFalse(result.timedOut)
+        XCTAssertTrue(result.blocked)
+        XCTAssertEqual(result.reason, "300000")
+        XCTAssertLessThan(result.output.count, 8_100)
+    }
+
+    func testHookTimeoutAndCancellationInterruptUnconsumedInput() async throws {
+        let fixture = try TestWorkspace()
+        defer { fixture.remove() }
+        let hook = HookDefinition(name: "wait", event: .preToolUse, command: "exec /bin/sleep 10", timeout: 1)
+        let call = ToolCall(name: "write_file", arguments: ["content": .string(String(repeating: "x", count: 300_000))])
+        let result = await HookRunner.run(hook, event: hook.event, workspace: fixture.root, sessionID: UUID(), tool: call)
+        XCTAssertTrue(result.timedOut)
+        XCTAssertTrue(result.blocked)
+        let task = Task { await HookRunner.run(hook, event: hook.event, workspace: fixture.root, sessionID: UUID(), tool: call) }
+        try await Task.sleep(for: .milliseconds(80))
+        task.cancel()
+        let cancelled = await task.value
+        XCTAssertFalse(cancelled.timedOut)
+        XCTAssertTrue(cancelled.blocked)
+    }
+}
+
+extension PluginAndMCPTests {
+    func testDocumentCreationPreservesExistingFilesAndNestedExtensions() throws {
+        let fixture = try TestWorkspace()
+        defer { fixture.remove() }
+        let file = try DocumentWriter.create(name: "folder.v1/notes", format: "md", content: "original", in: fixture.root)
+        XCTAssertEqual(file.lastPathComponent, "notes.md")
+        XCTAssertThrowsError(try DocumentWriter.create(name: "folder.v1/notes.md", format: "md", content: "new", in: fixture.root))
+        XCTAssertEqual(try String(contentsOf: file, encoding: .utf8), "original")
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: file.deletingLastPathComponent().path), ["notes.md"])
+    }
+}
+
+extension PluginAndMCPTests {
+    func testCDPTargetRequiresAPageAndUnambiguousExpectedURL() throws {
+        let url = URL(string: "ws://127.0.0.1:9222/devtools/page/fixture")!
+        let worker = CDPTarget(id: "worker", title: "", url: "https://fixture.invalid/a", type: "worker", webSocketURL: url)
+        let a = CDPTarget(id: "a", title: "", url: "https://fixture.invalid/a", type: "page", webSocketURL: url)
+        let b = CDPTarget(id: "b", title: "", url: "https://fixture.invalid/a?draft=1", type: "page", webSocketURL: url)
+        XCTAssertThrowsError(try CDPController.pageTarget(in: [worker], expectedURL: nil))
+        XCTAssertEqual(try CDPController.pageTarget(in: [worker, a, b], expectedURL: nil).id, a.id)
+        XCTAssertEqual(try CDPController.pageTarget(in: [worker, a, b], expectedURL: b.url).id, b.id)
+        XCTAssertThrowsError(try CDPController.pageTarget(in: [worker, b], expectedURL: a.url))
+        XCTAssertThrowsError(try CDPController.pageTarget(in: [a, a], expectedURL: a.url))
+    }
+
+    func testCDPDoesNotExposeSensitiveInputLabels() {
+        let rows = ["password", "PASSWORD", "hidden", "text"].map {
+            ["tag": "input", "type": $0, "text": "fixture"]
+        }
+        let page = CDPClient.decodeSnapshot(["elements": rows])
+        XCTAssertEqual(page.elements.map(\.text), ["", "", "", "fixture"])
     }
 }

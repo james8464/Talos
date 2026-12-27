@@ -5,10 +5,14 @@ import TalosToolParser
 /// A recovery marker, never an instruction to replay a side effect.
 struct RunCheckpoint: Codable, Equatable {
     enum PauseReason: String, Codable {
+        case planRestriction, questionSkipped, hookBlocked
         case unchangedReads, destinationChanged, goalUnverified, goalRoundLimit, toolStepLimit, repeatedFailure, approvalDenied, unverifiedAction, missingFileAction
 
         var message: String {
             switch self {
+            case .planRestriction: return String(localized: "Plan mode blocked an action. Switch to Agent to make changes.")
+            case .questionSkipped: return String(localized: "Question skipped. Send more details when you’re ready.")
+            case .hookBlocked: return String(localized: "A hook stopped the run after the last action.")
             case .unchangedReads: return String(localized: "The same checks returned unchanged results three times. Review the plan before continuing.")
             case .destinationChanged: return String(localized: "The project folder or provider address changed. Review the destination before continuing.")
             case .missingFileAction: return String(localized: "The local model didn’t run a file tool. Try another model and continue.")
@@ -23,10 +27,11 @@ struct RunCheckpoint: Codable, Equatable {
     }
 
     enum Status: String, Codable {
-        case running, waitingForApproval, executingTool, interrupted, paused, completed, failed, cancelled
+        case running, waitingForApproval, waitingForInput, executingTool, interrupted, paused, completed, failed, cancelled
         var title: String {
             switch self {
             case .running: return String(localized: "Running")
+            case .waitingForInput: return String(localized: "Waiting for your answer")
             case .waitingForApproval: return String(localized: "Waiting for approval")
             case .executingTool: return String(localized: "Using a tool")
             case .interrupted: return String(localized: "Interrupted")
@@ -37,7 +42,7 @@ struct RunCheckpoint: Codable, Equatable {
             }
         }
         var canContinue: Bool { self == .interrupted || self == .paused || self == .failed || self == .cancelled }
-        var isActive: Bool { self == .running || self == .waitingForApproval || self == .executingTool }
+        var isActive: Bool { self == .running || self == .waitingForInput || self == .waitingForApproval || self == .executingTool }
     }
     var id = UUID()
     var status: Status = .running
@@ -157,7 +162,7 @@ struct RunEvidence: Codable, Equatable {
         case workspace, command, desktop, browser, browserCDP
     }
 
-    static let bookkeeping: Set<String> = ["discover_tools", "tool_batch", "verification", "update_plan", "remember", "update_goal"]
+    static let bookkeeping: Set<String> = ["ask_user", "discover_tools", "tool_batch", "verification", "update_plan", "remember", "update_goal"]
     private(set) var pending = Set<Check>()
     private var changedFiles = Set<Data>()
     private var needsWorkspaceTest = false
