@@ -18,7 +18,7 @@ struct ProviderEditor: View {
             HStack(spacing: 10) {
                 Image(systemName: provider.symbol)
                     .font(.title2)
-                    .foregroundStyle(Brand.bronze)
+                    .foregroundStyle(Color.accentColor)
                 VStack(alignment: .leading, spacing: 2) {
                     Text(provider.title)
                         .font(.title3.weight(.semibold))
@@ -41,7 +41,7 @@ struct ProviderEditor: View {
                             .textFieldStyle(.roundedBorder)
                             .accessibilityLabel("Server")
                         HStack {
-                            Text("\(model.localModels.count) models available")
+                            Text("\(model.localModels.count, specifier: "%lld") models available")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                             Spacer()
@@ -74,26 +74,42 @@ struct ProviderEditor: View {
                     }
                 } else {
                     Section("Credential") {
+                        if provider == .openCode && settings.openCodeRejected {
+                            Label(OpenCodeAuth.rejectedKeyMessage, systemImage: "exclamationmark.triangle")
+                                .font(.callout)
+                                .foregroundStyle(.orange)
+                        }
                         HStack(spacing: 8) {
                             SecureField("API key", text: $key)
                                 .textFieldStyle(.roundedBorder)
                                 .accessibilityLabel("API key")
-                            Button(settings.savedKeys.contains(provider) ? "Replace" : "Save") {
-                                saveKey()
+                            Button(LocalizedStringKey(settings.savedKeys.contains(provider) ? "Replace" : "Save")) {
+                                Task { await saveKey() }
                             }
-                            .disabled(key.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                            .disabled(busy || key.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                             if settings.savedKeys.contains(provider) {
                                 Button("Remove", role: .destructive) {
-                                    settings.clearKey(for: provider)
-                                    notice = "\(provider.title) key removed."
-                                    Task { await model.refreshChoices() }
+                                    Task { await removeKey() }
                                 }
+                                .disabled(busy)
                             }
                         }
+                        if settings.key(for: provider) == nil {
+                            Button("Load saved key") { Task { await loadSavedKey() } }
+                                .disabled(busy || settings.isLoadingKeys)
+                        }
                         if provider == .openCode {
-                            HStack {
-                                Button("Import from OpenCode") { importOpenCode() }
-                                Text("Reads your local OpenCode login.")
+                            if settings.usingOpenCodeLogin {
+                                Button("Disconnect OpenCode") {
+                                    settings.useOpenCodeLogin(nil)
+                                    notice = nil
+                                    Task { await model.refreshChoices() }
+                                }
+                                .disabled(busy)
+                            } else {
+                                Button("Use OpenCode login") { Task { await importOpenCode() } }
+                                    .disabled(busy || settings.isLoadingKeys)
+                                Text("Uses your local OpenCode login for this session without saving another key.")
                                     .font(.caption)
                                     .foregroundStyle(.secondary)
                             }
@@ -119,7 +135,7 @@ struct ProviderEditor: View {
                             }
                         HStack {
                             Button("Discover Models") { Task { await discover() } }
-                                .disabled(!settings.savedKeys.contains(provider) || busy)
+                                .disabled(settings.key(for: provider) == nil || busy)
                             if busy {
                                 ProgressView().controlSize(.small)
                             }
@@ -127,7 +143,7 @@ struct ProviderEditor: View {
                         }
                     }
 
-                    if !found.isEmpty {
+                    if !found.isEmpty && !(provider == .openCode && settings.openCodeRejected) {
                         Section("Found models") {
                             ForEach(found, id: \.self) { id in
                                 Button {
@@ -135,7 +151,7 @@ struct ProviderEditor: View {
                                     if model.choice.provider == provider {
                                         model.choose(ModelChoice(provider: provider, id: id))
                                     }
-                                    notice = "Using \(id)"
+                                    notice = String(localized: "Using \(id)")
                                     Task { await model.refreshChoices() }
                                 } label: {
                                     HStack {
@@ -154,7 +170,7 @@ struct ProviderEditor: View {
                     }
                 }
 
-                if let notice {
+                if let notice, !(provider == .openCode && settings.openCodeRejected) {
                     Section {
                         Text(notice)
                             .font(.caption)
@@ -177,10 +193,7 @@ struct ProviderEditor: View {
         if provider == .local {
             return model.localModels.isEmpty ? "Server offline" : "\(model.localModels.count) models"
         }
-        if settings.savedKeys.contains(provider) {
-            return "Key saved · \(settings.model(for: provider))"
-        }
-        return "Key missing"
+        return settings.credentialStatus(for: provider)
     }
 
     private var baseBinding: Binding<String> {
@@ -205,33 +218,77 @@ struct ProviderEditor: View {
         )
     }
 
-    private func saveKey() {
+    private func saveKey() async {
+        guard !busy else { return }
+        busy = true
+        defer { busy = false }
         do {
-            try settings.saveKey(key, for: provider)
+            try await settings.saveKey(key, for: provider)
             key = ""
-            notice = "\(provider.title) key saved in Keychain."
+            notice = String(localized: "\(provider.title) key saved in Keychain.")
             Task { await model.refreshChoices() }
         } catch {
-            notice = "Could not save the \(provider.title) key."
+            notice = String(localized: "Could not save the \(provider.title) key.")
         }
     }
 
-    private func importOpenCode() {
+    private func loadSavedKey() async {
+        guard !busy else { return }
+        busy = true
+        defer { busy = false }
         do {
-            let imported = try OpenCodeAuth.readKey()
-            try settings.saveKey(imported, for: .openCode)
-            notice = "OpenCode key imported into Keychain."
-            model.choose(ModelChoice(provider: .openCode, id: settings.openCodeModel))
-            Task { await model.refreshChoices() }
+            try await settings.loadSavedKey(for: provider)
+            guard settings.key(for: provider) != nil else {
+                notice = String(localized: "No saved key found for this provider.")
+                return
+            }
+            notice = nil
+            await selectAvailableModel()
+        } catch {
+            notice = String(localized: "Keychain unavailable")
+        }
+    }
+
+    private func selectAvailableModel() async {
+        let previous = model.choice
+        let target = ModelChoice(provider: provider, id: settings.model(for: provider))
+        await model.refreshChoices()
+        guard model.choice == previous, model.choices.contains(target),
+              settings.key(for: provider) != nil else { return }
+        model.choose(target)
+    }
+
+    private func importOpenCode() async {
+        guard !busy else { return }
+        busy = true
+        defer { busy = false }
+        do {
+            let imported = try await Task.detached { try OpenCodeAuth.readKey() }.value
+            settings.useOpenCodeLogin(imported)
+            notice = nil
+            await selectAvailableModel()
         } catch {
             notice = error.localizedDescription
+        }
+    }
+
+    private func removeKey() async {
+        guard !busy else { return }
+        busy = true
+        defer { busy = false }
+        do {
+            try await settings.clearKey(for: provider)
+            notice = String(localized: "\(provider.title) key removed.")
+            await model.refreshChoices()
+        } catch {
+            notice = String(localized: "Could not remove the \(provider.title) key.")
         }
     }
 
     @MainActor
     private func discover() async {
         guard let key = settings.key(for: provider) else {
-            notice = "Add an API key first."
+            notice = String(localized: "Add an API key first.")
             return
         }
         busy = true
@@ -252,8 +309,12 @@ struct ProviderEditor: View {
             case .local:
                 return
             }
+            guard settings.key(for: provider) == key else { return }
             found = ids.sorted()
             notice = String(localized: "\(ids.count) models found")
+        } catch OpenCodeAuthError.rejectedKey {
+            model.rejectOpenCodeKey(key)
+            found = []
         } catch {
             notice = error.localizedDescription
         }

@@ -56,10 +56,21 @@ struct GitWorktreeInfo: Identifiable, Hashable, Sendable {
 }
 
 enum GitService {
+    static func originRemote(in root: URL) async -> String? {
+        let result = await run(["remote", "get-url", "origin"], in: root)
+        return result.code == 0 ? result.text.trimmingCharacters(in: .whitespacesAndNewlines) : nil
+    }
+
+    static func headRevision(in root: URL) async -> String? {
+        let result = await run(["rev-parse", "--verify", "HEAD^{commit}"], in: root)
+        return result.code == 0 ? result.text.trimmingCharacters(in: .whitespacesAndNewlines) : nil
+    }
+
     static func createWorktree(
         in root: URL,
         name: String,
-        branchPrefix: String
+        branchPrefix: String,
+        baseRevision: String? = nil
     ) async -> Result<GitWorktree, Error> {
         let status = await status(in: root)
         guard status.isRepository else {
@@ -79,9 +90,14 @@ enum GitService {
             suffix += 1
         }
 
-        let result = await run([
-            "worktree", "add", "-b", branch, path.path,
-        ], in: root)
+        var arguments = ["worktree", "add", "-b", branch, path.path]
+        if let baseRevision {
+            guard baseRevision.range(of: "^(?:[0-9a-f]{40}|[0-9a-f]{64})$", options: .regularExpression) != nil else {
+                return .failure(GitError.message("The worktree base must be a commit hash."))
+            }
+            arguments.append(baseRevision)
+        }
+        let result = await run(arguments, in: root)
         guard result.code == 0 else {
             return .failure(GitError.message(result.text.isEmpty ? "git worktree add failed." : result.text))
         }

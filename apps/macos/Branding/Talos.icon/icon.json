@@ -1,0 +1,37 @@
+{
+  "fill": {
+    "automatic-gradient": "extended-srgb:1.00000,1.00000,1.00000,1.00000"
+  },
+  "groups": [
+    {
+      "layers": [
+        {
+          "image-name": "Prompt.svg",
+          "name": "Prompt"
+        },
+        {
+          "image-name": "Window.svg",
+          "name": "Window"
+        },
+        {
+          "image-name": "Backplate.svg",
+          "name": "Backplate"
+        }
+      ],
+      "name": "Command window",
+      "shadow": {
+        "kind": "neutral",
+        "opacity": 0.1
+      },
+      "translucency": {
+        "enabled": true,
+        "value": 0.42
+      }
+    }
+  ],
+  "supported-platforms": {
+    "squares": [
+      "macOS"
+    ]
+  }
+}

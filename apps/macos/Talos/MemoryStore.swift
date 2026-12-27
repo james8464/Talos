@@ -107,17 +107,21 @@ final class MemoryStore: ObservableObject {
     }
 
     func update(_ item: MemoryItem) {
-        guard let index = items.firstIndex(where: { $0.id == item.id }) else { return }
+        guard items.contains(where: { $0.id == item.id }) else { return }
+        saveDraft(item)
+    }
+
+    @discardableResult
+    func saveDraft(_ item: MemoryItem) -> Bool {
         var updated = item
         updated.text = updated.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !updated.text.isEmpty else { return false }
         updated.updatedAt = Date()
-        if updated.kind == .memory {
-            updated.goalStatus = nil
-        } else if updated.goalStatus == nil {
-            updated.goalStatus = .active
-        }
-        items[index] = updated
+        updated.goalStatus = updated.kind == .memory ? nil : (updated.goalStatus ?? .active)
+        if let index = items.firstIndex(where: { $0.id == updated.id }) { items[index] = updated }
+        else { items.append(updated) }
         save()
+        return true
     }
 
     func setEnabled(_ item: MemoryItem, _ enabled: Bool) {
@@ -160,6 +164,11 @@ final class MemoryStore: ObservableObject {
 
     private func save() {
         guard let data = try? JSONEncoder().encode(items) else { return }
-        try? data.write(to: fileURL, options: .atomic)
+        do {
+            try FileManager.default.createDirectory(at: fileURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try data.write(to: fileURL, options: .atomic)
+        } catch {
+            // Keep in-memory context available if persistence is unavailable.
+        }
     }
 }

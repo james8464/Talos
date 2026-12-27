@@ -12,7 +12,7 @@ struct Query {
 }
 
 let queries: [Query] = [
-    Query(text: "where are tool approvals resolved", expected: ["apps/macos/Talos/AppServer.swift", "apps/macos/Talos/AppModel.swift", "apps/macos/CLI/TalosCLI.swift"]),
+    Query(text: "where are tool approvals resolved", expected: ["apps/macos/Talos/AppModel.swift"]),
     Query(text: "persist sessions to disk", expected: ["apps/macos/Talos/SessionPersistence.swift"]),
     Query(text: "MCP OAuth discovery and PKCE", expected: ["apps/macos/Talos/MCP.swift"]),
     Query(text: "discover local Ollama models", expected: ["apps/macos/Talos/OllamaClient.swift", "apps/macos/Talos/AppModel.swift"]),
@@ -27,15 +27,23 @@ let queries: [Query] = [
     Query(text: "merge a worktree branch", expected: ["apps/macos/Talos/Git.swift", "apps/macos/Talos/AppModel.swift", "apps/macos/Talos/WorktreePanel.swift"]),
     Query(text: "menu bar status panel", expected: ["apps/macos/Talos/MenuBarController.swift"]),
     Query(text: "dictation using speech recognition", expected: ["apps/macos/Talos/DictationController.swift"]),
-    Query(text: "remote daemon HTTP API", expected: ["apps/macos/RemoteDaemon/RemoteDaemon.swift"]),
+    Query(text: "phone remote control HTTP request and token authentication", expected: ["apps/macos/Talos/RemoteServer.swift"]),
     Query(text: "verify plugin signatures", expected: ["apps/macos/Talos/Plugins.swift"]),
-    Query(text: "queue cloud tasks in a worktree", expected: ["apps/macos/Talos/CloudTasks.swift", "apps/macos/Talos/AppModel.swift"]),
+    Query(text: "git worktree creation and branch management", expected: ["apps/macos/Talos/Git.swift", "apps/macos/Talos/WorktreePanel.swift", "apps/macos/Talos/AppModel.swift"]),
     Query(text: "fork or edit a message branch", expected: ["apps/macos/Talos/ConversationBranching.swift", "apps/macos/Talos/AppModel.swift"]),
-    Query(text: "JSON-RPC dispatch for the app server", expected: ["apps/macos/Talos/AppServer.swift"]),
+    Query(text: "compute the drag trajectory between two Quartz screen points", expected: ["apps/macos/Talos/ComputerGeometry.swift", "apps/macos/Talos/Tools.swift"]),
 ]
 
 let workspacePath = CommandLine.arguments.count > 1 ? CommandLine.arguments[1] : "."
 let workspace = URL(fileURLWithPath: workspacePath, isDirectory: true).standardizedFileURL
+let missingFixtures = Set(queries.flatMap(\.expected)).filter { path in
+    !FileManager.default.fileExists(atPath: workspace.appendingPathComponent(path).path)
+}
+guard missingFixtures.isEmpty else {
+    for path in missingFixtures.sorted() { print("MISSING EVALUATION FILE: \(path)") }
+    exit(2)
+}
+
 var top1 = 0
 var top3 = 0
 var reciprocalRank = 0.0

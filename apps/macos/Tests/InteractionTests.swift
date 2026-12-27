@@ -48,4 +48,29 @@ final class InteractionTests: XCTestCase {
         XCTAssertEqual(drafts[a]?.attachments.first?.lastPathComponent, "a.swift")
         XCTAssertTrue(drafts[b]?.attachments.isEmpty == true)
     }
+    func testContextCountIsReusedDuringUnrelatedUIUpdates() {
+        var cache = ContextTokenCache()
+        var calculations = 0
+        for _ in 0..<5 {
+            let count = cache.count(model: "provider/model", texts: ["System", "Question"], hasAttachments: false) {
+                calculations += 1
+                return 42
+            }
+            XCTAssertEqual(count, 42)
+        }
+        XCTAssertEqual(calculations, 1)
+    }
+
+    func testContextCountRefreshesForStreamingModelAndAttachmentChanges() {
+        var cache = ContextTokenCache()
+        var calculations = 0
+        func calculate() -> Int { calculations += 1; return calculations }
+        XCTAssertEqual(cache.count(model: "a", texts: ["Hel"], hasAttachments: false, calculate: calculate), 1)
+        XCTAssertEqual(cache.count(model: "a", texts: ["Hello"], hasAttachments: false, calculate: calculate), 2)
+        XCTAssertEqual(cache.count(model: "b", texts: ["Hello"], hasAttachments: false, calculate: calculate), 3)
+        XCTAssertEqual(cache.count(model: "b", texts: ["Hello"], hasAttachments: true, calculate: calculate), 4)
+        // Removing an attachment must restore the text tokenizer, too.
+        XCTAssertEqual(cache.count(model: "b", texts: ["Hello"], hasAttachments: false, calculate: calculate), 5)
+    }
+
 }

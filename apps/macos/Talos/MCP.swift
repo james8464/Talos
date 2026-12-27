@@ -1,17 +1,8 @@
 import Foundation
+import Darwin
 import AppKit
 import CryptoKit
 import Network
-
-struct MCPServerConfig: Identifiable, Codable, Equatable, Sendable {
-    var id = UUID()
-    var name: String
-    var command: String = ""
-    var args: [String] = []
-    var env: [String: String] = [:]
-    var url: String? = nil
-    var enabled = true
-}
 
 struct MCPTool: Identifiable, Hashable, Sendable {
     let serverID: UUID
@@ -442,8 +433,11 @@ actor MCPOAuthClient {
         if let browser {
             callbackURL = await browser(authorizationURL)
         } else {
-            await MainActor.run {
+            let opened = await MainActor.run {
                 NSWorkspace.shared.open(authorizationURL)
+            }
+            guard opened else {
+                throw MCPError.message("Could not open the authorization URL.")
             }
             callbackURL = try await callback.waitForCallback()
         }
@@ -815,6 +809,7 @@ actor MCPClient {
     private var process: Process?
     private var input: FileHandle?
     private var output: FileHandle?
+    private var errorOutput: FileHandle?
     private var reader: Task<Void, Never>?
     private var pending: [Int: CheckedContinuation<[String: Any], Error>] = [:]
     private var nextID = 1
@@ -843,6 +838,7 @@ actor MCPClient {
         let inputPipe = Pipe()
         let outputPipe = Pipe()
         let errorPipe = Pipe()
+        _ = fcntl(inputPipe.fileHandleForWriting.fileDescriptor, F_SETNOSIGPIPE, 1)
         process.standardInput = inputPipe
         process.standardOutput = outputPipe
         process.standardError = errorPipe
@@ -855,6 +851,11 @@ actor MCPClient {
         self.process = process
         self.input = inputPipe.fileHandleForWriting
         self.output = outputPipe.fileHandleForReading
+        self.errorOutput = errorPipe.fileHandleForReading
+        errorPipe.fileHandleForReading.readabilityHandler = { handle in
+            // A chatty server must not deadlock when its stderr pipe fills.
+            if handle.availableData.isEmpty { handle.readabilityHandler = nil }
+        }
         reader = Task { [weak self] in
             await self?.readLoop()
         }
@@ -962,6 +963,9 @@ actor MCPClient {
         process = nil
         input = nil
         output = nil
+        errorOutput?.readabilityHandler = nil
+        try? errorOutput?.close()
+        errorOutput = nil
         failPending(MCPError.message("MCP server \(config.name) stopped."))
     }
 
@@ -987,20 +991,32 @@ actor MCPClient {
             "method": method,
             "params": params ?? [:],
         ]
-        return try await withCheckedThrowingContinuation { continuation in
-            pending[id] = continuation
-            do {
-                try send(message)
-            } catch {
-                pending.removeValue(forKey: id)
-                continuation.resume(throwing: error)
-                return
+        return try await withTaskCancellationHandler {
+            try Task.checkCancellation()
+            return try await withCheckedThrowingContinuation { continuation in
+                pending[id] = continuation
+                do {
+                    try send(message)
+                } catch {
+                    pending.removeValue(forKey: id)
+                    continuation.resume(throwing: error)
+                    return
+                }
+                Task { [weak self] in
+                    try? await Task.sleep(nanoseconds: 20_000_000_000)
+                    await self?.timeout(id)
+                }
             }
-            Task { [weak self] in
-                try? await Task.sleep(nanoseconds: 20_000_000_000)
-                await self?.timeout(id)
-            }
+        } onCancel: {
+            Task { await self.cancelRequest(id) }
         }
+    }
+
+    private func cancelRequest(_ id: Int) {
+        guard let continuation = pending.removeValue(forKey: id) else { return }
+        try? send(["jsonrpc": "2.0", "method": "notifications/cancelled",
+                   "params": ["requestId": id, "reason": "Cancelled by the user"]])
+        continuation.resume(throwing: CancellationError())
     }
 
     private func timeout(_ id: Int) {
@@ -1356,7 +1372,7 @@ actor MCPHTTPClient {
                 response = .decline
             }
             let content = request.map { response.jsonContent(fields: $0.fields) } ?? [:]
-            try? await send([
+            _ = try? await send([
                 "jsonrpc": "2.0",
                 "id": id,
                 "result": ["action": response.action.rawValue, "content": content],
@@ -1364,7 +1380,7 @@ actor MCPHTTPClient {
         case "sampling/createMessage":
             guard let request = MCPSamplingRequest.make(serverName: config.name, params: params),
                   let sampling else {
-                try? await send([
+                _ = try? await send([
                     "jsonrpc": "2.0",
                     "id": id,
                     "error": ["code": -32601, "message": "Sampling is not available in Talos."],
@@ -1373,7 +1389,7 @@ actor MCPHTTPClient {
             }
             switch await sampling.handle(request) {
             case .accept(let text, let model):
-                try? await send([
+                _ = try? await send([
                     "jsonrpc": "2.0",
                     "id": id,
                     "result": [
@@ -1384,30 +1400,30 @@ actor MCPHTTPClient {
                     ],
                 ])
             case .decline:
-                try? await send([
+                _ = try? await send([
                     "jsonrpc": "2.0",
                     "id": id,
                     "error": ["code": -1, "message": "The user declined the sampling request."],
                 ])
             case .cancel:
-                try? await send([
+                _ = try? await send([
                     "jsonrpc": "2.0",
                     "id": id,
                     "error": ["code": -1, "message": "The sampling request was cancelled."],
                 ])
             case .failure(let message):
-                try? await send([
+                _ = try? await send([
                     "jsonrpc": "2.0",
                     "id": id,
                     "error": ["code": -1, "message": message],
                 ])
             }
         case "ping":
-            try? await send(["jsonrpc": "2.0", "id": id, "result": [:]])
+            _ = try? await send(["jsonrpc": "2.0", "id": id, "result": [:]])
         case "roots/list":
-            try? await send(["jsonrpc": "2.0", "id": id, "result": ["roots": []]])
+            _ = try? await send(["jsonrpc": "2.0", "id": id, "result": ["roots": []]])
         default:
-            try? await send([
+            _ = try? await send([
                 "jsonrpc": "2.0",
                 "id": id,
                 "error": ["code": -32601, "message": "Talos does not support \(method)."],
@@ -1566,7 +1582,11 @@ actor MCPManager {
     }
 
     func call(toolName: String, arguments: [String: Any]) async -> Result<String, Error> {
-        guard let tool = tools.first(where: { $0.toolName == toolName }),
+        let matches = tools.filter { $0.toolName == toolName }
+        guard matches.count <= 1 else {
+            return .failure(MCPError.message("Multiple tools share this name. Rename the conflicting connection before retrying."))
+        }
+        guard let tool = matches.first,
               let client = clients[tool.serverID] else {
             return .failure(MCPError.message("No MCP client is connected for \(toolName)."))
         }

@@ -20,7 +20,4 @@ messaging host.
 3. Open `chrome://extensions`, enable Developer mode, choose **Load unpacked**,
    and select this folder.
 
-4. Enable **Settings → App Server** in Talos.
-
-The popup can ping the host, save the current page context, ask Talos about the
-page or selection, poll for the reply, and cancel the run.
+The popup checks the host connection, saves the current page or selection, and opens Talos.

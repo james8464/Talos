@@ -31,7 +31,7 @@ struct OpenCodeModel: Identifiable, Equatable, Sendable {
 
 enum OpenCodeCatalog {
     static func fetch(token: String) async throws -> [OpenCodeModel] {
-        guard let url = URL(string: "https://opencode.ai/zen/go/v1/models") else {
+        guard let url = URL(string: "https://opencode.ai/inference/go/v1/models") else {
             throw OpenCodeAuthError.message("The OpenCode model URL is invalid.")
         }
         var request = URLRequest(url: url)
@@ -41,7 +41,10 @@ enum OpenCodeCatalog {
         request.setValue("opencode/2.4.0", forHTTPHeaderField: "User-Agent")
         request.setValue("https://opencode.ai", forHTTPHeaderField: "Origin")
         request.setValue("https://opencode.ai/", forHTTPHeaderField: "Referer")
-        let (data, response) = try await URLSession.shared.data(for: request)
+        let (data, response) = try await ProviderTransport.session.data(for: request)
+        if (response as? HTTPURLResponse)?.statusCode == 401 {
+            throw OpenCodeAuthError.rejectedKey
+        }
         guard let http = response as? HTTPURLResponse, http.statusCode == 200 else {
             throw OpenCodeAuthError.message("OpenCode Go model discovery failed.")
         }
@@ -71,9 +74,9 @@ enum OpenCodeCatalog {
                 inputModalities: inputs,
                 reasoningEfforts: efforts,
                 contextLimit: context,
-                chatBaseURL: chat?["base_url"] as? String,
-                responsesBaseURL: responses?["base_url"] as? String,
-                messagesBaseURL: messages?["base_url"] as? String
+                chatBaseURL: ProviderTransport.openCodeRoute(chat?["base_url"] as? String),
+                responsesBaseURL: ProviderTransport.openCodeRoute(responses?["base_url"] as? String),
+                messagesBaseURL: ProviderTransport.openCodeRoute(messages?["base_url"] as? String)
             )
         }
     }

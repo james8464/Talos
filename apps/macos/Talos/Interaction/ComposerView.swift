@@ -1,0 +1,571 @@
+import SwiftUI
+import AppKit
+import UniformTypeIdentifiers
+
+struct ComposerView: View {
+    @EnvironmentObject private var model: AppModel
+    @Binding var draft: String
+    var composerFocused: FocusState<Bool>.Binding
+    @Binding var attachments: [URL]
+    @Environment(\.scenePhase) private var phase
+    @State private var unavailable = false
+    @State private var importing = false
+    @State private var dismissedNotice: ModelChoice?
+    @StateObject private var dictation = DictationController()
+    @State private var dictationBase = ""
+    @State private var dropTargeted = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    private var anotherChatIsRunning: Bool {
+        model.selectedID.flatMap(model.conflictingSession) != nil
+    }
+
+    private var canSend: Bool {
+        !model.submitting && !anotherChatIsRunning && !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    var body: some View {
+        let context = model.contextUsage
+        let contextColor = Self.contextColor(fraction: context.fraction)
+        VStack(spacing: 0) {
+            if let session = model.selected, !session.queue.isEmpty {
+                QueueStrip(session: session)
+                    .transition(reduceMotion ? .opacity : .move(edge: .bottom).combined(with: .opacity))
+            }
+
+            VStack(spacing: 8) {
+                if unavailable, model.selected?.chatOnly != true, let id = model.selectedID {
+                    HStack {
+                        Label("Project folder unavailable", systemImage: "exclamationmark.triangle")
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        Button("Choose Folder…") {
+                            model.chooseFolder(for: id)
+                            unavailable = !WorkspacePath.isAvailable(model.projectURL)
+                        }
+                        .disabled(model.activeRunSessionID == id)
+                    }
+                    .font(.callout)
+                }
+                if anotherChatIsRunning {
+                    HStack {
+                        Text("Another chat is running.")
+                        Spacer()
+                        Button("Open active chat") { model.selectedID = model.selectedID.flatMap(model.conflictingSession) }
+                            .buttonStyle(.borderless)
+                    }
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                }
+                if let notice = model.localAgentNotice, dismissedNotice != model.choice, !model.isStreaming,
+                   model.selected?.runCheckpoint?.pauseReason != .missingFileAction {
+                    HStack(alignment: .firstTextBaseline, spacing: 8) {
+                        Image(systemName: "exclamationmark.triangle")
+                            .foregroundStyle(.orange)
+                            .accessibilityHidden(true)
+                        Text(notice.message)
+                            .fixedSize(horizontal: false, vertical: true)
+                        Spacer(minLength: 0)
+                        Button("Change model") { model.showModelPicker = true }
+                        Button { dismissedNotice = model.choice } label: {
+                            Image(systemName: "xmark")
+                        }
+                        .accessibilityLabel("Dismiss local model warning")
+                        .help("Dismiss local model warning")
+                    }
+                    .buttonStyle(.borderless)
+                    .font(.caption)
+                }
+                if !attachments.isEmpty {
+                    if attachments.contains(where: TextAttachments.isTextCandidate) {
+                        Text("Up to 32 KiB of text per message is saved in this chat and sent to the selected provider.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(alignment: .top, spacing: 8) {
+                            ForEach(attachments, id: \.self) { url in
+                                ComposerAttachmentTile(url: url) {
+                                    attachments.removeAll { $0 == url }
+                                }
+                            }
+                        }
+                        .padding(.vertical, 2)
+                    }
+                    .frame(maxHeight: 92)
+                    .transition(.opacity.combined(with: .move(edge: .bottom)))
+                }
+
+                if !slashMatches.isEmpty {
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: 1) {
+                            ForEach(slashMatches) { command in
+                                Button {
+                                    draft = ""
+                                    model.submit(command.id)
+                                } label: {
+                                    HStack(spacing: 8) {
+                                        Text(command.id)
+                                            .font(.system(.callout, design: .monospaced))
+                                        Text(command.detail)
+                                            .font(.caption)
+                                            .foregroundStyle(.secondary)
+                                        Spacer()
+                                    }
+                                    .contentShape(Rectangle())
+                                }
+                                .buttonStyle(.plain)
+                                .padding(.vertical, 2)
+                            }
+                        }
+                    }
+                    .frame(maxHeight: 300)
+                    .padding(6)
+                    .background(
+                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                            .fill(Color(nsColor: .textBackgroundColor))
+                    )
+                }
+
+                TextField("Ask a question or describe a change…", text: $draft, axis: .vertical)
+                    .textFieldStyle(.plain)
+                    .font(.body)
+                    .lineLimit(2...12)
+                    .focused(composerFocused)
+                    .onSubmit(send)
+                    .onChange(of: model.choice) { dismissedNotice = nil }
+                    .onChange(of: model.selectedID) { dismissedNotice = nil }
+                    .accessibilityLabel("Message")
+
+                if let error = dictation.error {
+                    HStack(spacing: 6) {
+                        Image(systemName: "exclamationmark.triangle")
+                        Text(error)
+                            .lineLimit(3)
+                        Spacer()
+                        Button("Open Settings") {
+                            DictationController.openSpeechSettings()
+                        }
+                        .buttonStyle(.borderless)
+                    }
+                    .font(.caption)
+                    .foregroundStyle(.red)
+                }
+
+                if let fraction = context.fraction, fraction >= 0.75 {
+                    HStack(spacing: 8) {
+                        GeometryReader { geometry in
+                            ZStack(alignment: .leading) {
+                                Capsule()
+                                    .fill(Color(nsColor: .separatorColor).opacity(0.6))
+                                Capsule()
+                                    .fill(contextColor)
+                                    .frame(width: max(2, geometry.size.width * min(fraction, 1)))
+                            }
+                        }
+                        .frame(height: 2)
+                        Text(context.label)
+                            .font(.caption2.monospacedDigit())
+                            .foregroundStyle(contextColor)
+                            .lineLimit(1)
+                    }
+                    .accessibilityElement(children: .combine)
+                    .accessibilityLabel("Context usage \(context.label)")
+                }
+
+                HStack(spacing: 7) {
+                    Button {
+                        importing = true
+                    } label: {
+                        Image(systemName: "paperclip")
+                            .frame(width: 26, height: 26)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.borderless)
+                    .foregroundStyle(.secondary)
+                    .help("Attach files")
+                    .accessibilityLabel("Attach files")
+
+                    Button {
+                        toggleDictation()
+                    } label: {
+                        Image(systemName: dictation.isRecording ? "mic.fill" : "mic")
+                            .frame(width: 26, height: 26)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.borderless)
+                    .foregroundStyle(dictation.isRecording ? Color.red : Color.secondary)
+                    .help(dictation.isRecording ? String(localized: "Stop dictation") : String(localized: "Dictate a message"))
+                    .accessibilityLabel(dictation.isRecording ? String(localized: "Stop dictation") : String(localized: "Start dictation"))
+
+                    Menu {
+                        Picker("Mode", selection: Binding(
+                            get: { model.selected?.chatOnly ?? false },
+                            set: { model.setChatOnly($0) }
+                        )) {
+                            Label("Agent", systemImage: "terminal").tag(false)
+                            Label("Chat only", systemImage: "bubble.left").tag(true)
+                        }
+                        .pickerStyle(.inline)
+                    } label: {
+                        Text(model.selected?.chatOnly == true ? String(localized: "Chat only") : String(localized: "Agent"))
+                            .font(.callout.weight(.medium))
+                    }
+                    .menuStyle(.borderlessButton)
+                    .fixedSize()
+                    .disabled(model.isStreaming || model.submitting || model.selected?.queue.isEmpty == false)
+                    .help("Chat only prevents the model from running tools.")
+                    Spacer(minLength: 8)
+                    ModelPickerButton()
+                    Menu {
+                        ReasoningMenu()
+                        SpeedMenu()
+                        Divider()
+                        Button("Provider Settings…") { model.openSettings(.providers) }
+                        Button("Tool Settings…") { model.openSettings(.tools) }
+                    } label: {
+                        Image(systemName: "ellipsis.circle")
+                            .frame(width: 24, height: 24)
+                    }
+                    .menuIndicator(.hidden)
+                    .menuStyle(.borderlessButton)
+                    .help("Response options")
+                    .accessibilityLabel("Response options")
+                    sendControl
+                }
+            }
+            .padding(16)
+            .background(
+                RoundedRectangle(cornerRadius: 20, style: .continuous)
+                    .fill(Color(nsColor: .controlBackgroundColor))
+            )
+            .shadow(color: .black.opacity(0.055), radius: 8, y: 3)
+            .overlay(
+                RoundedRectangle(cornerRadius: 20, style: .continuous)
+                    .strokeBorder(
+                        dropTargeted
+                            ? Color.accentColor
+                            : (composerFocused.wrappedValue ? Color.accentColor.opacity(0.52) : Color(nsColor: .separatorColor)),
+                        lineWidth: dropTargeted ? 2 : 1
+                    )
+            )
+
+            .overlay(alignment: .top) {
+                if dropTargeted {
+                    Label("Drop files to attach", systemImage: "paperclip")
+                        .font(.caption)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                        .background(.regularMaterial, in: Capsule())
+                        .padding(6)
+                        .transition(.opacity)
+                }
+            }
+            .dropDestination(for: URL.self) { urls, _ in
+                let files = urls.filter { FileManager.default.fileExists(atPath: $0.path) }
+                let new = files.filter { !attachments.contains($0) }
+                attachments.append(contentsOf: new)
+                for url in new { model.recentDocuments.record(url) }
+                return !new.isEmpty
+            } isTargeted: { value in
+                dropTargeted = value
+            }
+            .padding(.top, 8)
+            .animation(reduceMotion ? nil : .easeOut(duration: 0.15), value: composerFocused.wrappedValue)
+
+        }
+        .animation(reduceMotion ? nil : .smooth(duration: 0.2), value: attachments)
+        .animation(reduceMotion ? nil : .smooth(duration: 0.16), value: slashMatches.map(\.id))
+        .animation(reduceMotion ? nil : .smooth(duration: 0.2), value: model.selected?.queue.count)
+        .frame(maxWidth: 680)
+        .padding(.horizontal, 28)
+        .padding(.vertical, 16)
+        .frame(maxWidth: .infinity)
+        .task(id: model.projectURL) {
+            unavailable = !WorkspacePath.isAvailable(model.projectURL)
+        }
+        .onChange(of: phase) {
+            if phase == .active { unavailable = !WorkspacePath.isAvailable(model.projectURL) }
+        }
+        .fileImporter(
+            isPresented: $importing,
+            allowedContentTypes: [.item],
+            allowsMultipleSelection: true
+        ) { result in
+            if case .success(let urls) = result {
+                let added = urls.filter { !attachments.contains($0) }
+                attachments.append(contentsOf: added)
+                for url in added { model.recentDocuments.record(url) }
+            }
+        }
+        .fileDialogConfirmationLabel("Attach")
+        .onAppear {
+            if attachments.isEmpty,
+               let seeded = ProcessInfo.processInfo.environment["TALOS_DEMO_ATTACHMENT"] {
+                let urls = seeded
+                    .split(separator: "|")
+                    .map { URL(fileURLWithPath: String($0)) }
+                    .filter { FileManager.default.fileExists(atPath: $0.path) }
+                attachments.append(contentsOf: urls)
+            }
+        }
+        .onDisappear {
+            dictation.onTranscript = nil
+            dictation.cancel()
+        }
+    }
+
+    private func toggleDictation() {
+        if dictation.isRecording {
+            dictation.stop()
+            return
+        }
+        dictationBase = draft
+        dictation.error = nil
+        dictation.onTranscript = { text in
+            draft = DictationText.merged(base: dictationBase, transcript: text)
+        }
+        dictation.start()
+    }
+
+    private var sendControl: some View {
+        HStack(spacing: 8) {
+            if model.isStreaming {
+                Button {
+                    model.stop()
+                } label: {
+                    Image(systemName: "stop.fill")
+                        .frame(width: 16, height: 20)
+                }
+                .buttonStyle(.bordered)
+                .buttonBorderShape(.circle)
+                .help("Stop (⌘.)")
+                .accessibilityLabel("Stop response")
+            }
+
+            Button(action: send) {
+                Image(systemName: model.isStreaming ? "text.badge.plus" : "arrow.up")
+                    .font(.body.weight(.semibold))
+                    .contentTransition(reduceMotion ? .identity : .symbolEffect(.replace))
+                    .frame(width: 16, height: 20)
+            }
+            .buttonStyle(.borderedProminent)
+            .buttonBorderShape(.circle)
+            .disabled(!canSend)
+            .help(anotherChatIsRunning ? String(localized: "Finish the active chat before sending.")
+                  : (model.isStreaming ? String(localized: "Queue message (Return)") : String(localized: "Send (Return)")))
+            .accessibilityLabel(model.isStreaming ? String(localized: "Queue message") : String(localized: "Send message"))
+        }
+    }
+
+    private var slashMatches: [SlashCommand] {
+        guard draft.hasPrefix("/"), !draft.contains("\n"), !draft.contains(" ") else { return [] }
+        if draft == "/" { return SlashCommands.all }
+        return SlashCommands.all.filter { $0.id.hasPrefix(draft.lowercased()) }
+    }
+
+    private static func contextColor(fraction: Double?) -> Color {
+        guard let fraction else { return .secondary }
+        if fraction >= 0.9 { return .red }
+        if fraction >= 0.75 { return .orange }
+        return .secondary
+    }
+
+    private func send() {
+        guard canSend else { return }
+        if dictation.isRecording {
+            dictation.onTranscript = nil
+            dictation.cancel()
+        }
+        let text = draft
+        let paths = attachments.map(\.path)
+        guard let id = model.selectedID else { return }
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.hasPrefix("/") || model.isStreaming {
+            guard model.submit(text, attachments: paths) else { return }
+            draft = ""
+            attachments = []
+            return
+        }
+        unavailable = !WorkspacePath.isAvailable(model.projectURL)
+        guard !unavailable || model.selected?.chatOnly == true else { return }
+        Task {
+            guard await model.submitWithHooks(text.trimmingCharacters(in: .whitespacesAndNewlines),
+                                              attachments: paths, sessionID: id) else { return }
+            if draft == text && attachments.map(\.path) == paths {
+                draft = ""
+                attachments = []
+            }
+        }
+    }
+}
+
+private struct QueueStrip: View {
+    @EnvironmentObject private var model: AppModel
+    let session: Session
+    @State private var editing: QueuedPrompt?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack {
+                Label("Queued", systemImage: "clock.arrow.circlepath")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                Spacer()
+                if !model.isStreaming {
+                    Button("Send next") { model.startNextQueued(session.id) }
+                        .disabled(model.submitting)
+                }
+                Button("Clear") { model.clearQueue() }
+                    .buttonStyle(.borderless)
+                    .font(.caption)
+            }
+            ForEach(session.queue) { item in
+                HStack(spacing: 6) {
+                    Text(item.text)
+                        .font(.callout)
+                        .lineLimit(1)
+                    Spacer(minLength: 8)
+                    Button {
+                        editing = item
+                    } label: {
+                        Image(systemName: "pencil")
+                            .frame(width: 24, height: 24)
+                    }
+                    .buttonStyle(.borderless)
+                    .help("Edit queued message")
+                    .accessibilityLabel("Edit queued message")
+                    Button {
+                        model.removeQueued(item.id)
+                    } label: {
+                        Image(systemName: "xmark")
+                    }
+                    .buttonStyle(.borderless)
+                    .foregroundStyle(.secondary)
+                    .help("Remove queued message")
+                    .accessibilityLabel("Remove queued message")
+                }
+            }
+        }
+        .padding(.horizontal, 26)
+        .padding(.top, 8)
+        .sheet(item: $editing) { item in
+            QueuedMessageEditor(item: item) { text in
+                model.updateQueued(item.id, text: text)
+            }
+        }
+    }
+}
+
+private struct ComposerAttachmentTile: View {
+    let url: URL
+    var remove: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 3) {
+            ZStack(alignment: .topTrailing) {
+                Group {
+                    if url.pathExtension.lowercased() == "pdf" {
+                        VStack(spacing: 4) {
+                            Image(systemName: "doc.richtext")
+                                .font(.system(size: 22))
+                                .foregroundStyle(Color.accentColor)
+                            Text("PDF")
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(.secondary)
+                        }
+                        .frame(width: 64, height: 64)
+                        .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    } else if let image = NSImage(contentsOf: url) {
+                        Image(nsImage: image)
+                            .resizable()
+                            .scaledToFill()
+                            .frame(width: 64, height: 64)
+                            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    } else {
+                        VStack(spacing: 4) {
+                            Image(systemName: "doc")
+                                .font(.system(size: 22))
+                                .foregroundStyle(.secondary)
+                            Text(url.pathExtension.uppercased())
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(.tertiary)
+                        }
+                        .frame(width: 64, height: 64)
+                        .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    }
+                }
+                .overlay(
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .strokeBorder(Color(nsColor: .separatorColor).opacity(0.7), lineWidth: 1)
+                )
+
+                Button(action: remove) {
+                    Image(systemName: "xmark.circle.fill")
+                        .font(.system(size: 13))
+                        .symbolRenderingMode(.palette)
+                        .foregroundStyle(.white, Color.black.opacity(0.55))
+                }
+                .buttonStyle(.plain)
+                .offset(x: 5, y: -5)
+                .help("Remove attachment")
+                .accessibilityLabel("Remove \(url.lastPathComponent)")
+            }
+            .frame(width: 64, height: 64)
+
+            Text(url.lastPathComponent)
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+                .truncationMode(.middle)
+                .frame(width: 64, alignment: .leading)
+        }
+        .help(url.path)
+    }
+}
+
+struct AttachmentPill: View {
+    let url: URL
+    var remove: (() -> Void)? = nil
+
+    var body: some View {
+        HStack(spacing: 5) {
+            if url.pathExtension.lowercased() == "pdf" {
+                Image(systemName: "doc.richtext")
+            } else if let image = NSImage(contentsOf: url) {
+                Image(nsImage: image)
+                    .resizable()
+                    .scaledToFill()
+                    .frame(width: 22, height: 22)
+                    .clipShape(RoundedRectangle(cornerRadius: 3))
+            } else {
+                Image(systemName: "doc")
+            }
+            Text(url.lastPathComponent)
+                .lineLimit(1)
+                .font(.caption)
+            if let remove {
+                Button {
+                    remove()
+                } label: {
+                    Image(systemName: "xmark")
+                }
+                .buttonStyle(.borderless)
+                .accessibilityLabel("Remove attachment")
+            }
+        }
+        .padding(.horizontal, 7)
+        .padding(.vertical, 4)
+        .background(
+            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                .fill(Color(nsColor: .controlBackgroundColor))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                .strokeBorder(Color(nsColor: .separatorColor), lineWidth: 1)
+        )
+        .help(url.path)
+    }
+}
+

@@ -9,10 +9,15 @@
 // Requires Accessibility permission for the calling terminal.
 
 import Foundation
+import AppKit
 import ApplicationServices
 
 guard CommandLine.arguments.count > 1, let pid = Int32(CommandLine.arguments[1]) else {
     print("usage: ax-audit <pid>")
+    exit(2)
+}
+guard NSRunningApplication(processIdentifier: pid)?.bundleIdentifier == "app.talos.macos" else {
+    print("PID \(pid) is not a running Talos app.")
     exit(2)
 }
 guard AXIsProcessTrusted() else {
@@ -106,6 +111,10 @@ func walk(_ element: AXUIElement, depth: Int) {
 
 walk(application, depth: 0)
 print("APP_CONTROLS: \(controls)")
+guard controls > 0 else {
+    print("No Talos controls were visible. Open the window you want to audit and try again.")
+    exit(4)
+}
 print("UNLABELED: \(unlabeled.count)")
 for row in unlabeled.prefix(50) {
     print("  \(row)")

@@ -10,6 +10,7 @@ import json
 import re
 import sys
 from pathlib import Path
+from localization_check import units
 
 REPO = Path(__file__).resolve().parents[3]
 ROOT = REPO / "apps" / "macos" / "Talos"
@@ -25,7 +26,7 @@ PATTERN = re.compile(
 # nil-coalescing expression evaluates to String.
 CONDITIONAL = re.compile(
     r'\b(Text|Button|Label|Toggle|Picker|Section|LabeledContent|Menu|Link|'
-    r'accessibilityLabel|help)\s*\(\s*(?!LocalizedStringKey\b)[^()\n]*\?\s*'
+    r'accessibilityLabel|help|confirmationDialog)\s*\(\s*(?!LocalizedStringKey\b)[^()";{}]*?\?\s*'
     r'"((?:[^"\\]|\\.)*)"\s*:\s*"((?:[^"\\]|\\.)*)"'
 )
 FALLBACK = re.compile(
@@ -54,11 +55,14 @@ catalog = json.loads(CATALOG.read_text(encoding="utf-8"))["strings"]
 
 def has_french(key: str) -> bool:
     entry = catalog.get(key, {})
-    value = entry.get("localizations", {}).get("fr", {}).get("stringUnit", {}).get("value")
-    return bool(value)
+    if entry.get("shouldTranslate") is False:
+        return True
+    leaves = list(units(entry.get("localizations", {}).get("fr", {})))
+    return bool(leaves) and all(unit.get("value") for unit in leaves)
 
 
 missing = []
+bypasses = []
 seen = set()
 for path in sorted(ROOT.rglob("*.swift")):
     if path.name in {"Localizable.xcstrings"}:
@@ -70,6 +74,8 @@ for path in sorted(ROOT.rglob("*.swift")):
     for match in CONDITIONAL.finditer(text):
         literals.append((match.group(2), match.start()))
         literals.append((match.group(3), match.start()))
+        if any(HAS_WORD.search(match.group(i)) for i in (2, 3)):
+            bypasses.append((str(path.relative_to(REPO)), text[:match.start()].count("\n") + 1))
     for match in FALLBACK.finditer(text):
         literals.append((match.group(2), match.start()))
     for match in LOCALIZED.finditer(text):
@@ -98,6 +104,9 @@ for path in sorted(ROOT.rglob("*.swift")):
 
 print(f"UI_LITERALS: {len(seen)}")
 print(f"MISSING_FRENCH: {len(missing)}")
+print(f"BYPASSED_LOCALIZATION: {len(bypasses)}")
 for path, line, literal in missing:
     print(f"  {path}:{line}  {literal!r}")
-sys.exit(1 if missing else 0)
+for path, line in bypasses:
+    print(f"  {path}:{line}  conditional String bypasses localization")
+sys.exit(1 if missing or bypasses else 0)

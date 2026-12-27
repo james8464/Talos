@@ -210,12 +210,12 @@ private struct MCPWebView: NSViewRepresentable {
             self.onToolCall = onToolCall
         }
 
-        nonisolated func userContentController(
+        func userContentController(
             _ userContentController: WKUserContentController,
             didReceive message: WKScriptMessage
         ) {
             let frameURL = message.frameInfo.request.url?.absoluteString
-            let mainURL = MainActor.assumeIsolated { webView?.url?.absoluteString }
+            let mainURL = webView?.url?.absoluteString
             guard frameURL == nil || frameURL == mainURL else { return }
             guard message.name == "talos",
                   message.frameInfo.isMainFrame,
@@ -243,7 +243,7 @@ private struct MCPWebView: NSViewRepresentable {
                 }
                 guard let data = try? JSONSerialization.data(withJSONObject: payload),
                       let json = String(data: data, encoding: .utf8) else { return }
-                try? await webView?.evaluateJavaScript("window.__talosResolve(\(id.intValue), \(json));")
+                _ = try? await webView?.evaluateJavaScript("window.__talosResolve(\(id.intValue), \(json));")
             }
         }
 

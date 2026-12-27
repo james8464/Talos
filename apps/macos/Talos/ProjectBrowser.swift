@@ -15,6 +15,16 @@ struct ProjectBrowserView: View {
     }
 
     var body: some View {
+        VStack(spacing: 0) {
+            HStack {
+                Label(model.currentProject?.name ?? String(localized: "Project"), systemImage: "folder").font(.headline)
+                Spacer()
+                Button("Refresh") { refresh() }
+                Button("Reveal in Finder") { NSWorkspace.shared.activateFileViewerSelecting([root]) }
+                Button("New File") { showNewFile = true }
+                Button("Done") { dismiss() }.keyboardShortcut(.cancelAction)
+            }.padding(16)
+            Divider()
         HSplitView {
             VStack(spacing: 0) {
                 if loading {
@@ -44,28 +54,7 @@ struct ProjectBrowserView: View {
             FilePreview(url: selected, root: root)
                 .frame(minWidth: 420, maxWidth: .infinity, maxHeight: .infinity)
         }
-        .navigationTitle("\(model.currentProject?.name ?? "Project") Files")
-        .toolbar {
-            ToolbarItemGroup(placement: .primaryAction) {
-                Button {
-                    showNewFile = true
-                } label: {
-                    Label("New File", systemImage: "doc.badge.plus")
-                }
-                Button {
-                    refresh()
-                } label: {
-                    Label("Refresh", systemImage: "arrow.clockwise")
-                }
-                Button {
-                    NSWorkspace.shared.activateFileViewerSelecting([root])
-                } label: {
-                    Label("Reveal", systemImage: "folder")
-                }
-            }
-            ToolbarItem(placement: .cancellationAction) {
-                Button("Done") { dismiss() }
-            }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
         .sheet(isPresented: $showNewFile) {
             NewFileSheet(root: root) { url in

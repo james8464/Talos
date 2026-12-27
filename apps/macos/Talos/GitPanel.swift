@@ -15,6 +15,15 @@ struct GitPanelView: View {
     @State private var notice: String?
 
     var body: some View {
+        VStack(spacing: 0) {
+            HStack {
+                Label("Changes", systemImage: "arrow.triangle.branch").font(.headline)
+                Spacer()
+                Button("Diagnostics") { showDiagnostics = true }
+                Button("Pull Request…") { showGitHub = true }.disabled(!model.gitStatus.isRepository)
+                Button("Done") { dismiss() }.keyboardShortcut(.cancelAction)
+            }.padding(16)
+            Divider()
         HSplitView {
             VStack(spacing: 0) {
                 HStack {
@@ -36,10 +45,10 @@ struct GitPanelView: View {
 
                 if model.gitStatus.files.isEmpty {
                     ContentUnavailableView(
-                        "No Changes",
-                        systemImage: "checkmark.circle",
-                        description: Text("The working tree is clean.")
-                    )
+                        model.gitStatus.isRepository ? "No Changes" : "No repository",
+                        systemImage: model.gitStatus.isRepository ? "checkmark.circle" : "folder",
+                        description: Text(LocalizedStringKey(model.gitStatus.isRepository ? "The working tree is clean." : "Open a Git repository to review changes."))
+                    ).frame(maxWidth: .infinity, maxHeight: .infinity)
                 } else {
                     List(selection: $selected) {
                         ForEach(model.gitStatus.files) { file in
@@ -94,7 +103,7 @@ struct GitPanelView: View {
                         "Select a File",
                         systemImage: "doc.text.magnifyingglass",
                         description: Text("Choose a changed file to inspect its diff.")
-                    )
+                    ).frame(maxWidth: .infinity, maxHeight: .infinity)
                 } else {
                     ScrollView {
                         LazyVStack(alignment: .leading, spacing: 0) {
@@ -116,8 +125,9 @@ struct GitPanelView: View {
                     HStack {
                         TextField("Commit message", text: $commitMessage)
                             .textFieldStyle(.roundedBorder)
+                            .disabled(!model.gitStatus.isRepository || busy)
                         Button("Commit") { commit() }
-                            .disabled(commitMessage.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || busy)
+                            .disabled(!model.gitStatus.isRepository || commitMessage.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || busy)
                     }
                     if let notice {
                         Text(notice)
@@ -129,17 +139,7 @@ struct GitPanelView: View {
             }
             .frame(minWidth: 460)
         }
-        .navigationTitle("Changes")
-        .toolbar {
-            ToolbarItem(placement: .primaryAction) {
-                Button("Diagnostics") { showDiagnostics = true }
-            }
-            ToolbarItem(placement: .primaryAction) {
-                Button("Pull Request…") { showGitHub = true }
-            }
-            ToolbarItem(placement: .cancellationAction) {
-                Button("Done") { dismiss() }
-            }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
         .sheet(isPresented: $showDiagnostics) {
             DiagnosticsPanel()
@@ -183,8 +183,11 @@ struct GitPanelView: View {
     }
 
     private func loadDiff(_ file: GitChangedFile) {
+        let root = model.projectURL
         Task {
-            diff = await GitService.diff(in: model.projectURL, path: file.path)
+            let output = await GitService.diff(in: root, path: file.path)
+            guard selected?.id == file.id, model.projectURL == root else { return }
+            diff = output
         }
     }
 

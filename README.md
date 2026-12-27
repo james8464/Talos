@@ -46,8 +46,6 @@ model that produced them.
   peak/average summaries
 - Recent documents with File > Open Recent and a browser that persists files
   you attach, preview, or open
-- A headless `talos` CLI that drives the app server: sessions, streamed
-  prompts, stop, and approvals, with JSON output for scripts
 - Language-server diagnostics, symbols, quick fixes and refactors, and
   formatting through `sourcekit-lsp`, `clangd`, and other installed servers,
   exposed to every model and in the Changes panel
@@ -68,7 +66,7 @@ model that produced them.
 - Event hooks for prompts, tools, and sessions, with command output, blocking,
   added context, and explicit trust confirmation
 - Audit log export as JSON with sessions, token usage, policy, and hook
-  activity, from Settings → Usage or the `talos audit` CLI command
+  activity, from Settings → Usage
 - Multiple windows with File > New Window (⇧⌘N), plus undo and redo for task
   deletion through the standard window UndoManager
 - Approval prompts with a parsed multi-file patch preview before edits are
@@ -94,10 +92,6 @@ model that produced them.
   interactive elicitation forms, approved model sampling, a read-only resource
   browser with templates, and sandboxed HTML MCP apps that can call their own
   server's tools
-- Self-hosted cloud tasks with an HTTP queue and worker protocol, cancellable
-  tasks, isolated worktrees, and an optional local worker
-- A headless local JSON-RPC + SSE app server for sessions, prompts, approvals,
-  cancellation, and live transcript events
 - A packaged Chrome extension and native messaging host for sending pages and
   selections to Talos
 - A menu-bar quick panel for status, model switching, new tasks, stop, and
@@ -105,15 +99,13 @@ model that produced them.
 - Composer dictation through macOS Speech and AVAudioEngine, with on-device
   preference, permission handling, and verified live microphone transcription
 - Local phone control with a token-protected web page and QR code
-- A headless remote-control daemon with a mobile web client and a native
-  SwiftUI iOS companion for sessions, prompts, stop, and approvals
 - Session persistence with archive, fork, rename, retry, and edit-and-resend
 - Persisted message lineage with retry, edit, and fork for any selected message
 - Notifications, appearance controls, and a native sidebar Settings window
 
 ## Build
 
-Requirements: macOS 14+, Xcode 16+, and [Ollama](https://ollama.com) for local
+Requirements: macOS 14+, Xcode 26+, and [Ollama](https://ollama.com) for local
 models.
 
 ```sh
@@ -123,16 +115,129 @@ make run
 The Xcode project is checked in, so `open apps/macos/Talos.xcodeproj` also works.
 After changing `apps/macos/project.yml`, run `make project`.
 
+Run `make check` for the build, localization checks, XCTest suite, agent smoke
+test and held-out search evaluation. `make agent-smoke` runs the built Debug
+app’s chat model against a scripted loopback server in a temporary home. It
+requires Python 3 and Xcode’s Debug dylib. No provider account is needed.
+
+`make agent-stress` runs 200 scripted turns in overlapping pairs of chats,
+then verifies recovery in a new process. `make agent-live` uses an existing
+local Ollama installation and `qwen3.5:2b-q4_K_M`. It checks whether the model
+can retrieve a random value through the file tool when given the call syntax.
+Two live editing checks use a disposable Swift file and approve only writes
+to that file. `make agent-guided` supplies the expected edit and tool format.
+`make agent-edit` asks the model to work out the correction from instructions.
+Both check the preserved random identifier, changed source and read-back,
+then type-check the validated fixture with Swift and restore it via undo.
+
+`make agent-capable` runs three independent live tasks with the installed
+Ollama model `gemma4:12b`. Set `LIVE_MODEL` to select another installed
+model. It tests an exact file read, a Swift fix, and a Swift fix using a
+random increment from a second specification file. All three tasks run
+even if one fails. The target fails if any task fails. The temporary
+settings disable background token counting and request a five-second
+model keep-alive to reduce competition for memory.
+
+The live checks depend on model behavior and run separately from `make check`.
+See the [validation report](apps/macos/Validation.md) for observed failures.
+
+`make release-local` builds a universal macOS app at
+`apps/macos/.build/Release/Talos.app` and verifies its ad hoc signature.
+This build is for local testing and lacks Developer ID signing and notarization.
+
+## Provider connections
+
+An HTTP 401 from OpenCode Go removes the rejected credential from the
+running session and hides its models from the picker. The saved Keychain
+entry remains available for replacement or removal. In Settings → Providers,
+replace the key or use a refreshed OpenCode login. A model list alone
+does not establish that inference works.
+
+## Local model reliability
+
+Agent mode shows a dismissible warning when you choose an Ollama model.
+The warning reflects the tool support Ollama advertises. A model can advertise
+tools and still skip a call. Use **Change model** to open the picker, or
+check the tool results and file diff before relying on an answer. Chat only
+hides the warning.
+
+If a local model refuses an explicit file request or promises a pending
+read without starting a tool, Talos can ask for a corrected call once
+within the current step budget. A second text-only answer pauses the run.
+Select a model and press **Continue** to resume. Talos keeps the original
+approval settings and never changes providers automatically. Detection
+covers common English phrasing and can miss other wording.
+
+## Concurrent chats and undo
+
+Start an Agent run in one project, then switch to another project or Git
+worktree and send a request. Each run retains its starting model, generation
+settings, workspace and skills. The sidebar shows active chats. Stop affects
+the selected chat. Approval prompts appear one at a time and show the
+requesting chat and project path. Overlapping workspace roots cannot run
+simultaneous Agent tasks. Chat-only conversations can run alongside them.
+
+Use `/undo-turn` to preview the latest tracked set of native writes and text
+patches. Review the paths before typing `/undo-turn confirm`. This restores
+prior contents and permissions and removes unchanged files created by that
+turn. It preserves the conversation. Use `/rewind` to remove the latest
+conversation turn instead. Rewinding, editing or retrying older messages
+discards prior undo checkpoints.
+
+Undo history is saved locally with the chat, including copies of earlier file
+contents. It covers up to 10 turns and 4 MiB of snapshots per chat, 32 paths
+and 1 MiB per turn, and 256 KiB per file. Unsupported native edits invalidate
+the stack. The app checks every tracked path for conflicts before restoring.
+Shell, language server, document, external service and worktree edits need
+separate review. Use Git to protect work outside these limits.
+
+## Project instructions and attachments
+
+In Agent mode, `/instructions` opens the active guide. Talos uses the first
+nonempty file in this order — `AGENTS.override.md`, `AGENTS.md`,
+`.talos/AGENTS.md`, `CLAUDE.md`, then `.claude/CLAUDE.md`. The existing
+Application Support guide remains a fallback. File reads and directory listings
+also return nested guides for the inspected path. Direct writes and shell
+commands do not automatically discover nested guides.
+
+**Attaching a text file shares its contents with the selected provider.**
+Talos saves up to 32 KiB of UTF-8 text per message in local chat history at
+send or queue time. A retry or fork keeps that snapshot. Remove secrets before
+attaching files. Images and PDFs still use their separate path-based loaders.
+Queued messages wait for manual sending when their original model, endpoint or
+workspace cannot be confirmed. Configure provider URLs at the final endpoint
+because inference requests reject HTTP redirects.
+
 ## Projects and tools
 
 Open a folder from the folder menu in the toolbar. The project folder becomes
 the workspace for shell commands, file edits, search, documents, and the file
 browser. Tools are provided by Talos, not by the model.
 
-Approvals and the sandbox are real: shell and file tools run under
-`sandbox-exec` for read-only and workspace-write modes, and network access is
-denied unless enabled. Computer use requires macOS Accessibility and Screen
+One-shot commands, background shells and interactive terminals use the same
+filesystem and network policy. A policy change starts a fresh terminal on the
+next call. Already launched background jobs retain their original policy.
+Native file edits check the selected sandbox and workspace directly. Computer use requires macOS Accessibility and Screen
 Recording permissions.
+
+## Long-running goals
+
+In Agent mode, enter `/goal-run` followed by the outcome and how to verify it.
+Use **Settings → Tools → Goal round limit** to choose 64, 256, 1,024 or
+4,096 rounds. A round can include multiple tools. The default is 256.
+Increasing the limit can increase provider charges. The limit applies to
+new goals and manual continuations. Automatic recovery keeps the original
+limit and the number of rounds already used.
+
+Talos checks the project folder identity, provider, model and server address
+before automatically resuming. Older checkpoints without a saved destination
+require manual continuation. Review the current project and provider before
+continuing. If Talos stopped during a tool call, check what actually changed
+before repeating the action.
+
+Talos pauses after three identical cycles of file reads or searches. If
+that happens, provide a new lead or a different verification step. Checking
+a background job for completion is exempt.
 
 ## Skills, plugins, and MCP
 
@@ -155,7 +260,28 @@ every API call.
 ## Privacy
 
 Local requests go only to the Ollama server configured in Settings. Hosted
-requests go only to the selected provider. Keys stay in the macOS Keychain. The
+requests use the selected provider or a personal specialist’s configured provider. Keys stay in the macOS Keychain. The
 repository contains no credentials or prompt history.
 
 See [CODEX_PARITY.md](CODEX_PARITY.md) for the honest feature-by-feature status.
+
+## Read-only specialist agents
+
+Use `/agents` to inspect configured specialists and `/subagent @test-review Check coverage` to select one. Add a JSON array to `.talos/agents.json` in the workspace. Ask Talos to delegate by name, for example “Have test-review inspect the test suite.” A model can select a specialist with `"agent":"test-review"` on a `subagent` call or an individual `fanout` task.
+
+```json
+[
+  {
+    "name": "test-review",
+    "description": "Find missing regression tests",
+    "instructions": "Inspect changed behavior and report untested cases with paths and line numbers.",
+    "tools": ["list_files", "search_files", "read_file"]
+  }
+]
+```
+
+The tool list is required. Use `[]` for reasoning only. The other supported tools are `web_search` and `web_fetch`. Settings can further restrict access. Specialists cannot write, launch a shell, use MCP, or delegate. File tools check paths against the workspace. Specialists receive the delegated task and project guidance even with no tools.
+
+Personal agents live in `~/Library/Application Support/Talos/agents.json` and take precedence over project entries with the same name. Only personal entries can specify both `provider` and `model`, for example `"provider":"local","model":"qwen3:8b-16k"`. Use an enabled model's exact ID and one of `local`, `openCode`, `openAI`, `anthropic`, or `gemini`. This authorizes sending delegated tasks, instructions and results to that configured endpoint, which can incur charges. Missing models fail the task. Omit both fields to inherit the parent's selection. Project entries requesting either field are ignored.
+
+Use lowercase names of up to 40 letters, digits, underscores or hyphens, starting with a letter or digit. Each file accepts up to 16 profiles and 64 KiB. Keep descriptions on one line up to 160 characters and instructions within 8,000 characters. Avoid symlinks. The personal file must belong to you and cannot be writable by group or others.

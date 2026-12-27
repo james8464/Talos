@@ -3,7 +3,6 @@ import SwiftUI
 struct ProfilesSettingsView: View {
     @EnvironmentObject private var model: AppModel
     @State private var editing: AgentProfile?
-    @State private var isNew = false
 
     var body: some View {
         Form {
@@ -39,7 +38,6 @@ struct ProfilesSettingsView: View {
                         Spacer()
                         Button("Apply") { model.applyProfile(profile) }
                         Button("Edit") {
-                            isNew = false
                             editing = profile
                         }
                         Button(role: .destructive) {
@@ -55,8 +53,7 @@ struct ProfilesSettingsView: View {
             }
 
             Section {
-                Button("New Profile from Current Settings") {
-                    isNew = true
+                Button("Save Current Settings as Profile…") {
                     editing = model.captureProfile(name: "Profile")
                 }
                 if model.profiles.activeID != nil {
@@ -70,7 +67,7 @@ struct ProfilesSettingsView: View {
         .formStyle(.grouped)
         .padding()
         .sheet(item: $editing) { profile in
-            ProfileEditor(profile: profile, isNew: isNew)
+            ProfileEditor(profile: profile, isNew: !model.profiles.profiles.contains(where: { $0.id == profile.id }))
                 .environmentObject(model)
         }
     }
@@ -323,7 +320,9 @@ private struct HookEditor: View {
                         .font(.caption)
                         .foregroundStyle(.secondary)
                     if draft.event == .preToolUse || draft.event == .postToolUse {
-                        TextField("Tool matcher (comma separated, empty = all)", text: $draft.matcher)
+                        TextField("Tools", text: $draft.matcher)
+                        Text("Comma-separated tool names. Leave empty to match all tools.")
+                            .font(.caption).foregroundStyle(.secondary)
                             .textFieldStyle(.roundedBorder)
                     }
                 }

@@ -6,6 +6,27 @@ struct OllamaModelInfo: Equatable, Sendable {
     let parameterSize: String?
 }
 
+enum LocalAgentNotice: Equatable {
+    case unknown, unadvertised, advertised
+
+    static func resolve(choice: ModelChoice, chatOnly: Bool, info: OllamaModelInfo?) -> Self? {
+        guard choice.provider == .local, !chatOnly else { return nil }
+        guard let info else { return .unknown }
+        return info.capabilities.contains("tools") ? .advertised : .unadvertised
+    }
+
+    var message: String {
+        switch self {
+        case .unknown:
+            return String(localized: "Tool support is unknown. Check the tool results before relying on local edits.")
+        case .unadvertised:
+            return String(localized: "This model doesn’t advertise tool support. It may describe edits without making them.")
+        case .advertised:
+            return String(localized: "Local models can skip tools. Check the tool results and review the diff before accepting changes.")
+        }
+    }
+}
+
 struct LocalModel: Identifiable, Hashable {
     let name: String
     let size: Int64?
@@ -14,7 +35,8 @@ struct LocalModel: Identifiable, Hashable {
     var id: String { name }
 
     var detail: String {
-        [parameterSize, sizeDescription].compactMap { $0 }.joined(separator: " · ")
+        [parameterSize, sizeDescription].compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }.joined(separator: " · ")
     }
 
     private var sizeDescription: String? {
@@ -22,47 +44,6 @@ struct LocalModel: Identifiable, Hashable {
         let formatter = ByteCountFormatter()
         formatter.countStyle = .file
         return formatter.string(fromByteCount: size)
-    }
-}
-
-/// Drops qwen's inline reasoning so only the answer is shown.
-private struct ThinkStripper {
-    private var buffer = ""
-    private var inside = false
-
-    mutating func push(_ chunk: String) -> String {
-        buffer += chunk
-        var output = ""
-        while !buffer.isEmpty {
-            if inside {
-                if let end = buffer.range(of: "</think") {
-                    buffer = String(buffer[end.upperBound...])
-                    inside = false
-                } else {
-                    buffer = ""
-                    break
-                }
-            } else if let start = buffer.range(of: "<think") {
-                output += String(buffer[..<start.lowerBound])
-                buffer = String(buffer[start.upperBound...])
-                inside = true
-            } else {
-                // Hold a possible partial tag at the end.
-                let hold = 9
-                if buffer.count > hold {
-                    let cut = buffer.index(buffer.endIndex, offsetBy: -hold)
-                    output += String(buffer[..<cut])
-                    buffer = String(buffer[cut...])
-                }
-                break
-            }
-        }
-        return output
-    }
-
-    mutating func finish() -> String {
-        defer { buffer = ""; inside = false }
-        return inside ? "" : buffer
     }
 }
 
@@ -76,7 +57,7 @@ struct OllamaClient {
     func models() async throws -> [LocalModel] {
         var request = URLRequest(url: baseURL.appendingPathComponent("api/tags"))
         request.timeoutInterval = 5
-        let (data, response) = try await URLSession.shared.data(for: request)
+        let (data, response) = try await ProviderTransport.session.data(for: request)
         guard let http = response as? HTTPURLResponse, http.statusCode == 200 else {
             throw TalosError.message("Ollama is not answering at \(baseURL.absoluteString).")
         }
@@ -94,13 +75,32 @@ struct OllamaClient {
         }
     }
 
+    /// A small utility request, separate from the conversation and its tools.
+    func chatTitle(model: String, prompt: String, instructions: String, keepAlive: String) async throws -> String? {
+        guard ChatTitle.isLoopback(baseURL) else { return nil }
+        var request = URLRequest(url: baseURL.appendingPathComponent("api/generate"))
+        request.httpMethod = "POST"
+        request.timeoutInterval = 12
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.httpBody = try JSONSerialization.data(withJSONObject: [
+            "model": model, "prompt": prompt, "system": instructions,
+            "stream": false, "think": false, "keep_alive": keepAlive,
+            "options": ["temperature": 0.2, "num_predict": 40, "num_ctx": 2048],
+        ])
+        // A loopback endpoint must not redirect private title input elsewhere.
+        let (data, response) = try await ProviderTransport.session.data(for: request)
+        guard (response as? HTTPURLResponse)?.statusCode == 200 else { return nil }
+        struct Response: Decodable { let response: String }
+        return ChatTitle.generated(try JSONDecoder().decode(Response.self, from: data).response)
+    }
+
     func show(model: String) async throws -> OllamaModelInfo {
         var request = URLRequest(url: baseURL.appendingPathComponent("api/show"))
         request.httpMethod = "POST"
         request.timeoutInterval = 10
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.httpBody = try JSONSerialization.data(withJSONObject: ["model": model])
-        let (data, response) = try await URLSession.shared.data(for: request)
+        let (data, response) = try await ProviderTransport.session.data(for: request)
         guard let http = response as? HTTPURLResponse, http.statusCode == 200 else {
             throw TalosError.message("Ollama could not describe \(model).")
         }
@@ -153,48 +153,29 @@ struct OllamaClient {
                             "num_predict": settings.maxTokens,
                         ],
                     ]
-                    if supportsThinking(model) {
+                    if settings.reasoning == "on" || settings.reasoning == "off" || supportsThinking(model) {
                         payload["think"] = settings.reasoning == "on"
                     }
                     request.httpBody = try JSONSerialization.data(withJSONObject: payload)
 
-                    let (bytes, response) = try await URLSession.shared.bytes(for: request)
+                    let (bytes, response) = try await ProviderTransport.session.bytes(for: request)
                     guard let http = response as? HTTPURLResponse else {
                         throw TalosError.message("Ollama returned no response.")
                     }
                     guard http.statusCode == 200 else {
-                        throw TalosError.message("Ollama answered \(http.statusCode).")
+                        throw ProviderHTTPFailure(http, detail: "Ollama answered \(http.statusCode).")
                     }
-                    var stripper = ThinkStripper()
+                    var stream = LocalResponseStream()
                     for try await line in bytes.lines {
-                        if Task.isCancelled { break }
-                        guard let data = line.data(using: .utf8), !data.isEmpty else { continue }
-                        struct Event: Decodable {
-                            struct Message: Decodable { let content: String? }
-                            let message: Message?
-                            let done: Bool?
-                            let prompt_eval_count: Int?
-                            let eval_count: Int?
-                        }
-                        if let event = try? JSONDecoder().decode(Event.self, from: data) {
-                            if let chunk = event.message?.content, !chunk.isEmpty {
-                                let visible = stripper.push(chunk)
-                                if !visible.isEmpty { continuation.yield(.text(visible)) }
-                            }
-                            if event.done == true {
-                                if let prompt = event.prompt_eval_count, let completion = event.eval_count {
-                                    continuation.yield(.usage(TokenUsage(
-                                        prompt: prompt,
-                                        completion: completion,
-                                        estimated: false
-                                    )))
-                                }
-                                break
-                            }
-                        }
+                        try Task.checkCancellation()
+                        guard !line.isEmpty else { continue }
+                        let visible = try stream.receive(Data(line.utf8))
+                        if !visible.isEmpty { continuation.yield(.text(visible)) }
+                        if stream.finished { break }
                     }
-                    let tail = stripper.finish()
-                    if !tail.isEmpty { continuation.yield(.text(tail)) }
+                    try Task.checkCancellation()
+                    try stream.requireCompletion()
+                    if let usage = stream.usage { continuation.yield(.usage(usage)) }
                     continuation.finish()
                 } catch {
                     continuation.finish(throwing: error)

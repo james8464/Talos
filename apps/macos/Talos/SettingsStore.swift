@@ -1,8 +1,13 @@
 import Foundation
+import SwiftUI
 
 @MainActor
 final class SettingsStore: ObservableObject {
     private let defaults = UserDefaults.standard
+
+    @Published var appearance = AppAppearance(rawValue: UserDefaults.standard.string(forKey: "appearance") ?? "system") ?? .system {
+        didSet { defaults.set(appearance.rawValue, forKey: "appearance") }
+    }
 
     @Published var localURL: String { didSet { defaults.set(localURL, forKey: "localURL") } }
     @Published var openCodeBase: String { didSet { defaults.set(openCodeBase, forKey: "openCodeBase") } }
@@ -13,6 +18,10 @@ final class SettingsStore: ObservableObject {
     @Published var anthropicModel: String { didSet { defaults.set(anthropicModel, forKey: "anthropicModel") } }
     @Published var geminiBase: String { didSet { defaults.set(geminiBase, forKey: "geminiBase") } }
     @Published var geminiModel: String { didSet { defaults.set(geminiModel, forKey: "geminiModel") } }
+
+    @Published var automaticChatTitles = UserDefaults.standard.object(forKey: "automaticChatTitles") as? Bool ?? true {
+        didSet { defaults.set(automaticChatTitles, forKey: "automaticChatTitles") }
+    }
 
     @Published var speed: ResponseSpeed {
         didSet { defaults.set(speed.rawValue, forKey: "speed") }
@@ -30,7 +39,25 @@ final class SettingsStore: ObservableObject {
     @Published private(set) var reasoningByModel: [String: String] = [:]
     @Published private(set) var contextWindowOverrides: [String: Int] = [:]
     @Published private(set) var visionOverrides: [String: Bool] = [:]
+    @Published private(set) var inaccessibleKeys: Set<Provider> = []
     @Published private(set) var savedKeys: Set<Provider> = []
+    @Published private(set) var isLoadingKeys = false
+    private var credentials: [Provider: String] = [:] {
+        didSet {
+            if credentials[.openCode] != oldValue[.openCode] { openCodeRejected = false }
+        }
+    }
+    @Published private(set) var openCodeRejected = false
+
+    // Only invalidate the in-memory credential that actually received a 401.
+    // The saved key remains available for explicit replacement or removal.
+    func rejectOpenCodeKey(_ key: String) {
+        guard credentials[.openCode] == key else { return }
+        credentials[.openCode] = nil
+        usingOpenCodeLogin = false
+        openCodeRejected = true
+    }
+    @Published private(set) var usingOpenCodeLogin = false
     @Published private(set) var mcpServers: [MCPServerConfig] = []
     private(set) var managed: ManagedPolicy?
 
@@ -65,6 +92,9 @@ final class SettingsStore: ObservableObject {
     }
     @Published var workspacePath: String {
         didSet { defaults.set(workspacePath, forKey: "workspacePath") }
+    }
+    @Published var goalRoundLimit = RunCheckpoint.validatedLimit(UserDefaults.standard.integer(forKey: "goalRoundLimit")) {
+        didSet { defaults.set(goalRoundLimit, forKey: "goalRoundLimit") }
     }
     @Published var maxToolSteps: Int {
         didSet {
@@ -152,19 +182,6 @@ final class SettingsStore: ObservableObject {
         didSet { defaults.set(pluginCatalogPublicKey, forKey: "pluginCatalogPublicKey") }
     }
 
-    @Published var appServerEnabled: Bool {
-        didSet { defaults.set(appServerEnabled, forKey: "appServerEnabled") }
-    }
-    @Published var appServerPort: Int {
-        didSet { defaults.set(appServerPort, forKey: "appServerPort") }
-    }
-    @Published var appServerToken: String {
-        didSet { defaults.set(appServerToken, forKey: "appServerToken") }
-    }
-    @Published var appServerAllowLAN: Bool {
-        didSet { defaults.set(appServerAllowLAN, forKey: "appServerAllowLAN") }
-    }
-
     @Published var browserCDPEndpoint: String {
         didSet { defaults.set(browserCDPEndpoint, forKey: "browserCDPEndpoint") }
     }
@@ -179,21 +196,6 @@ final class SettingsStore: ObservableObject {
         }
     }
 
-    @Published var cloudServerEnabled: Bool {
-        didSet { defaults.set(cloudServerEnabled, forKey: "cloudServerEnabled") }
-    }
-    @Published var cloudPort: Int {
-        didSet { defaults.set(cloudPort, forKey: "cloudPort") }
-    }
-    @Published var cloudToken: String {
-        didSet { defaults.set(cloudToken, forKey: "cloudToken") }
-    }
-    @Published var cloudRunLocally: Bool {
-        didSet { defaults.set(cloudRunLocally, forKey: "cloudRunLocally") }
-    }
-    @Published var cloudAllowLAN: Bool {
-        didSet { defaults.set(cloudAllowLAN, forKey: "cloudAllowLAN") }
-    }
 
     @Published var customGesturesEnabled: Bool {
         didSet { defaults.set(customGesturesEnabled, forKey: "customGesturesEnabled") }
@@ -212,9 +214,6 @@ final class SettingsStore: ObservableObject {
     }
     @Published var gestureSwipeDown: GestureAction {
         didSet { defaults.set(gestureSwipeDown.rawValue, forKey: "gestureSwipeDown") }
-    }
-    @Published var sidebarGrouping: SidebarGrouping {
-        didSet { defaults.set(sidebarGrouping.rawValue, forKey: "sidebarGrouping") }
     }
     @Published var sidebarShowPreviews: Bool {
         didSet { defaults.set(sidebarShowPreviews, forKey: "sidebarShowPreviews") }
@@ -250,7 +249,9 @@ final class SettingsStore: ObservableObject {
     init() {
         let defaults = UserDefaults.standard
         localURL = defaults.string(forKey: "localURL") ?? Provider.local.defaultBaseURL
-        openCodeBase = defaults.string(forKey: "openCodeBase") ?? Provider.openCode.defaultBaseURL
+        let storedBase = defaults.string(forKey: "openCodeBase") ?? ""
+        openCodeBase = ["", "https://opencode.ai/zen/go/v1", "https://opencode.ai/inference/go/v1"].contains(storedBase)
+            ? Provider.openCode.defaultBaseURL : storedBase
         openCodeModel = defaults.string(forKey: "openCodeModel") ?? Provider.openCode.defaultModel
         openAIBase = defaults.string(forKey: "openAIBase") ?? Provider.openAI.defaultBaseURL
         openAIModel = defaults.string(forKey: "openAIModel") ?? Provider.openAI.defaultModel
@@ -288,30 +289,9 @@ final class SettingsStore: ObservableObject {
         enableSemanticIndex = defaults.object(forKey: "enableSemanticIndex") as? Bool ?? true
         pluginCatalogURL = defaults.string(forKey: "pluginCatalogURL") ?? ""
         pluginCatalogPublicKey = defaults.string(forKey: "pluginCatalogPublicKey") ?? ""
-        appServerEnabled = defaults.bool(forKey: "appServerEnabled")
-        let storedAppPort = defaults.object(forKey: "appServerPort") as? Int ?? 8790
-        appServerPort = min(max(storedAppPort, 1024), 65_535)
-        let storedAppToken = defaults.string(forKey: "appServerToken") ?? ""
-        let resolvedAppToken = storedAppToken.isEmpty ? Self.newCloudToken() : storedAppToken
-        appServerToken = resolvedAppToken
-        if storedAppToken.isEmpty {
-            defaults.set(resolvedAppToken, forKey: "appServerToken")
-        }
-        appServerAllowLAN = defaults.bool(forKey: "appServerAllowLAN")
         browserCDPEndpoint = defaults.string(forKey: "browserCDPEndpoint") ?? "http://127.0.0.1:9222"
         autoReviewTools = defaults.object(forKey: "autoReviewTools") as? Bool ?? true
 
-        cloudServerEnabled = defaults.bool(forKey: "cloudServerEnabled")
-        let storedPort = defaults.object(forKey: "cloudPort") as? Int ?? 8788
-        cloudPort = min(max(storedPort, 1024), 65_535)
-        let storedToken = defaults.string(forKey: "cloudToken") ?? ""
-        let resolvedToken = storedToken.isEmpty ? Self.newCloudToken() : storedToken
-        cloudToken = resolvedToken
-        if storedToken.isEmpty {
-            defaults.set(resolvedToken, forKey: "cloudToken")
-        }
-        cloudRunLocally = defaults.bool(forKey: "cloudRunLocally")
-        cloudAllowLAN = defaults.bool(forKey: "cloudAllowLAN")
 
         customGesturesEnabled = defaults.bool(forKey: "customGesturesEnabled")
         gesturesRequireOption = defaults.object(forKey: "gesturesRequireOption") as? Bool ?? true
@@ -319,9 +299,8 @@ final class SettingsStore: ObservableObject {
         gestureSwipeRight = GestureAction(rawValue: defaults.string(forKey: "gestureSwipeRight") ?? "") ?? .previousTask
         gestureSwipeUp = GestureAction(rawValue: defaults.string(forKey: "gestureSwipeUp") ?? "") ?? .quickSwitcher
         gestureSwipeDown = GestureAction(rawValue: defaults.string(forKey: "gestureSwipeDown") ?? "") ?? .toggleInspector
-        sidebarGrouping = SidebarGrouping(rawValue: defaults.string(forKey: "sidebarGrouping") ?? "") ?? .date
-        sidebarShowPreviews = defaults.object(forKey: "sidebarShowPreviews") as? Bool ?? true
-        sidebarShowCounts = defaults.object(forKey: "sidebarShowCounts") as? Bool ?? true
+        sidebarShowPreviews = defaults.object(forKey: "sidebarShowPreviews") as? Bool ?? false
+        sidebarShowCounts = defaults.object(forKey: "sidebarShowCounts") as? Bool ?? false
         let storedFont = defaults.object(forKey: "transcriptFontSize") as? Double ?? 14
         transcriptFontSize = min(max(storedFont, 12), 20)
         githubAPIBase = defaults.string(forKey: "githubAPIBase") ?? "https://api.github.com"
@@ -348,14 +327,6 @@ final class SettingsStore: ObservableObject {
            let decoded = try? JSONDecoder().decode([MCPServerConfig].self, from: data) {
             mcpServers = decoded
         }
-
-        refreshKeys()
-    }
-
-    static func newCloudToken() -> String {
-        (UUID().uuidString + UUID().uuidString)
-            .replacingOccurrences(of: "-", with: "")
-            .lowercased()
     }
 
     func generation(reasoning: String?) -> GenerationSettings {
@@ -486,6 +457,15 @@ final class SettingsStore: ObservableObject {
         saveMCP()
     }
 
+    func importMCPServers(_ servers: [MCPServerConfig]) {
+        guard !managedMCPLocked else { return }
+        var names = Set(mcpServers.map(\.name))
+        let additions = servers.filter { names.insert($0.name).inserted }
+        guard !additions.isEmpty else { return }
+        mcpServers.append(contentsOf: additions)
+        saveMCP()
+    }
+
     func removeMCPServer(_ server: MCPServerConfig) {
         guard !managedMCPLocked else { return }
         mcpServers.removeAll { $0.id == server.id }
@@ -505,29 +485,62 @@ final class SettingsStore: ObservableObject {
     }
 
     func key(for provider: Provider) -> String? {
-        guard let account = provider.keyAccount else { return nil }
-        return Keychain.read(account: account)
+        credentials[provider]
     }
 
-    func saveKey(_ key: String, for provider: Provider) throws {
+    func saveKey(_ key: String, for provider: Provider) async throws {
         guard let account = provider.keyAccount else { return }
         let trimmed = key.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
-        try Keychain.save(trimmed, account: account)
-        refreshKeys()
+        if savedKeys.contains(provider), credentials[provider] == trimmed { return }
+        try await Keychain.saveAsync(trimmed, account: account)
+        credentials[provider] = trimmed
+        inaccessibleKeys.remove(provider)
+        if provider == .openCode { usingOpenCodeLogin = false }
+        savedKeys.insert(provider)
     }
 
-    func clearKey(for provider: Provider) {
+    func clearKey(for provider: Provider) async throws {
         guard let account = provider.keyAccount else { return }
-        Keychain.delete(account: account)
-        refreshKeys()
+        try await Keychain.deleteAsync(account: account)
+        credentials[provider] = nil
+        if provider == .openCode { openCodeRejected = false }
+        inaccessibleKeys.remove(provider)
+        savedKeys.remove(provider)
     }
 
-    func refreshKeys() {
-        savedKeys = Set(Provider.allCases.filter { provider in
-            guard let account = provider.keyAccount else { return false }
-            return Keychain.read(account: account)?.isEmpty == false
-        })
+    // Only the explicit provider action may initiate an interactive read.
+    func loadSavedKey(for provider: Provider) async throws {
+        guard let account = provider.keyAccount, !isLoadingKeys, credentials[provider] == nil else { return }
+        isLoadingKeys = true
+        defer { isLoadingKeys = false }
+        do {
+            let value = try await Keychain.readAsync(account: account)
+            guard !Task.isCancelled, credentials[provider] == nil else { return }
+            inaccessibleKeys.remove(provider)
+            if let value, !value.isEmpty {
+                credentials[provider] = value
+                savedKeys.insert(provider)
+            }
+        } catch {
+            inaccessibleKeys.insert(provider)
+            throw error
+        }
+    }
+
+    // OpenCode already owns this credential. Never duplicate it in Keychain.
+    func useOpenCodeLogin(_ key: String?) {
+        credentials[.openCode] = key
+        savedKeys.remove(.openCode)
+        inaccessibleKeys.remove(.openCode)
+        usingOpenCodeLogin = key != nil
+    }
+
+    func credentialStatus(for provider: Provider) -> String {
+        if provider == .openCode && openCodeRejected { return String(localized: "Key rejected") }
+        if provider == .openCode && usingOpenCodeLogin { return String(localized: "OpenCode login") }
+        if inaccessibleKeys.contains(provider) { return String(localized: "Keychain unavailable") }
+        return savedKeys.contains(provider) ? String(localized: "Key saved") : String(localized: "Not connected")
     }
 
     func resetGeneration() {
@@ -540,5 +553,17 @@ final class SettingsStore: ObservableObject {
 
     private func reasoningKey(for choice: ModelChoice) -> String {
         "\(choice.provider.rawValue)|\(choice.id)"
+    }
+}
+
+
+enum AppAppearance: String, CaseIterable, Identifiable {
+    case system, light, dark
+    var id: Self { self }
+    var colorScheme: ColorScheme? {
+        switch self { case .system: return nil; case .light: return .light; case .dark: return .dark }
+    }
+    var title: String {
+        switch self { case .system: return String(localized: "System"); case .light: return String(localized: "Light"); case .dark: return String(localized: "Dark") }
     }
 }

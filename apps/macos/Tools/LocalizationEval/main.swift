@@ -10,8 +10,8 @@ import Foundation
 // Requires Accessibility permission for the terminal. Launches the built app
 // with AppleLanguages=fr, then visits the main window, menu bar, dialogs,
 // sheets, and every Settings page. It fails on app-owned English UI strings,
-// missing French labels, or unlabeled interactive controls. Restores English
-// on exit.
+// missing French labels, or unlabeled interactive controls. The language
+// override belongs only to the fixture process launched by this script.
 
 struct Violation {
     let page: String
@@ -21,7 +21,7 @@ struct Violation {
 let bundleID = "app.talos.macos"
 let pageTitleKeys = [
     "General", "Projects", "Models", "Providers", "Tools", "Profiles",
-    "Hooks", "Memory", "Chronicle", "Policy", "Cloud Tasks", "App Server",
+    "Hooks", "Memory", "Chronicle", "Policy",
     "Skills", "Plugins", "MCP", "Remote", "Appearance", "Usage", "Advanced", "About",
 ]
 let brandAllowlist: Set<String> = [
@@ -70,16 +70,6 @@ func isLocalized(_ text: String) -> Bool {
     return text.unicodeScalars.contains { (0x00C0...0x017F).contains($0.value) }
 }
 
-func run(_ executable: String, _ arguments: [String]) {
-    let process = Process()
-    process.executableURL = URL(fileURLWithPath: executable)
-    process.arguments = arguments
-    process.standardOutput = FileHandle.nullDevice
-    process.standardError = FileHandle.nullDevice
-    try? process.run()
-    process.waitUntilExit()
-}
-
 func key(_ code: CGKeyCode, flags: CGEventFlags) {
     let down = CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: true)!
     down.flags = flags
@@ -90,14 +80,7 @@ func key(_ code: CGKeyCode, flags: CGEventFlags) {
 }
 
 func activate(_ pid: pid_t) {
-    NSRunningApplication(processIdentifier: pid)?.activate(options: [.activateAllWindows, .activateIgnoringOtherApps])
-}
-
-func setFrenchDefaults() {
-    run("/usr/bin/defaults", ["write", bundleID, "AppleLanguages", "-array", "fr"])
-    run("/usr/bin/defaults", ["write", bundleID, "AppleLocale", "-string", "fr_FR"])
-    run("/usr/bin/killall", ["cfprefsd"])
-    usleep(600_000)
+    NSRunningApplication(processIdentifier: pid)?.activate(options: [.activateAllWindows])
 }
 
 guard AXIsProcessTrusted() else {
@@ -140,56 +123,55 @@ func french(_ key: String) -> String {
 
 let pageTitles = pageTitleKeys.map(french)
 
-func restoreEnglish() {
-    NSRunningApplication.runningApplications(withBundleIdentifier: bundleID).forEach { $0.terminate() }
-    for _ in 0..<30 where !NSRunningApplication.runningApplications(withBundleIdentifier: bundleID).isEmpty {
-        usleep(100_000)
-    }
-    NSRunningApplication.runningApplications(withBundleIdentifier: bundleID).forEach { $0.forceTerminate() }
-    usleep(500_000)
-    for _ in 0..<3 {
-        run("/usr/bin/defaults", ["delete", bundleID, "AppleLanguages"])
-        run("/usr/bin/defaults", ["delete", bundleID, "AppleLocale"])
-        usleep(200_000)
-    }
-    run("/usr/bin/killall", ["cfprefsd"])
-    usleep(500_000)
-    run("/usr/bin/open", ["-a", "\(FileManager.default.currentDirectoryPath)/apps/macos/.build/Build/Products/Debug/Talos.app"])
+let defaultApp = "apps/macos/.build/Build/Products/Debug/Talos.app"
+let appURL = URL(fileURLWithPath: CommandLine.arguments.dropFirst().first ?? defaultApp)
+    .resolvingSymlinksInPath().standardizedFileURL
+guard Bundle(url: appURL)?.bundleIdentifier == bundleID else {
+    print("APP_NOT_FOUND: \(appURL.path)")
+    print("Build Talos or pass the path to the Talos.app you want to test.")
+    exit(2)
+}
+var fixture: NSRunningApplication?
+
+func terminateApp() {
+    guard let app = fixture else { return }
+    fixture = nil
+    if !app.isTerminated { app.terminate() }
+    for _ in 0..<30 where !app.isTerminated { usleep(100_000) }
+    if !app.isTerminated { app.forceTerminate() }
 }
 
 func finish(_ code: Int32) -> Never {
-    restoreEnglish()
+    terminateApp()
     exit(code)
-}
-
-NSRunningApplication.runningApplications(withBundleIdentifier: bundleID).forEach { $0.terminate() }
-usleep(700_000)
-setFrenchDefaults()
-
-
-let appPath = "\(FileManager.default.currentDirectoryPath)/apps/macos/.build/Build/Products/Debug/Talos.app"
-
-func terminateApp() {
-    NSRunningApplication.runningApplications(withBundleIdentifier: bundleID).forEach { $0.terminate() }
-    for _ in 0..<30 where !NSRunningApplication.runningApplications(withBundleIdentifier: bundleID).isEmpty {
-        usleep(100_000)
-    }
-    NSRunningApplication.runningApplications(withBundleIdentifier: bundleID).forEach { $0.forceTerminate() }
-    usleep(400_000)
 }
 
 func launchApp(surface: String? = nil) -> NSRunningApplication? {
     terminateApp()
-    var arguments = ["-a", appPath]
-    if let surface {
-        arguments = ["--env", "TALOS_TEST_SURFACE=\(surface)", "-a", appPath]
+    let existing = Set(NSRunningApplication.runningApplications(withBundleIdentifier: bundleID).map(\.processIdentifier))
+    let launch = Process()
+    launch.executableURL = URL(fileURLWithPath: "/usr/bin/open")
+    var arguments = ["-n", "-a", appURL.path]
+    if let surface { arguments += ["--env", "TALOS_TEST_SURFACE=\(surface)"] }
+    arguments += ["--args", "-AppleLanguages", "(fr)", "-AppleLocale", "fr_FR"]
+    launch.arguments = arguments
+    do {
+        try launch.run()
+        launch.waitUntilExit()
+        guard launch.terminationStatus == 0 else { return nil }
+    } catch {
+        print("APP_LAUNCH_ERROR: \(error.localizedDescription)")
+        return nil
     }
-    run("/usr/bin/open", arguments)
     for _ in 0..<80 {
-        usleep(250_000)
-        if let app = NSRunningApplication.runningApplications(withBundleIdentifier: bundleID).first {
+        if let app = NSRunningApplication.runningApplications(withBundleIdentifier: bundleID).first(where: {
+            !existing.contains($0.processIdentifier)
+                && $0.bundleURL?.resolvingSymlinksInPath().standardizedFileURL == appURL
+        }) {
+            fixture = app
             return app
         }
+        usleep(250_000)
     }
     return nil
 }
@@ -263,7 +245,7 @@ let mainWindows = windows(appElement)
 if let main = mainWindows.first {
     let result = collect(main, page: "Main")
     let required = [
-        french("What would you like to do?"),
+        french("Write a message to get started."),
         french("Send message"),
         french("Attach files"),
     ]
@@ -526,7 +508,7 @@ func checkHookedSurface(_ key: String, name: String, required: [String]) {
 
 func activateIfNeeded(_ app: NSRunningApplication) {
     NSRunningApplication(processIdentifier: app.processIdentifier)?
-        .activate(options: [.activateAllWindows, .activateIgnoringOtherApps])
+        .activate(options: [.activateAllWindows])
 }
 
 checkHookedSurface("approval", name: "Approval Sheet", required: [
@@ -595,7 +577,6 @@ for page in pageTitles {
         let hash = CFHash(element)
         if visited.contains(hash) { return }
         visited.insert(hash)
-        let role = string(element, kAXRoleAttribute) ?? ""
         let text = string(element, kAXValueAttribute) ?? string(element, kAXTitleAttribute) ?? ""
         if normalized(text) == normalized(page) {
             var current: AXUIElement? = element

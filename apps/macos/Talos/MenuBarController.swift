@@ -10,6 +10,9 @@ final class MenuBarController: NSObject, ObservableObject {
     private weak var settings: SettingsStore?
     private var cancellable: AnyCancellable?
     private var configured = false
+    #if DEBUG
+    private var previewObservation: NSObjectProtocol?
+    #endif
 
     var isVisible: Bool { statusItem != nil }
 
@@ -20,7 +23,7 @@ final class MenuBarController: NSObject, ObservableObject {
         self.settings = settings
 
         popover.behavior = .transient
-        popover.animates = true
+        popover.animates = !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
         popover.contentSize = NSSize(width: 340, height: 300)
         popover.contentViewController = NSHostingController(
             rootView: MenuBarPanel(
@@ -29,13 +32,17 @@ final class MenuBarController: NSObject, ObservableObject {
             )
             .environmentObject(model)
             .environmentObject(settings)
-            .tint(Brand.bronze)
         )
 
         cancellable = settings.$menuBarEnabled.sink { [weak self] enabled in
             self?.setVisible(enabled)
         }
         setVisible(settings.menuBarEnabled)
+        #if DEBUG
+        previewObservation = NotificationCenter.default.addObserver(forName: Notification.Name("Talos.DebugMenuBar"), object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.togglePopover() }
+        }
+        #endif
     }
 
     private func setVisible(_ visible: Bool) {
@@ -43,7 +50,7 @@ final class MenuBarController: NSObject, ObservableObject {
             guard statusItem == nil else { return }
             let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
             item.button?.image = NSImage(
-                systemSymbolName: "sparkles",
+                systemSymbolName: "terminal",
                 accessibilityDescription: "Talos"
             )
             item.button?.image?.isTemplate = true
@@ -118,8 +125,12 @@ private struct MenuBarPanel: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 11) {
             HStack(spacing: 8) {
-                Image(systemName: "sparkles")
-                    .foregroundStyle(Brand.bronze)
+                if let icon = Brand.icon {
+                    Image(nsImage: icon)
+                        .resizable()
+                        .frame(width: 24, height: 24)
+                        .accessibilityHidden(true)
+                }
                 Text("Talos")
                     .font(.headline)
                 Spacer()
@@ -142,7 +153,7 @@ private struct MenuBarPanel: View {
                     .foregroundStyle(.secondary)
                 Spacer()
                 Menu {
-                    ForEach(model.choices) { choice in
+                    ForEach(model.pickerChoices) { choice in
                         Button {
                             model.choose(choice)
                         } label: {
@@ -159,7 +170,7 @@ private struct MenuBarPanel: View {
                         .lineLimit(1)
                 }
                 .menuStyle(.borderlessButton)
-                .fixedSize()
+                .frame(maxWidth: 210, alignment: .trailing)
                 .disabled(
                     model.choices.isEmpty
                         || model.managedPolicy?.isModelLocked == true
@@ -183,14 +194,13 @@ private struct MenuBarPanel: View {
             Divider()
 
             HStack(spacing: 8) {
-                Button("New Task") {
+                Button("New chat") {
                     model.newSession()
+                    onShow()
                 }
                 Spacer()
                 if model.isStreaming {
                     Button("Stop") { model.stop() }
-                } else {
-                    Button("Show Talos") { onShow() }
                 }
             }
 

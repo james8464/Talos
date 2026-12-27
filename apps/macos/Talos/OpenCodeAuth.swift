@@ -1,48 +1,13 @@
 import Foundation
 
 enum OpenCodeAuth {
+    static var rejectedKeyMessage: String {
+        String(localized: "OpenCode Go rejected this key (401). Check whether it expired, then import a current key in Providers.")
+    }
+
     static func readKey() throws -> String {
-        if let token = exportToken(), !token.isEmpty {
-            return token
-        }
-        return try readAuthFile()
-    }
-
-    private static func exportToken() -> String? {
-        let candidates = [
-            "/opt/homebrew/bin/opencode",
-            "/usr/local/bin/opencode",
-            "/usr/bin/opencode",
-        ]
-        for executable in candidates where FileManager.default.isExecutableFile(atPath: executable) {
-            let process = Process()
-            process.executableURL = URL(fileURLWithPath: executable)
-            process.arguments = ["auth", "export"]
-            let output = Pipe()
-            process.standardOutput = output
-            process.standardError = FileHandle.nullDevice
-            do {
-                try process.run()
-            } catch {
-                continue
-            }
-            let data = output.fileHandleForReading.readDataToEndOfFile()
-            process.waitUntilExit()
-            guard process.terminationStatus == 0,
-                  let json = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] else {
-                continue
-            }
-            for entry in json {
-                guard let value = entry["value"] as? [String: Any] else { continue }
-                if let access = value["access"] as? String, !access.isEmpty {
-                    return access
-                }
-            }
-        }
-        return nil
-    }
-
-    private static func readAuthFile() throws -> String {
+        // A generic CLI export may also contain credentials for unrelated providers.
+        // Match the provider explicitly in the local auth store.
         let home = FileManager.default.homeDirectoryForCurrentUser
         let candidates = [
             home.appendingPathComponent(".local/share/opencode/auth.json"),
@@ -81,12 +46,14 @@ enum OpenCodeAuth {
     }
 }
 
-enum OpenCodeAuthError: LocalizedError {
+enum OpenCodeAuthError: LocalizedError, Equatable {
     case message(String)
+    case rejectedKey
 
     var errorDescription: String? {
         switch self {
         case .message(let value): return value
+        case .rejectedKey: return OpenCodeAuth.rejectedKeyMessage
         }
     }
 }

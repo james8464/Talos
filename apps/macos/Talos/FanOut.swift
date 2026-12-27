@@ -4,11 +4,13 @@ struct FanOutTask: Identifiable, Sendable {
     let id = UUID()
     let label: String
     let task: String
+    var specialist: Specialist? = nil
 }
 
 enum FanOutStatus: String, Sendable {
     case succeeded
     case failed
+    case cancelled
 }
 
 struct FanOutResult: Identifiable, Sendable {
@@ -28,29 +30,38 @@ struct FanOutOutcome: Sendable {
     let concurrency: Int
     let duration: TimeInterval
 
+    var validationError: String? = nil
+
     var succeeded: Int {
         results.filter { $0.status == .succeeded }.count
     }
 
+    var toolResult: ToolResult {
+        !results.isEmpty && succeeded == results.count ? .ok(report) : .fail(report)
+    }
+
     var report: String {
-        var lines = [
-            "Fan-out: \(results.count) tasks · \(succeeded) succeeded · concurrency \(concurrency) · \(String(format: "%.1f", duration))s",
-        ]
+        if let validationError { return validationError }
+        let header = "Fan-out: \(results.count) tasks · \(succeeded) succeeded · concurrency \(concurrency) · \(String(format: "%.1f", duration))s"
+        // Reserve space for every child, including failures after verbose reports.
+        let budget = (30_000 - header.count) / max(1, results.count)
+        func clip(_ text: String, to limit: Int) -> String {
+            guard limit > 0 else { return "" }
+            return text.count <= limit ? text : String(text.prefix(limit - 1)) + "…"
+        }
+        var report = header
         for (index, result) in results.enumerated() {
-            lines.append("")
             let timing = String(format: "%.1f", result.duration)
-            lines.append("[\(index + 1)] \(result.label) — \(result.status.rawValue) · \(timing)s · \(result.steps.count) step\(result.steps.count == 1 ? "" : "s")")
-            if !result.steps.isEmpty {
-                lines.append("Tools: " + result.steps.joined(separator: "; "))
-            }
-            if let error = result.error {
-                lines.append("Error: \(error)")
-            } else {
-                lines.append(result.summary.isEmpty ? "No report." : result.summary)
+            let label = clip(result.label, to: min(160, budget / 4))
+            let heading = "\n\n[\(index + 1)] \(label) — \(result.status.rawValue) · \(timing)s · \(result.steps.count) step\(result.steps.count == 1 ? "" : "s")\n"
+            let body = result.error.map { "Error: " + $0 } ?? (result.summary.isEmpty ? "No report." : result.summary)
+            let section = clip(heading + body, to: budget)
+            report += section
+            if !result.steps.isEmpty, budget - section.count > 12 {
+                report += clip("\nTools: " + result.steps.joined(separator: "; "), to: budget - section.count)
             }
         }
-        let joined = lines.joined(separator: "\n")
-        return joined.count > 30_000 ? String(joined.prefix(30_000)) + "\n…" : joined
+        return report
     }
 }
 
@@ -65,41 +76,46 @@ struct FanOutEngine {
     let maxSteps: Int
     let context: ToolContext
     let projectInstructions: String?
+    var specialistComplete: (@MainActor (Specialist, [ChatMessage]) async throws -> (String, TokenUsage))? = nil
     let complete: @MainActor ([ChatMessage]) async throws -> (String, TokenUsage)
 
     func run() async -> FanOutOutcome {
         let started = Date()
-        guard !tasks.isEmpty else {
-            return FanOutOutcome(results: [], concurrency: maxConcurrency, duration: 0)
+        guard (1...32).contains(tasks.count) else {
+            return FanOutOutcome(results: [], concurrency: 0, duration: 0,
+                                 validationError: "fanout requires between 1 and 32 tasks per call.")
         }
         let limit = min(max(1, maxConcurrency), tasks.count)
-        var running: [Int: Task<FanOutResult, Never>] = [:]
-        var next = 0
-
-        for index in 0..<limit {
-            let task = tasks[index]
-            running[index] = Task { @MainActor in
-                await self.runTask(task)
-            }
-        }
-        next = limit
-
-        var results: [(index: Int, result: FanOutResult)] = []
-        while !running.isEmpty {
-            let index = running.keys.min() ?? 0
-            guard let job = running.removeValue(forKey: index) else { break }
-            results.append((index, await job.value))
-            if next < tasks.count {
-                let task = tasks[next]
-                running[next] = Task { @MainActor in
-                    await self.runTask(task)
-                }
+        let results = await withTaskGroup(of: (Int, FanOutResult).self) { group in
+            var next = 0
+            var results: [(Int, FanOutResult)] = []
+            while next < limit, !Task.isCancelled {
+                let index = next
+                group.addTask { (index, await self.runTask(self.tasks[index])) }
                 next += 1
             }
+            while let result = await group.next() {
+                results.append(result)
+                if next < tasks.count, !Task.isCancelled {
+                    let index = next
+                    group.addTask { (index, await self.runTask(self.tasks[index])) }
+                    next += 1
+                }
+            }
+            // A cancellation stops scheduling. Retain each queued task in the report.
+            for index in next..<tasks.count {
+                let task = tasks[index]
+                results.append((index, FanOutResult(
+                    id: task.id, label: task.label, task: task.task, status: .cancelled,
+                    summary: "", steps: [], usage: TokenUsage(prompt: 0, completion: 0, estimated: false),
+                    duration: 0, error: "Cancelled before starting."
+                )))
+            }
+            return results
         }
 
         return FanOutOutcome(
-            results: results.sorted { $0.index < $1.index }.map(\.result),
+            results: results.sorted { $0.0 < $1.0 }.map { $0.1 },
             concurrency: limit,
             duration: Date().timeIntervalSince(started)
         )
@@ -114,30 +130,37 @@ struct FanOutEngine {
                 maxSteps: maxSteps,
                 context: context,
                 projectInstructions: projectInstructions,
-                complete: complete
-            ).run()
+                specialist: task.specialist
+            ) { messages in
+                guard let specialist = task.specialist else { return try await complete(messages) }
+                guard let specialistComplete else {
+                    throw ToolError.message("Missing completion provider for agent \(specialist.name).")
+                }
+                return try await specialistComplete(specialist, messages)
+            }.run()
             return FanOutResult(
                 id: task.id,
                 label: task.label,
                 task: task.task,
-                status: .succeeded,
+                status: outcome.hitStepLimit ? .failed : .succeeded,
                 summary: outcome.summary,
                 steps: outcome.steps,
                 usage: outcome.usage,
                 duration: Date().timeIntervalSince(started),
-                error: nil
+                error: outcome.hitStepLimit ? outcome.summary : nil
             )
         } catch {
+            let cancelled = Task.isCancelled || error is CancellationError
             return FanOutResult(
                 id: task.id,
                 label: task.label,
                 task: task.task,
-                status: .failed,
+                status: cancelled ? .cancelled : .failed,
                 summary: "",
                 steps: [],
                 usage: TokenUsage(prompt: 0, completion: 0, estimated: false),
                 duration: Date().timeIntervalSince(started),
-                error: error.localizedDescription
+                error: cancelled ? "Cancelled." : error.localizedDescription
             )
         }
     }

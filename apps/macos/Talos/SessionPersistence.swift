@@ -1,34 +1,52 @@
 import Foundation
 
-enum SessionPersistence {
+struct SessionPersistence {
     struct Snapshot: Codable {
         let sessions: [Session]
         let selectedID: UUID?
     }
 
-    private static var directory: URL {
+    let fileURL: URL
+    private(set) var readError: Error?
+
+    init(fileURL: URL? = nil) {
         let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
             ?? FileManager.default.temporaryDirectory
-        return support.appendingPathComponent("Talos", isDirectory: true)
+        self.fileURL = fileURL ?? support.appendingPathComponent("Talos/sessions.json")
     }
 
-    private static var fileURL: URL {
-        directory.appendingPathComponent("sessions.json")
-    }
-
-    static func load() -> Snapshot? {
-        guard let data = try? Data(contentsOf: fileURL) else { return nil }
-        return try? JSONDecoder().decode(Snapshot.self, from: data)
-    }
-
-    static func save(sessions: [Session], selectedID: UUID?) {
-        let snapshot = Snapshot(sessions: sessions, selectedID: selectedID)
-        guard let data = try? JSONEncoder().encode(snapshot) else { return }
+    mutating func load() throws -> Snapshot? {
         do {
-            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-            try data.write(to: fileURL, options: .atomic)
+            let data = try Data(contentsOf: fileURL)
+            let snapshot = try JSONDecoder().decode(Snapshot.self, from: data)
+            readError = nil
+            return snapshot
+        } catch let error as NSError where error.domain == NSCocoaErrorDomain &&
+            [NSFileNoSuchFileError, NSFileReadNoSuchFileError].contains(error.code) {
+            readError = nil
+            return nil
         } catch {
-            // History is best-effort; the conversation in memory remains authoritative.
+            readError = error
+            throw error
         }
+    }
+
+    /// Publish the new run only after its prompt, queue and checkpoint are durable together.
+    func committing(_ candidate: Session, at index: Int, in sessions: [Session],
+                    selectedID: UUID?) throws -> [Session] {
+        guard sessions.indices.contains(index), sessions[index].id == candidate.id else {
+            throw CocoaError(.fileWriteUnknown)
+        }
+        var snapshot = sessions
+        snapshot[index] = candidate
+        try save(sessions: snapshot, selectedID: selectedID)
+        return snapshot
+    }
+
+    func save(sessions: [Session], selectedID: UUID?) throws {
+        if let readError { throw readError }
+        let data = try JSONEncoder().encode(Snapshot(sessions: sessions, selectedID: selectedID))
+        try FileManager.default.createDirectory(at: fileURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try data.write(to: fileURL, options: .atomic)
     }
 }

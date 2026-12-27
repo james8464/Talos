@@ -41,7 +41,14 @@ struct DiagnosticsPanel: View {
                 Text("No changed files to check.")
                     .foregroundStyle(.secondary)
             } else {
-                Text("\(files.count) changed file\(files.count == 1 ? "" : "s") · \(errors) error\(errors == 1 ? "" : "s") · \(warnings) warning\(warnings == 1 ? "" : "s")")
+                HStack(spacing: 6) {
+                    Text("\(files.count, specifier: "%lld") changed files")
+                    Text(verbatim: "·")
+                    Text("\(errors, specifier: "%lld") errors")
+                    Text(verbatim: "·")
+                    Text("\(warnings, specifier: "%lld") warnings")
+                }
+                .accessibilityElement(children: .combine)
                     .font(.callout)
                     .foregroundStyle(errors > 0 ? .red : .secondary)
             }
@@ -52,9 +59,9 @@ struct DiagnosticsPanel: View {
             }
 
             if groups.isEmpty && !busy {
-                Text(ran
+                Text(LocalizedStringKey(ran
                      ? "No diagnostics reported."
-                     : "Run a check to query the language servers for the changed files.")
+                     : "Run a check to query the language servers for the changed files."))
                     .foregroundStyle(.secondary)
                     .padding(.top, 8)
             }
@@ -98,9 +105,7 @@ struct DiagnosticsPanel: View {
                     .textSelection(.enabled)
             }
 
-            Text("Servers: " + LSPManager.availability()
-                .map { "\($0.0) \($0.1 ? "✓" : "—")" }
-                .joined(separator: " · "))
+            Text("Servers: \(LSPManager.availability().map { "\($0.0) \($0.1 ? "✓" : "—")" }.joined(separator: " · "))")
                 .font(.caption2)
                 .foregroundStyle(.secondary)
         }

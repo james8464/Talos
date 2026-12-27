@@ -70,7 +70,7 @@ struct RecentDocumentsView: View {
                     }
                     .disabled(selectedDocument == nil)
                     Spacer()
-                    Text("\(documents.count) document\(documents.count == 1 ? "" : "s")")
+                    Text("\(documents.count, specifier: "%lld") documents")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }

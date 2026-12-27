@@ -45,3 +45,20 @@ enum ConversationBranching {
         return Array(messages[...index])
     }
 }
+
+extension ConversationBranching {
+    /// Forks have distinct message identities and retain links inside the branch.
+    static func copy(_ messages: [ChatMessage]) -> [ChatMessage] {
+        var ids: [UUID: UUID] = [:]
+        for message in messages { ids[message.id] = UUID() }
+        return messages.map { message in
+            var copy = message
+            copy.id = ids[message.id] ?? UUID()
+            copy.isStreaming = false
+            copy.parentID = message.parentID.flatMap { ids[$0] }
+            copy.revisionOf = message.revisionOf.map { ids[$0] ?? $0 }
+            copy.retryOf = message.retryOf.map { ids[$0] ?? $0 }
+            return copy
+        }
+    }
+}

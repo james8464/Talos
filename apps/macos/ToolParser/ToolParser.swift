@@ -4,7 +4,7 @@ import CoreFoundation
 // Tool call types and parsing live in their own static library so they can be
 // unit-tested without launching the app. The app imports this module directly.
 
-public enum ToolValue: Sendable {
+public enum ToolValue: Sendable, Hashable {
     case string(String)
     case number(Double)
     case bool(Bool)
@@ -38,7 +38,7 @@ public enum ToolValue: Sendable {
 
     public var int: Int? {
         switch self {
-        case .number(let value): return Int(value)
+        case .number(let value): return Int(exactly: value.rounded(.towardZero))
         case .string(let value): return Int(value)
         default: return nil
         }
@@ -88,6 +88,10 @@ public struct ToolCall: Sendable {
     public func bool(_ key: String) -> Bool? { arguments[key]?.bool }
     public func array(_ key: String) -> [ToolValue]? { arguments[key]?.array }
 
+    public var requiresKeyboardTarget: Bool {
+        name == "computer" && (string("action") == "key" || string("action") == "type")
+    }
+
     public var summary: String {
         switch name {
         case "shell":
@@ -109,16 +113,22 @@ public struct ToolCall: Sendable {
             return patch.split(separator: "\n").first.map(String.init) ?? "Apply a patch"
         case "computer":
             let action = string("action") ?? "action"
-            if let x = int("x"), let y = int("y") {
-                return "\(action) at \(x),\(y)"
-            }
-            return action
+            let target = action == "activate_app" ? string("app") : string("expected_app")
+            let input = action == "type" ? string("text").map { "\($0.count) characters" } : nil
+            let position = int("x").flatMap { x in int("y").map { y in "\(x),\(y)" } }
+            let destination = int("end_x").flatMap { x in int("end_y").map { y in "\(x),\(y)" } }
+            let details: [String?] = [action, string("key"), input, string("button"), position,
+                                      destination.map { "to \($0)" }, target]
+            return details
+                .compactMap { $0 }.joined(separator: " ")
         case "web_fetch":
             return string("url") ?? "Fetch a URL"
         case "web_search":
             return string("query") ?? "Search the web"
         case "browser":
-            return [string("action") ?? "browser", string("url")].compactMap { $0 }.joined(separator: " ")
+            let target = int("index").map { "element [\($0)]" } ?? string("url") ?? string("query")
+            let input = string("action") == "type" ? string("text").map { "\($0.count) characters" } : nil
+            return [string("action") ?? "browser", target, input].compactMap { $0 }.joined(separator: " ")
         case "browser_cdp":
             return [string("action") ?? "cdp", string("url") ?? string("text") ?? string("selector")].compactMap { $0 }.joined(separator: " ")
         case "update_plan":
@@ -129,9 +139,20 @@ public struct ToolCall: Sendable {
             return string("text") ?? string("goal") ?? "Update a goal"
         case "subagent":
             return string("label") ?? string("task") ?? "Delegate a subagent"
+        case "implement_parallel":
+            let count = array("tasks")?.count ?? 0
+            return "Create \(count) separate Git worktrees and allow native file edits within them."
         case "fanout":
             let count = array("tasks")?.count ?? 0
             return "Fan out \(count) read-only task\(count == 1 ? "" : "s")"
+        case let connector where connector.hasPrefix("mcp__"):
+            guard !arguments.isEmpty,
+                  let data = try? JSONSerialization.data(withJSONObject: arguments.mapValues(\.anyValue),
+                                                         options: [.sortedKeys, .withoutEscapingSlashes]) else {
+                return connector
+            }
+            let payload = String(decoding: data, as: UTF8.self)
+            return payload.count > 800 ? String(payload.prefix(800)) + "…" : payload
         default:
             return name
         }
@@ -142,39 +163,105 @@ public enum ToolParser {
     public struct Parsed: Sendable {
         public let calls: [ToolCall]
         public let cleaned: String
+        public let rejectedCallCount: Int
+        fileprivate var rejectedName: String? = nil
+
+        public func batchFeedback(limit: Int) -> String? {
+            if rejectedCallCount == 1, calls.isEmpty, let rejectedName {
+                return """
+                No action ran. Your \(rejectedName) request contained invalid JSON. Retry only \(rejectedName) now with the intended arguments.
+                Reply with one block in this format, replacing the empty arguments with the actual fields:
+                ```tool
+                {"name":"\(rejectedName)","arguments":{}}
+                ```
+                Escape newlines in strings and close both objects. Wait for the result.
+                """
+            }
+            if rejectedCallCount > 0 {
+                return "No actions ran. The batch contains \(rejectedCallCount) malformed call(s). Retry one action at a time inside a ```tool fence. Close both the arguments object and the outer object with }}. Escape newlines in JSON strings."
+            }
+            if calls.count > limit {
+                return "No actions ran. Send at most \(limit) calls at a time."
+            }
+            for call in calls where call.name == "computer" {
+                let action = call.string("action") ?? ""
+                let field: String
+                switch action {
+                case "key": field = "key"
+                case "type": field = "text"
+                case "activate_app": field = "app"
+                case "open_url": field = "url"
+                case "screenshot", "frontmost_app", "list_windows", "move", "click", "drag", "scroll": continue
+                default: return "No actions ran. Specify a supported computer action in arguments.action."
+                }
+                if call.requiresKeyboardTarget,
+                   (call.string("expected_app") ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    return "No actions ran. Keyboard input requires arguments.expected_app. Check frontmost_app and specify the intended app name or bundle ID."
+                }
+                let value = call.string(field) ?? ""
+                if value.isEmpty || (field != "text" && value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty) {
+                    return "No actions ran. For computer \(action), supply a nonempty string in arguments.\(field). Retry one action at a time."
+                }
+            }
+            return nil
+        }
+
+        public func skippedAfterFailure(at index: Int) -> String? {
+            guard calls.indices.contains(index), index + 1 < calls.count else { return nil }
+            return "The remaining \(calls.count - index - 1) action(s) were skipped because the preceding action failed. Check the result before continuing."
+        }
     }
 
     /// Extract every tool call from a reply. Models occasionally emit more than
     /// one fenced block, or switch to their native markup mid-run (DeepSeek's
     /// DSML tags are the common case). All recognised calls are returned in
     /// order and every call block is removed from the visible text.
-    public static func extractAll(from text: String) -> Parsed {
+    public static func extractAll(from text: String, toolsEnabled: Bool = true) -> Parsed {
+        guard toolsEnabled else { return Parsed(calls: [], cleaned: text, rejectedCallCount: 0) }
         // Collect calls and the exact source ranges that should disappear from
         // the visible reply. Parsing every syntax against the original text and
         // sorting by position keeps mixed replies in textual order.
         var found: [(range: Range<String.Index>, call: ToolCall?)] = []
 
         // Fenced JSON blocks: ```tool {...} ``` or ```json {...} ```
+        // A standalone, call-shaped JSON reply can be a failed tool request.
+        // Ask for a retry without repairing or executing ambiguous JSON. Keep
+        // explanatory examples embedded in prose visible as ordinary text.
+        var rejectedName: String?
+        func malformedEnvelope(_ body: String, _ range: Range<String.Index>) -> Bool {
+            guard text[..<range.lowerBound].allSatisfy(\.isWhitespace),
+                  text[range.upperBound...].allSatisfy(\.isWhitespace) else { return false }
+            guard let match = body.prefix(512).firstMatch(of: #/^\s*\{\s*"(?:name|tool)"\s*:\s*"([a-zA-Z_][a-zA-Z0-9_-]{0,100})"\s*,\s*"arguments"\s*:/#) else { return false }
+            rejectedName = String(match.1)
+            return true
+        }
+        var fencedRanges: [Range<String.Index>] = []
         var searchStart = text.startIndex
-        while let fenceStart = text.range(of: "```", range: searchStart..<text.endIndex) {
+        while let fenceStart = text.range(of: #"(?m)^[ \t]*```"#, options: .regularExpression, range: searchStart..<text.endIndex) {
             let afterFence = fenceStart.upperBound
             let languageEnd = text[afterFence...].firstIndex(of: "\n") ?? text.endIndex
             let language = text[afterFence..<languageEnd]
                 .trimmingCharacters(in: .whitespacesAndNewlines)
                 .lowercased()
-            guard let fenceEnd = text.range(of: "```", range: languageEnd..<text.endIndex) else {
+            let closingFence = #"(?m)^[ \t]*```[ \t]*(?=\r?$)"#
+            guard languageEnd < text.endIndex,
+                  let fenceEnd = text.range(of: closingFence, options: .regularExpression,
+                                            range: text.index(after: languageEnd)..<text.endIndex) else {
+                let remainder = fenceStart.lowerBound..<text.endIndex
+                fencedRanges.append(remainder)
+                if ((language == "json" || language == "tool") && malformedEnvelope(String(text[languageEnd...]), remainder)) || language == "tool" {
+                    found.append((remainder, nil))
+                }
                 break
             }
             let body = text[languageEnd..<fenceEnd.lowerBound]
                 .trimmingCharacters(in: .whitespacesAndNewlines)
             let blockRange = fenceStart.lowerBound..<fenceEnd.upperBound
+            fencedRanges.append(blockRange)
             if language.isEmpty || language == "tool" || language == "json" {
                 if let call = parse(body, allowInference: language == "tool") {
                     found.append((blockRange, call))
-                } else if language == "tool" {
-                    // An explicit ```tool block is always a failed call, so
-                    // hide the raw JSON. A ```json block may be illustrative
-                    // output and is left alone.
+                } else if (!language.isEmpty && malformedEnvelope(body, blockRange)) || language == "tool" {
                     found.append((blockRange, nil))
                 }
             }
@@ -191,6 +278,7 @@ public enum ToolParser {
         if let invokeRegex = try? NSRegularExpression(pattern: invokePattern, options: [.dotMatchesLineSeparators]) {
             for match in invokeRegex.matches(in: text, range: NSRange(location: 0, length: (text as NSString).length)) {
                 guard let range = Range(match.range, in: text),
+                      !fencedRanges.contains(where: { $0.overlaps(range) }),
                       match.numberOfRanges >= 3,
                       let nameRange = Range(match.range(at: 1), in: text),
                       let bodyRange = Range(match.range(at: 2), in: text) else { continue }
@@ -207,6 +295,8 @@ public enum ToolParser {
         if let tagRegex = try? NSRegularExpression(pattern: tagPattern, options: [.dotMatchesLineSeparators]) {
             for match in tagRegex.matches(in: text, range: NSRange(location: 0, length: (text as NSString).length)) {
                 guard let range = Range(match.range, in: text),
+                      !fencedRanges.contains(where: { $0.overlaps(range) }),
+                      !found.contains(where: { $0.range.overlaps(range) }),
                       match.numberOfRanges >= 4,
                       let bodyRange = Range(match.range(at: 3), in: text) else { continue }
                 let attributeName = match.range(at: 2).location == NSNotFound
@@ -253,14 +343,14 @@ public enum ToolParser {
         let calls = found
             .sorted { $0.range.lowerBound < $1.range.lowerBound }
             .compactMap(\.call)
-        return Parsed(calls: calls, cleaned: cleaned)
+        return Parsed(calls: calls, cleaned: cleaned, rejectedCallCount: found.count - calls.count, rejectedName: rejectedName)
     }
 
     /// Backwards-compatible single-call helper for callers that only need the
     /// first result.
     public static func extract(from text: String) -> (call: ToolCall, cleaned: String)? {
         let parsed = extractAll(from: text)
-        guard let call = parsed.calls.first else { return nil }
+        guard parsed.rejectedCallCount == 0, let call = parsed.calls.first else { return nil }
         return (call, parsed.cleaned)
     }
 
@@ -339,6 +429,12 @@ public enum ToolParser {
             return "read_file"
         }
         let action = (arguments["action"] as? String)?.lowercased()
+        // A deliberate tool fence can recover these distinct desktop shapes.
+        // Ordinary JSON fences still require an explicit tool name.
+        if action == "activate_app", has("app") { return "computer" }
+        if action == "drag", has("x"), has("y"), has("end_x"), has("end_y") { return "computer" }
+        if action == "key", has("key"), has("expected_app") { return "computer" }
+        if (action == "click" || action == "type"), has("index"), has("snapshot_id") { return "browser" }
         if has("path"), action == "list" { return "list_files" }
         if has("path"), action == nil || action == "read" || action == "view" {
             return "read_file"

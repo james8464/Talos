@@ -1,4 +1,6 @@
 import Foundation
+import CryptoKit
+import TalosToolParser
 
 enum Role: String, Codable {
     case system
@@ -75,22 +77,24 @@ struct ChatMessage: Identifiable, Codable, Equatable {
     var isStreaming = false
     var model: String? = nil
     var toolName: String? = nil
+    var toolActivity: String? = nil
     var toolStatus: ToolStatus? = nil
     var attachmentPath: String? = nil
     var attachments: [String] = []
+    var attachmentText: String?
     var createdAt = Date()
     var parentID: UUID? = nil
     var revisionOf: UUID? = nil
     var retryOf: UUID? = nil
 
     private enum CodingKeys: String, CodingKey {
-        case id, role, text, isStreaming, model, toolName, toolStatus
-        case attachmentPath, attachments, createdAt
+        case id, role, text, isStreaming, model, toolName, toolActivity, toolStatus
+        case attachmentPath, attachments, attachmentText, createdAt
         case parentID, revisionOf, retryOf
     }
 
     init(id: UUID = UUID(), role: Role, text: String, isStreaming: Bool = false,
-         model: String? = nil, toolName: String? = nil, toolStatus: ToolStatus? = nil,
+         model: String? = nil, toolName: String? = nil, toolActivity: String? = nil, toolStatus: ToolStatus? = nil,
          attachmentPath: String? = nil, attachments: [String] = [], createdAt: Date = Date(),
          parentID: UUID? = nil, revisionOf: UUID? = nil, retryOf: UUID? = nil) {
         self.id = id
@@ -99,6 +103,7 @@ struct ChatMessage: Identifiable, Codable, Equatable {
         self.isStreaming = isStreaming
         self.model = model
         self.toolName = toolName
+        self.toolActivity = toolActivity
         self.toolStatus = toolStatus
         self.attachmentPath = attachmentPath
         self.attachments = attachments
@@ -116,8 +121,10 @@ struct ChatMessage: Identifiable, Codable, Equatable {
         isStreaming = try container.decodeIfPresent(Bool.self, forKey: .isStreaming) ?? false
         model = try container.decodeIfPresent(String.self, forKey: .model)
         toolName = try container.decodeIfPresent(String.self, forKey: .toolName)
+        toolActivity = try container.decodeIfPresent(String.self, forKey: .toolActivity)
         toolStatus = try container.decodeIfPresent(ToolStatus.self, forKey: .toolStatus)
         attachmentPath = try container.decodeIfPresent(String.self, forKey: .attachmentPath)
+        attachmentText = try container.decodeIfPresent(String.self, forKey: .attachmentText)
         attachments = try container.decodeIfPresent([String].self, forKey: .attachments) ?? []
         createdAt = try container.decodeIfPresent(Date.self, forKey: .createdAt) ?? Date()
         parentID = try container.decodeIfPresent(UUID.self, forKey: .parentID)
@@ -130,53 +137,293 @@ struct QueuedPrompt: Identifiable, Codable, Equatable {
     var id = UUID()
     var text: String
     var attachments: [String] = []
+    var attachmentText: String?
     var createdAt = Date()
 
-    private enum CodingKeys: String, CodingKey {
-        case id, text, attachments, createdAt
+    var provider: String?
+    var model: String?
+
+    var destination: Data?
+
+    func canSendAutomatically(provider: String, model: String, destination: Data?) -> Bool {
+        destination != nil && self.destination == destination && self.provider == provider && self.model == model
     }
 
-    init(id: UUID = UUID(), text: String, attachments: [String] = [], createdAt: Date = Date()) {
+    private enum CodingKeys: String, CodingKey {
+        case id, text, attachments, attachmentText, createdAt, provider, model, destination
+    }
+
+    init(id: UUID = UUID(), text: String, attachments: [String] = [], createdAt: Date = Date(),
+         provider: String? = nil, model: String? = nil) {
         self.id = id
         self.text = text
         self.attachments = attachments
         self.createdAt = createdAt
+        self.provider = provider
+        self.model = model
     }
 
     init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         id = try container.decodeIfPresent(UUID.self, forKey: .id) ?? UUID()
         text = try container.decodeIfPresent(String.self, forKey: .text) ?? ""
+        attachmentText = try container.decodeIfPresent(String.self, forKey: .attachmentText)
         attachments = try container.decodeIfPresent([String].self, forKey: .attachments) ?? []
+        destination = try container.decodeIfPresent(Data.self, forKey: .destination)
+        provider = try container.decodeIfPresent(String.self, forKey: .provider)
+        model = try container.decodeIfPresent(String.self, forKey: .model)
         createdAt = try container.decodeIfPresent(Date.self, forKey: .createdAt) ?? Date()
+    }
+}
+
+enum SessionTitleSource: String, Codable {
+    case placeholder, prompt, generated, custom
+}
+
+struct PatchCheckpoint: Codable, Equatable, Sendable {
+    let patch: String
+    let workspace: String
+}
+
+/// A bounded snapshot for the most recent native write in a conversation.
+struct FileWriteCheckpoint: Codable, Equatable, Sendable {
+    static let byteLimit = 256 * 1024
+
+    let path: String
+    let before: Data?
+    let writtenDigest: Data
+    let workspace: String
+
+    static func capture(file: URL, root: URL, written: Data) -> Self? {
+        guard written.count <= byteLimit, let relative = safeRelativePath(file, root: root) else { return nil }
+        do {
+            let before = try contents(file)
+            guard before != written else { return nil }
+            return Self(path: relative, before: before, writtenDigest: Data(SHA256.hash(data: written)), workspace: WorkspacePath.canonical(root).path)
+        } catch {
+            return nil
+        }
+    }
+
+    func restore(in root: URL) throws {
+        let file = root.appendingPathComponent(path).standardizedFileURL
+        guard WorkspacePath.canonical(root).path == workspace,
+              Self.safeRelativePath(file, root: root) == path,
+              let current = try Self.contents(file),
+              Data(SHA256.hash(data: current)) == writtenDigest else {
+            throw ToolError.message("The file changed since Talos wrote it. Review the changes before restoring it.")
+        }
+        if let before {
+            try before.write(to: file, options: .atomic)
+        } else {
+            try FileManager.default.trashItem(at: file, resultingItemURL: nil)
+        }
+    }
+
+    private static func safeRelativePath(_ file: URL, root: URL) -> String? {
+        let base = WorkspacePath.canonical(root).path
+        let path = WorkspacePath.canonical(file).path
+        let lexicalRoot = root.standardizedFileURL.path
+        let lexicalFile = file.standardizedFileURL.path
+        guard lexicalFile.hasPrefix(lexicalRoot + "/") else { return nil }
+        let relative = String(lexicalFile.dropFirst(lexicalRoot.count + 1))
+        guard path == base + "/" + relative,
+              !relative.split(separator: "/").contains(where: { $0.lowercased() == ".git" }) else { return nil }
+        return relative
+    }
+
+    private static func contents(_ file: URL) throws -> Data? {
+        let manager = FileManager.default
+        let attributes: [FileAttributeKey: Any]
+        do {
+            attributes = try manager.attributesOfItem(atPath: file.path)
+        } catch let error as NSError where error.domain == NSCocoaErrorDomain && [NSFileNoSuchFileError, NSFileReadNoSuchFileError].contains(error.code) {
+            return nil
+        }
+        guard attributes[.type] as? FileAttributeType == .typeRegular,
+              let size = attributes[.size] as? NSNumber, size.intValue <= byteLimit else {
+            throw ToolError.message("Only small regular workspace files can be restored.")
+        }
+        let handle = try FileHandle(forReadingFrom: file)
+        defer { try? handle.close() }
+        let data = try handle.read(upToCount: byteLimit + 1) ?? Data()
+        guard data.count <= byteLimit else {
+            throw ToolError.message("The file is too large to restore.")
+        }
+        return data
+    }
+}
+
+/// A single pass over historical turns. Only the current page and rolling
+/// summary need to be held alongside the session snapshot.
+struct CompactionPages: IteratorProtocol {
+    private let messages: [ChatMessage]
+    private let retained: Set<Int>
+    private let limit: Int
+    private var index = 0
+    private var pending: Substring = ""
+
+    static func retainedIndices(_ messages: [ChatMessage]) -> Set<Int> {
+        var indices = Set(messages.indices.suffix(2))
+        if let latest = messages.lastIndex(where: { $0.role == .user }) {
+            indices.insert(latest)
+        }
+        return indices
+    }
+
+    init(_ messages: [ChatMessage], characterLimit: Int) {
+        self.messages = messages
+        retained = Self.retainedIndices(messages)
+        limit = max(1, characterLimit)
+    }
+
+    mutating func next() -> String? {
+        var page = ""
+        var remaining = limit
+        while remaining > 0 {
+            if pending.isEmpty {
+                guard index < messages.count else { break }
+                let position = index
+                index += 1
+                let message = messages[position]
+                if retained.contains(position) || message.role == .system { continue }
+                if message.role == .assistant && message.text.isEmpty { continue }
+                let label = message.role == .tool
+                    ? "Tool result (\(message.toolName ?? "tool"), \(message.toolStatus?.rawValue ?? "unknown"))"
+                    : message.role.rawValue
+                var paths = message.attachments
+                if let path = message.attachmentPath, !paths.contains(path) { paths.append(path) }
+                let files = paths.isEmpty ? "" : "\nAttachments: " + paths.joined(separator: ", ")
+                pending = "\(label):\n\(message.contextText)\(files)\n\n"[...]
+            }
+            let part = pending.prefix(remaining)
+            page.append(contentsOf: part)
+            remaining -= part.count
+            pending = pending[part.endIndex...]
+        }
+        return page.isEmpty ? nil : page
+    }
+}
+
+struct ConversationBudget {
+    let window: Int
+    let output: Int
+
+    init(window: Int?, requestedOutput: Int) {
+        self.window = min(4_000_000, max(1, window ?? 16_384))
+        output = max(1, min(requestedOutput, self.window / 4))
+    }
+
+    var input: Int { max(1, window - output - 128) }
+    var pageCharacters: Int { min(48_000, max(1, window - 512)) }
+    var summaryTokens: Int { min(2048, max(1, window / 6)) }
+
+    /// Keep exact instructions. Only shorten results in the outgoing request,
+    /// retaining both the beginning and final diagnostics of large outputs.
+    func request(_ messages: [ChatMessage]) throws -> [ChatMessage] {
+        var remaining = input - 4 * messages.count
+        var results = 0
+        for message in messages {
+            if message.role == .tool { results += 1 }
+            else { remaining -= TokenEstimator.estimate(message.text) }
+        }
+        guard remaining >= 0 else { throw overflow }
+        var turns = messages
+        for i in turns.indices where turns[i].role == .tool {
+            let allowance = remaining / results
+            let text = turns[i].text
+            if TokenEstimator.estimate(text) > allowance {
+                guard allowance >= 64 else { throw overflow }
+                let marker = "\n[… tool output shortened for context …]\n"
+                let side = (allowance * 4 - marker.count) / 2
+                turns[i].text = String(text.prefix(side)) + marker + text.suffix(side)
+            }
+            remaining -= TokenEstimator.estimate(turns[i].text)
+            results -= 1
+        }
+        return turns
+    }
+
+    private var overflow: ToolError {
+        .message(String(localized: "The conversation exceeds the model’s context window. Shorten the request or choose a larger context window."))
     }
 }
 
 struct Session: Identifiable, Codable, Equatable {
     var id = UUID()
     var title: String
+    var titleSource: SessionTitleSource = .custom
+    var isPinned = false
     var projectPath: String = ""
     var messages: [ChatMessage] = []
     var plan: [PlanStep] = []
     var queue: [QueuedPrompt] = []
+    var chatOnly = false
     var approvedTools: [String] = []
     var archived = false
     var createdAt = Date()
     var updatedAt = Date()
     var forkedFromSessionID: UUID? = nil
     var forkedFromMessageID: UUID? = nil
+    var runCheckpoint: RunCheckpoint? = nil
+    var fileWriteCheckpoint: FileWriteCheckpoint? = nil
+    var patchCheckpoint: PatchCheckpoint? = nil
+    var editHistory = EditHistory()
+    var compactionAnchor: String? = nil
 
-    private enum CodingKeys: String, CodingKey {
-        case id, title, projectPath, messages, plan, queue, approvedTools, archived, createdAt, updatedAt
-        case forkedFromSessionID, forkedFromMessageID
+    var planContext: String? {
+        guard !chatOnly, !plan.isEmpty else { return nil }
+        let open = plan.filter { $0.status != .completed }
+        let completed = plan.count - open.count
+        guard !open.isEmpty else { return nil }
+        var lines = ["Saved plan (progress only, later user requests take priority). \(completed) of \(plan.count) complete."]
+        let ordered = open.filter { $0.status == .inProgress } + open.filter { $0.status == .pending }
+        for step in ordered.prefix(12) {
+            lines.append("- [\(step.status.title)] " + step.title.prefix(160))
+        }
+        if open.count > 12 { lines.append("\(open.count - 12) more pending steps omitted.") }
+        return lines.joined(separator: "\n")
     }
 
-    init(id: UUID = UUID(), title: String, projectPath: String = "", messages: [ChatMessage] = [],
+    mutating func discardEditCheckpoints() {
+        editHistory = EditHistory()
+        fileWriteCheckpoint = nil
+        patchCheckpoint = nil
+        runCheckpoint?.evidence = nil
+        runCheckpoint?.lastToolStatus = nil
+        runCheckpoint?.requestedVerification = nil
+    }
+
+    mutating func clearConversation() {
+        messages = []
+        plan = []
+        queue = []
+        approvedTools = []
+        runCheckpoint = nil
+        discardEditCheckpoints()
+        compactionAnchor = nil
+        forkedFromMessageID = nil
+        forkedFromSessionID = nil
+        if titleSource != .custom {
+            title = String(localized: "New chat")
+            titleSource = .placeholder
+        }
+        updatedAt = Date()
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id, title, titleSource, isPinned, projectPath, messages, plan, queue, chatOnly, approvedTools, archived, createdAt, updatedAt
+        case forkedFromSessionID, forkedFromMessageID, runCheckpoint, fileWriteCheckpoint, patchCheckpoint, editHistory, compactionAnchor
+    }
+
+    init(id: UUID = UUID(), title: String, titleSource: SessionTitleSource = .custom, isPinned: Bool = false, projectPath: String = "", messages: [ChatMessage] = [],
          plan: [PlanStep] = [], queue: [QueuedPrompt] = [], approvedTools: [String] = [],
          archived: Bool = false, createdAt: Date = Date(), updatedAt: Date = Date(),
          forkedFromSessionID: UUID? = nil, forkedFromMessageID: UUID? = nil) {
         self.id = id
         self.title = title
+        self.titleSource = titleSource
+        self.isPinned = isPinned
         self.projectPath = projectPath
         self.messages = messages
         self.plan = plan
@@ -193,16 +440,62 @@ struct Session: Identifiable, Codable, Equatable {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         id = try container.decodeIfPresent(UUID.self, forKey: .id) ?? UUID()
         title = try container.decodeIfPresent(String.self, forKey: .title) ?? "New Task"
+        // Old titles may have been manually named. Never overwrite them.
+        titleSource = try container.decodeIfPresent(SessionTitleSource.self, forKey: .titleSource) ?? .custom
+        isPinned = try container.decodeIfPresent(Bool.self, forKey: .isPinned) ?? false
         projectPath = try container.decodeIfPresent(String.self, forKey: .projectPath) ?? ""
         messages = try container.decodeIfPresent([ChatMessage].self, forKey: .messages) ?? []
         plan = try container.decodeIfPresent([PlanStep].self, forKey: .plan) ?? []
         queue = try container.decodeIfPresent([QueuedPrompt].self, forKey: .queue) ?? []
+        chatOnly = try container.decodeIfPresent(Bool.self, forKey: .chatOnly) ?? false
         approvedTools = try container.decodeIfPresent([String].self, forKey: .approvedTools) ?? []
         archived = try container.decodeIfPresent(Bool.self, forKey: .archived) ?? false
         createdAt = try container.decodeIfPresent(Date.self, forKey: .createdAt) ?? Date()
         updatedAt = try container.decodeIfPresent(Date.self, forKey: .updatedAt) ?? createdAt
         forkedFromSessionID = try container.decodeIfPresent(UUID.self, forKey: .forkedFromSessionID)
         forkedFromMessageID = try container.decodeIfPresent(UUID.self, forKey: .forkedFromMessageID)
+        runCheckpoint = try container.decodeIfPresent(RunCheckpoint.self, forKey: .runCheckpoint)
+        fileWriteCheckpoint = try container.decodeIfPresent(FileWriteCheckpoint.self, forKey: .fileWriteCheckpoint)
+        editHistory = try container.decodeIfPresent(EditHistory.self, forKey: .editHistory) ?? EditHistory()
+        patchCheckpoint = try container.decodeIfPresent(PatchCheckpoint.self, forKey: .patchCheckpoint)
+        compactionAnchor = try container.decodeIfPresent(String.self, forKey: .compactionAnchor)
+    }
+
+    @discardableResult
+    mutating func applyGeneratedTitle(_ value: String, replacing expectedTitle: String) -> Bool {
+        guard titleSource == .prompt, title == expectedTitle else { return false }
+        title = value
+        titleSource = .generated
+        return true
+    }
+
+    mutating func move(toProjectPath path: String) {
+        guard projectPath != path else { return }
+        projectPath = path
+        discardEditCheckpoints()
+        runCheckpoint?.resumeAfterRelaunch = false
+        approvedTools = []
+        updatedAt = Date()
+    }
+
+    @discardableResult
+    mutating func applyCompaction(_ summary: String, replacing snapshot: [ChatMessage]) -> Bool {
+        let cleaned = summary.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleaned.isEmpty, messages == snapshot else { return false }
+        if compactionAnchor == nil, let first = snapshot.first(where: { $0.role == .user }) {
+            compactionAnchor = String(first.text.prefix(8_000))
+        }
+        let retained = CompactionPages.retainedIndices(snapshot).sorted().map { snapshot[$0] }
+        messages = [ChatMessage(role: .assistant,
+                               text: "Earlier conversation summary:\n\(cleaned)", model: "Context summary")] + retained
+        updatedAt = Date()
+        return true
+    }
+
+    mutating func stopStreaming() {
+        guard let last = messages.lastIndex(where: { $0.isStreaming }) else { return }
+        if messages[last].text.isEmpty { messages[last].text = "Stopped." }
+        messages[last].isStreaming = false
     }
 
     var preview: String {
@@ -283,7 +576,7 @@ enum TokenEstimator {
 
     static func estimate(_ messages: [ChatMessage]) -> Int {
         messages.reduce(0) { total, message in
-            total + estimate(message.text) + 4
+            total + estimate(message.contextText) + 4
         }
     }
 
@@ -334,11 +627,18 @@ enum SlashCommands {
         SlashCommand(id: "/pr", detail: "Create or review a GitHub pull request"),
         SlashCommand(id: "/review", detail: "Review working tree changes"),
         SlashCommand(id: "/subagent", detail: "Delegate a read-only research task"),
+        SlashCommand(id: "/implement-parallel", detail: "Run two or three coding tasks in separate local worktrees"),
         SlashCommand(id: "/fanout", detail: "Run parallel read-only research tasks"),
+        SlashCommand(id: "/goal-run", detail: "Run a goal with a larger budget and safe relaunch recovery"),
         SlashCommand(id: "/security-review", detail: "Review changes for security risks"),
         SlashCommand(id: "/rewind", detail: "Remove the last turn"),
+        SlashCommand(id: "/undo-patch", detail: "Preview or reverse the latest native patch"),
+        SlashCommand(id: "/undo-turn", detail: "Review and undo file edits from the latest tracked turn"),
+        SlashCommand(id: "/agents", detail: "List configured specialists"),
+        SlashCommand(id: "/undo-edit", detail: "Review or undo the latest native file write"),
         SlashCommand(id: "/export", detail: "Export this task as Markdown"),
         SlashCommand(id: "/doctor", detail: "Check local configuration"),
+        SlashCommand(id: "/instructions", detail: "Open active project instructions"),
         SlashCommand(id: "/init", detail: "Create AGENTS.md"),
         SlashCommand(id: "/resume", detail: "List recent tasks"),
         SlashCommand(id: "/memory", detail: "Edit persistent memories and goals"),
@@ -352,8 +652,6 @@ enum SlashCommands {
         SlashCommand(id: "/marketplace", detail: "Browse the plugin marketplace"),
         SlashCommand(id: "/profiles", detail: "Switch or edit config profiles"),
         SlashCommand(id: "/policy", detail: "Show the managed policy"),
-        SlashCommand(id: "/cloud", detail: "Manage self-hosted cloud tasks"),
-        SlashCommand(id: "/app-server", detail: "Configure the app server"),
         SlashCommand(id: "/hooks", detail: "Configure event hooks"),
         SlashCommand(id: "/mcp", detail: "List connected MCP tools"),
         SlashCommand(id: "/remote", detail: "Show the phone-control URL"),
@@ -448,19 +746,278 @@ enum SandboxMode: String, CaseIterable, Identifiable, Codable {
     }
 }
 
+/// Stream text for display, but require a successful end before parsing tools.
+struct HostedResponseStream {
+    enum Format { case chat, responses, anthropic }
+    let format: Format
+    private var stopped = false
+    private var prompt: Int?
+    private var responseText = ""
+    private(set) var finished = false
+    private(set) var usage: TokenUsage?
 
-enum SidebarGrouping: String, CaseIterable, Identifiable, Codable {
-    case date
-    case project
-    case none
+    init(_ format: Format) { self.format = format }
 
-    var id: String { rawValue }
+    private var invalid: ToolError {
+        .message(String(localized: "The provider returned an invalid response."))
+    }
+    private var incomplete: ToolError {
+        .message(String(localized: "The provider stopped before completing the reply."))
+    }
 
-    var title: String {
-        switch self {
-        case .date: return String(localized: "Date")
-        case .project: return String(localized: "Project")
-        case .none: return String(localized: "None")
+    mutating func receive(_ line: String) throws -> String? {
+        guard !finished else { throw invalid }
+        guard line.hasPrefix("data:") else {
+            if line.isEmpty || [":", "event:", "id:", "retry:"].contains(where: line.hasPrefix) { return nil }
+            throw invalid
         }
+        let raw = line.dropFirst(5).trimmingCharacters(in: .whitespaces)
+        if raw == "[DONE]" {
+            guard format == .chat else { throw incomplete }
+            finished = true
+            return nil
+        }
+        guard let event = try? JSONSerialization.jsonObject(with: Data(raw.utf8)) as? [String: Any] else {
+            throw invalid
+        }
+        if let error = event["error"], !(error is NSNull) { throw incomplete }
+        let type = event["type"] as? String
+        if type == "error" { throw incomplete }
+        switch format {
+        case .chat:
+            if let counts = event["usage"] as? [String: Any] {
+                record(counts["prompt_tokens"] as? Int, counts["completion_tokens"] as? Int)
+            }
+            guard let choices = event["choices"] as? [[String: Any]] else { throw invalid }
+            guard let choice = choices.first else { return nil }
+            guard !stopped else { throw invalid }
+            if let reason = choice["finish_reason"], !(reason is NSNull) {
+                guard reason as? String == "stop" else { throw incomplete }
+                stopped = true // Usage can arrive in a final chunk with empty choices.
+            }
+            guard let delta = choice["delta"] as? [String: Any] else {
+                if stopped { return nil }
+                throw invalid
+            }
+            guard let content = delta["content"], !(content is NSNull) else { return nil }
+            guard let text = content as? String else { throw invalid }
+            return text
+        case .responses:
+            guard let type else { throw invalid }
+            switch type {
+            case "response.output_text.delta":
+                guard let text = event["delta"] as? String else { throw invalid }
+                responseText += text
+                return text
+            case "response.completed":
+                guard let response = event["response"] as? [String: Any] else { throw invalid }
+                if let status = response["status"] as? String, status != "completed" { throw incomplete }
+                if let error = response["error"], !(error is NSNull) { throw incomplete }
+                if let details = response["incomplete_details"], !(details is NSNull) { throw incomplete }
+                // Some gateways buffer output until completion. Never duplicate
+                // a streamed tool call or run it if the final text disagrees.
+                let snapshot = try assistantSnapshot(response)
+                if !responseText.isEmpty, let snapshot, !snapshot.utf8.elementsEqual(responseText.utf8) {
+                    throw incomplete
+                }
+                if let counts = response["usage"] as? [String: Any] {
+                    record(counts["input_tokens"] as? Int, counts["output_tokens"] as? Int)
+                }
+                finished = true
+                return responseText.isEmpty ? snapshot : nil
+            case "response.incomplete", "response.failed", "response.cancelled": throw incomplete
+            default: break
+            }
+        case .anthropic:
+            guard let type else { throw invalid }
+            switch type {
+            case "message_start":
+                let message = event["message"] as? [String: Any]
+                let counts = message?["usage"] as? [String: Any]
+                prompt = counts.flatMap(Self.anthropicInput)
+            case "content_block_start":
+                guard let block = event["content_block"] as? [String: Any] else { throw invalid }
+                if block["type"] as? String == "text" {
+                    guard let text = block["text"] as? String else { throw invalid }
+                    return text.isEmpty ? nil : text
+                }
+            case "content_block_delta":
+                guard let delta = event["delta"] as? [String: Any],
+                      let kind = delta["type"] as? String else { throw invalid }
+                if kind == "text_delta" {
+                    guard let text = delta["text"] as? String else { throw invalid }
+                    return text
+                }
+            case "message_delta":
+                let delta = event["delta"] as? [String: Any]
+                if let reason = delta?["stop_reason"] as? String {
+                    guard reason == "end_turn" || reason == "stop_sequence" else { throw incomplete }
+                }
+                let counts = event["usage"] as? [String: Any]
+                record(prompt, counts?["output_tokens"] as? Int)
+            case "message_stop": finished = true
+            default: break
+            }
+        }
+        return nil
+    }
+
+    private func assistantSnapshot(_ response: [String: Any]) throws -> String? {
+        guard let output = response["output"] else { return nil }
+        guard let items = output as? [[String: Any]] else { throw invalid }
+        var text = ""
+        for item in items where item["type"] as? String == "message" {
+            guard item["role"] as? String == "assistant", let content = item["content"] as? [[String: Any]]
+            else { throw invalid }
+            if let status = item["status"] as? String, status != "completed" { throw incomplete }
+            for part in content where part["type"] as? String == "output_text" {
+                guard let value = part["text"] as? String else { throw invalid }
+                text += value
+            }
+        }
+        return text
+    }
+
+    // Anthropic reports cache reads and writes separately from uncached input.
+    private static func anthropicInput(_ counts: [String: Any]) -> Int? {
+        guard var total = counts["input_tokens"] as? Int, total >= 0 else { return nil }
+        for key in ["cache_read_input_tokens", "cache_creation_input_tokens"] {
+            guard let count = counts[key] as? Int else { continue }
+            guard count >= 0, total <= Int.max - count else { return nil }
+            total += count
+        }
+        return total
+    }
+
+    private mutating func record(_ input: Int?, _ output: Int?) {
+        guard let input, let output, input >= 0, output >= 0, input <= Int.max - output else { return }
+        usage = TokenUsage(prompt: input, completion: output, estimated: false)
+    }
+
+    func validateEnd() throws {
+        guard finished || stopped else { throw URLError(.networkConnectionLost) }
+    }
+}
+
+/// Decode one Ollama response. Only complete streams may reach tool parsing.
+struct LocalResponseStream {
+    private struct Event: Decodable {
+        struct Message: Decodable {
+            struct NativeCall: Decodable {}
+            let content: String?
+            let tool_calls: [NativeCall]?
+        }
+        let message: Message?
+        let error: String?
+        let done: Bool?
+        let done_reason: String?
+        let prompt_eval_count: Int?
+        let eval_count: Int?
+    }
+
+    private let decoder = JSONDecoder()
+    private var pending = ""
+    private var insideReasoning = false
+    private var visibleText = ""
+    private var nativeCalls: [String] = []
+    private(set) var finished = false
+    private(set) var usage: TokenUsage?
+
+    mutating func receive(_ data: Data) throws -> String {
+        guard !finished, let event = try? decoder.decode(Event.self, from: data) else {
+            throw ToolError.message(String(localized: "The local model returned an invalid response."))
+        }
+        if let message = event.error { throw ToolError.message(message) }
+        if event.message?.tool_calls?.isEmpty == false {
+            try collectNativeCalls(data)
+        }
+        let visible = filter(event.message?.content ?? "")
+        visibleText += visible
+        guard event.done == true else { return visible }
+        if event.done_reason == "length" {
+            throw ToolError.message(String(localized: "The local model reached its output limit. Try a larger response budget."))
+        }
+        guard event.done_reason == nil || event.done_reason == "stop" else {
+            throw ToolError.message(String(localized: "The provider stopped before completing the reply."))
+        }
+        if let prompt = event.prompt_eval_count, let completion = event.eval_count,
+           prompt >= 0, completion >= 0, prompt <= Int.max - completion {
+            usage = TokenUsage(prompt: prompt, completion: completion, estimated: false)
+        }
+        let tail = insideReasoning ? "" : pending
+        let suffix = try nativeSuffix(after: visibleText + tail)
+        finished = true
+        return visible + tail + suffix
+    }
+
+    // Ollama can emit structured calls even when the prompt requests text
+    // fences. Buffer them until a clean stop, then use the normal parser and
+    // approval path. Never execute function payloads from partial events.
+    private mutating func collectNativeCalls(_ data: Data) throws {
+        let invalid = ToolError.message(String(localized: "The local model returned an invalid response."))
+        guard let root = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let message = root["message"] as? [String: Any],
+              let calls = message["tool_calls"] as? [[String: Any]],
+              nativeCalls.count + calls.count <= 8 else { throw invalid }
+        for call in calls {
+            guard var function = call["function"] as? [String: Any] else { throw invalid }
+            // Gemma may wrap the requested {name, arguments} envelope in a
+            // function named "tool". Only unwrap that exact shape, once.
+            if function["name"] as? String == "tool",
+               let nested = function["arguments"] as? [String: Any],
+               Set(nested.keys) == ["name", "arguments"] {
+                function = nested
+            }
+            guard let name = function["name"] as? String,
+                  !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                  let arguments = function["arguments"] as? [String: Any] else { throw invalid }
+            let encoded = try JSONSerialization.data(withJSONObject: ["name": name, "arguments": arguments],
+                                                     options: [.sortedKeys])
+            let json = String(decoding: encoded, as: UTF8.self)
+            guard !nativeCalls.contains(json) else { throw invalid }
+            nativeCalls.append(json)
+        }
+    }
+
+    private func nativeSuffix(after text: String) throws -> String {
+        guard !nativeCalls.isEmpty else { return "" }
+        let suffix = nativeCalls.map { "\n```tool\n" + $0 + "\n```" }.joined()
+        let parsed = ToolParser.extractAll(from: text + suffix)
+        let expected = ToolParser.extractAll(from: suffix)
+        guard parsed.rejectedCallCount == 0, parsed.calls.count == nativeCalls.count,
+              parsed.calls.elementsEqual(expected.calls, by: {
+                  $0.name == $1.name && $0.arguments == $1.arguments
+              }) else {
+            // Ambiguous hybrid response. Never replay a write in two formats.
+            throw ToolError.message(String(localized: "The local model returned an invalid response."))
+        }
+        return suffix
+    }
+
+    func requireCompletion() throws {
+        guard finished else { throw URLError(.networkConnectionLost) }
+    }
+
+    /// Retain only a possible partial delimiter between events, including
+    /// inside a reasoning block so a split closing tag cannot hide the reply.
+    private mutating func filter(_ text: String) -> String {
+        var rest = (pending + text)[...]
+        pending = ""
+        var result = ""
+        while !rest.isEmpty {
+            let tag = insideReasoning ? "</think>" : "<think>"
+            if let range = rest.range(of: tag) {
+                if !insideReasoning { result += rest[..<range.lowerBound] }
+                rest = rest[range.upperBound...]
+                insideReasoning.toggle()
+                continue
+            }
+            var suffix = rest.suffix(tag.count - 1)
+            while !suffix.isEmpty && !tag.hasPrefix(suffix) { suffix = suffix.dropFirst() }
+            pending = String(suffix)
+            if !insideReasoning { result += rest[..<suffix.startIndex] }
+            break
+        }
+        return result
     }
 }

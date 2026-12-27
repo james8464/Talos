@@ -26,6 +26,7 @@ struct PatchFilePreview: Identifiable, Sendable {
     let isNew: Bool
     let isDeleted: Bool
     let isBinary: Bool
+    let hasCanonicalHeaders: Bool
     let hunks: [PatchHunkPreview]
 
     var changeLabel: String {
@@ -66,32 +67,45 @@ struct PatchPreview: Sendable {
     }
 
     static func parse(_ patch: String) -> PatchPreview {
-        let lines = patch.components(separatedBy: "\n")
+        let lines = patch.replacingOccurrences(of: "\r\n", with: "\n").components(separatedBy: "\n")
         var blocks: [[String]] = []
-        if patch.contains("diff --git ") {
-            for line in lines {
-                if line.hasPrefix("diff --git ") {
-                    blocks.append([line])
-                } else if !blocks.isEmpty {
-                    blocks[blocks.count - 1].append(line)
-                }
+        var current: [String] = []
+        var hasHeaders = false
+        var oldRemaining = 0
+        var newRemaining = 0
+        for (index, line) in lines.enumerated() {
+            // Within a hunk a removed "-- text" and added "++ text"
+            // look exactly like a pair of file headers.
+            let gitHeader = line.hasPrefix("diff --git ")
+            let headers = oldRemaining == 0 && newRemaining == 0 &&
+                line.hasPrefix("--- ") && index + 1 < lines.count && lines[index + 1].hasPrefix("+++ ")
+            if gitHeader || (headers && hasHeaders) {
+                if !current.isEmpty { blocks.append(current) }
+                current = []
+                hasHeaders = false
+                oldRemaining = 0
+                newRemaining = 0
             }
-        } else {
-            var current: [String] = []
-            var index = 0
-            while index < lines.count {
-                let line = lines[index]
-                let next = index + 1 < lines.count ? lines[index + 1] : ""
-                if line.hasPrefix("--- "), next.hasPrefix("+++ "), !current.isEmpty {
-                    blocks.append(current)
-                    current = []
+            if headers { hasHeaders = true }
+            if line.hasPrefix("@@ ") {
+                let fields = line.split(separator: " ")
+                if fields.count >= 4 {
+                    oldRemaining = hunkCount(fields[1])
+                    newRemaining = hunkCount(fields[2])
                 }
-                current.append(line)
-                index += 1
+            } else {
+                if oldRemaining > 0 && (line.hasPrefix(" ") || line.hasPrefix("-")) { oldRemaining -= 1 }
+                if newRemaining > 0 && (line.hasPrefix(" ") || line.hasPrefix("+")) { newRemaining -= 1 }
             }
-            if !current.isEmpty { blocks.append(current) }
+            current.append(line)
         }
+        if !current.isEmpty { blocks.append(current) }
         return PatchPreview(files: blocks.compactMap(parseBlock), rawLineCount: lines.count)
+    }
+
+    private static func hunkCount(_ range: Substring) -> Int {
+        guard let comma = range.firstIndex(of: ",") else { return 1 }
+        return max(0, Int(range[range.index(after: comma)...]) ?? 0)
     }
 
     private static func parseBlock(_ block: [String]) -> PatchFilePreview? {
@@ -101,6 +115,7 @@ struct PatchPreview: Sendable {
         var isNew = false
         var isDeleted = false
         var isBinary = false
+        var headers: [String] = []
         var hunks: [PatchHunkPreview] = []
         var hunkHeader = ""
         var hunkLines: [PatchLinePreview] = []
@@ -118,6 +133,7 @@ struct PatchPreview: Sendable {
                 continue
             }
             if hunkHeader.isEmpty, line.hasPrefix("--- ") {
+                headers.append(line)
                 let candidate = cleanedPath(String(line.dropFirst(4)))
                 if candidate == "/dev/null" {
                     isNew = true
@@ -127,6 +143,7 @@ struct PatchPreview: Sendable {
                 continue
             }
             if hunkHeader.isEmpty, line.hasPrefix("+++ ") {
+                headers.append(line)
                 let candidate = cleanedPath(String(line.dropFirst(4)))
                 if candidate == "/dev/null" {
                     isDeleted = true
@@ -164,6 +181,10 @@ struct PatchPreview: Sendable {
         }
         finishHunk()
         guard !path.isEmpty else { return nil }
+        // Match raw header pairs here, where hunk payloads such as SQL
+        // comments are already distinguished from paths.
+        let old = isNew ? "/dev/null" : "a/" + path
+        let new = isDeleted ? "/dev/null" : "b/" + path
         return PatchFilePreview(
             path: path,
             added: added,
@@ -171,6 +192,7 @@ struct PatchPreview: Sendable {
             isNew: isNew,
             isDeleted: isDeleted,
             isBinary: isBinary,
+            hasCanonicalHeaders: headers == ["--- " + old, "+++ " + new],
             hunks: hunks
         )
     }

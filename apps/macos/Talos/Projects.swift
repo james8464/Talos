@@ -1,76 +1,5 @@
 import Foundation
 
-struct Project: Identifiable, Codable, Equatable {
-    var id = UUID()
-    var path: String
-    var name: String
-    var lastOpened = Date()
-}
-
-@MainActor
-final class ProjectStore: ObservableObject {
-    @Published private(set) var projects: [Project] = []
-
-    private var directory: URL {
-        let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
-            ?? FileManager.default.temporaryDirectory
-        return support.appendingPathComponent("Talos", isDirectory: true)
-    }
-
-    private var fileURL: URL {
-        directory.appendingPathComponent("projects.json")
-    }
-
-    init() {
-        load()
-    }
-
-    var sorted: [Project] {
-        projects.sorted { $0.lastOpened > $1.lastOpened }
-    }
-
-    @discardableResult
-    func open(path: String) -> Project {
-        let url = URL(fileURLWithPath: path, isDirectory: true).standardizedFileURL
-        if let index = projects.firstIndex(where: { $0.path == url.path }) {
-            projects[index].lastOpened = Date()
-            let project = projects[index]
-            save()
-            return project
-        }
-        let project = Project(
-            path: url.path,
-            name: url.lastPathComponent.isEmpty ? url.path : url.lastPathComponent
-        )
-        projects.append(project)
-        save()
-        return project
-    }
-
-    func remove(_ project: Project) {
-        projects.removeAll { $0.id == project.id }
-        save()
-    }
-
-    private func load() {
-        guard let data = try? Data(contentsOf: fileURL),
-              let decoded = try? JSONDecoder().decode([Project].self, from: data) else {
-            return
-        }
-        projects = decoded
-    }
-
-    private func save() {
-        guard let data = try? JSONEncoder().encode(projects) else { return }
-        do {
-            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-            try data.write(to: fileURL, options: .atomic)
-        } catch {
-            // Project history is best-effort; the workspace path remains the source of truth.
-        }
-    }
-}
-
 struct FileNode: Identifiable, Hashable, Sendable {
     let url: URL
     let isDirectory: Bool
@@ -142,7 +71,7 @@ enum ProjectFileTree {
     static func relativePath(of url: URL, in root: URL) -> String {
         let rootPath = root.standardizedFileURL.path
         let path = url.standardizedFileURL.path
-        guard path.hasPrefix(rootPath) else { return path }
+        guard path == rootPath || path.hasPrefix(rootPath + "/") else { return path }
         return String(path.dropFirst(rootPath.count)).trimmingCharacters(in: CharacterSet(charactersIn: "/"))
     }
 }
@@ -163,8 +92,7 @@ enum DocumentWriter {
         let ext = format.lowercased()
         let fileName = trimmed.contains(".") ? trimmed : "\(trimmed).\(ext)"
         let url = workspace.appendingPathComponent(fileName).standardizedFileURL
-        let rootPath = workspace.standardizedFileURL.path
-        guard url.path == rootPath || url.path.hasPrefix(rootPath + "/") else {
+        guard WorkspacePath.contains(url, in: workspace) else {
             throw ToolError.message("New files must stay inside the project folder.")
         }
         try FileManager.default.createDirectory(

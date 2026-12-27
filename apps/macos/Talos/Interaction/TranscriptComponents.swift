@@ -24,7 +24,7 @@ struct TranscriptScrollObserver: NSViewRepresentable {
             observation = nil
             guard window != nil else { return }
             DispatchQueue.main.async { [weak self] in
-                guard let self, let scroll = enclosingScrollView else { return }
+                guard let self, window != nil, observation == nil, let scroll = enclosingScrollView else { return }
                 observation = NotificationCenter.default.addObserver(
                     forName: NSScrollView.didLiveScrollNotification, object: scroll, queue: .main
                 ) { [weak self, weak scroll] _ in
@@ -84,6 +84,7 @@ private struct TranscriptCodeBlock: View {
     let language: String
     let fontSize: Double
     @State private var copied = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -100,6 +101,7 @@ private struct TranscriptCodeBlock: View {
                     Label(copied ? String(localized: "Copied") : String(localized: "Copy Code"),
                           systemImage: copied ? "checkmark" : "doc.on.doc")
                 }
+                .contentTransition(reduceMotion ? .identity : .symbolEffect(.replace))
                 .buttonStyle(.borderless)
                 .font(.caption)
                 .accessibilityLabel(copied ? String(localized: "Copied") : String(localized: "Copy Code"))

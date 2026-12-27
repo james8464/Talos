@@ -1,13 +1,53 @@
-.PHONY: build cli test run project clean check ax-audit semantic-eval semantic-heldout localization-check localization-coverage localization-eval
+.PHONY: build release-local agent-live agent-edit agent-guided agent-capable agent-stress agent-smoke test test-xcode run project clean check ax-audit semantic-eval semantic-heldout localization-check localization-coverage localization-eval localization-test localization-format-eval
+
+QA_DIR := $(CURDIR)/apps/macos/.build/qa
+TEST_DERIVED_DATA := $(QA_DIR)/xctest
+MACOS_PROJECT := apps/macos/Talos.xcodeproj
+SWIFT_QA := swiftc -module-cache-path "$(QA_DIR)/module-cache"
 
 build:
-	cd apps/macos && xcodebuild -project Talos.xcodeproj -scheme Talos -configuration Debug -derivedDataPath .build CODE_SIGNING_ALLOWED=NO build
+	@cd apps/macos && if [ -n "$$TALOS_SIGN_IDENTITY" ]; then \
+	  xcodebuild -project Talos.xcodeproj -scheme Talos -configuration Debug -derivedDataPath .build \
+	    CODE_SIGNING_ALLOWED=YES CODE_SIGN_IDENTITY="$$TALOS_SIGN_IDENTITY" build; \
+	else \
+	  xcodebuild -project Talos.xcodeproj -scheme Talos -configuration Debug -derivedDataPath .build CODE_SIGNING_ALLOWED=NO build; \
+	fi
 
-cli:
-	cd apps/macos && xcodebuild -project Talos.xcodeproj -scheme TalosCLI -configuration Debug -derivedDataPath .build CODE_SIGNING_ALLOWED=NO build
+release-local:
+	xcodebuild -project "$(MACOS_PROJECT)" -scheme Talos -configuration Release -destination 'generic/platform=macOS' \
+	  -derivedDataPath "$(QA_DIR)/release" CODE_SIGNING_ALLOWED=NO build
+	mkdir -p "$(CURDIR)/apps/macos/.build/Release"
+	ditto "$(QA_DIR)/release/Build/Products/Release/Talos.app" "$(CURDIR)/apps/macos/.build/Release/Talos.app"
+	codesign --force --sign - "$(CURDIR)/apps/macos/.build/Release/Talos.app"
+	codesign --verify --deep --strict "$(CURDIR)/apps/macos/.build/Release/Talos.app"
 
 test:
-	cd apps/macos && xcodebuild test -project Talos.xcodeproj -scheme TalosTests -configuration Debug -derivedDataPath .build CODE_SIGNING_ALLOWED=NO
+	xcodebuild -project "$(MACOS_PROJECT)" -scheme TalosTests -configuration Debug -destination 'platform=macOS' \
+	  -derivedDataPath "$(TEST_DERIVED_DATA)" CODE_SIGNING_ALLOWED=NO build-for-testing
+	"$$(xcode-select -p)/Platforms/MacOSX.platform/Developer/Library/Xcode/Agents/xctest" \
+	  "$(TEST_DERIVED_DATA)/Build/Products/Debug/TalosTests.xctest"
+
+agent-smoke: build
+	python3 -B apps/macos/Tools/AgentSmoke/run.py
+
+agent-live: build
+	python3 -B apps/macos/Tools/LiveAgent/run.py
+
+agent-edit agent-guided: build
+	python3 -B apps/macos/Tools/LiveAgent/run.py $(@:agent-%=%)
+
+LIVE_MODEL ?= gemma4:12b
+agent-capable: build
+	@result=0; for mode in plain edit project; do \
+	  python3 -B apps/macos/Tools/LiveAgent/run.py "$$mode" "$(LIVE_MODEL)" || result=1; \
+	done; exit $$result
+
+agent-stress: build
+	TALOS_SMOKE_CYCLES=50 python3 -B apps/macos/Tools/AgentSmoke/run.py
+
+test-xcode:
+	xcodebuild -project "$(MACOS_PROJECT)" -scheme TalosTests -configuration Debug -destination 'platform=macOS' \
+	  -derivedDataPath "$(QA_DIR)/xcode-test" CODE_SIGNING_ALLOWED=NO test
 
 run: build
 	open apps/macos/.build/Build/Products/Debug/Talos.app
@@ -19,25 +59,39 @@ clean:
 	rm -rf apps/macos/.build
 
 semantic-heldout:
-	swiftc -O apps/macos/Talos/SemanticIndex.swift apps/macos/Tools/SemanticEval/HeldOut/main.swift -o /tmp/talos-semantic-heldout
-	/tmp/talos-semantic-heldout .
+	mkdir -p "$(QA_DIR)"
+	$(SWIFT_QA) -O apps/macos/Talos/SemanticIndex.swift apps/macos/Tools/SemanticEval/HeldOut/main.swift -o "$(QA_DIR)/semantic-heldout"
+	"$(QA_DIR)/semantic-heldout" .
 
 localization-check:
-	python3 apps/macos/Tools/localization_check.py
+	python3 -B apps/macos/Tools/localization_check.py
 
 localization-coverage:
-	python3 apps/macos/Tools/localization_coverage.py
+	python3 -B apps/macos/Tools/localization_coverage.py
+
+localization-test:
+	python3 -B -m unittest discover -s apps/macos/Tools -p 'test_localization.py'
+
+localization-format-eval:
+	mkdir -p "$(QA_DIR)/localization-format.bundle"
+	xcrun xcstringstool compile apps/macos/Talos/Localizable.xcstrings --output-directory "$(QA_DIR)/localization-format.bundle"
+	$(SWIFT_QA) apps/macos/Tools/LocalizationFormatEval/main.swift -o "$(QA_DIR)/localization-format-eval"
+	"$(QA_DIR)/localization-format-eval" "$(QA_DIR)/localization-format.bundle"
 
 localization-eval:
-	swiftc apps/macos/Tools/LocalizationEval/main.swift -o /tmp/talos-localization-eval
-	/tmp/talos-localization-eval
+	mkdir -p "$(QA_DIR)"
+	$(SWIFT_QA) apps/macos/Tools/LocalizationEval/main.swift -o "$(QA_DIR)/localization-eval"
+	"$(QA_DIR)/localization-eval" $(if $(APP), "$(APP)")
 
 semantic-eval:
-	swiftc -O apps/macos/Talos/SemanticIndex.swift apps/macos/Tools/SemanticEval/main.swift -o /tmp/talos-semantic-eval
-	/tmp/talos-semantic-eval .
+	mkdir -p "$(QA_DIR)"
+	$(SWIFT_QA) -O apps/macos/Talos/SemanticIndex.swift apps/macos/Tools/SemanticEval/main.swift -o "$(QA_DIR)/semantic-eval"
+	"$(QA_DIR)/semantic-eval" .
 
 ax-audit:
-	swiftc apps/macos/Tools/AXAudit.swift -o /tmp/talos-ax-audit
-	/tmp/talos-ax-audit $$(pgrep -f "Talos.app/Contents/MacOS/Talos" | head -1)
+	@pid="$(PID)"; if [ -z "$$pid" ]; then pid=$$(pgrep -x Talos || true); fi; \
+	  case "$$pid" in ''|*[!0-9]*) echo 'Start one Talos instance or pass PID=<Talos process ID>.' >&2; exit 2 ;; esac; \
+	  mkdir -p "$(QA_DIR)" && $(SWIFT_QA) apps/macos/Tools/AXAudit.swift -o "$(QA_DIR)/ax-audit" && \
+	  "$(QA_DIR)/ax-audit" "$$pid"
 
-check: build test
+check: localization-check localization-coverage localization-test localization-format-eval agent-smoke test semantic-heldout

@@ -22,38 +22,67 @@ SAME_IN_FRENCH = {
     "Version", "Document", "Documents", "Configuration", "Message", "Messages",
     "Session", "Sessions", "Profile", "Profiles", "Plugin", "Plugins",
     "Prompt", "Prompts", "Type", "Format", "Nom", "Simple", "Important",
-    "Options", "Actions", "Éditeur", "Client", "Service", "Services",
+    "Options", "Actions", "Suggestions", "Éditeur", "Client", "Service", "Services",
     "Cloud · %@", "Plan", "Hooks", "Vision", "Images", "Shell", "Web", "Index",
     "Local", "Microphone", "Marketplace", "Arguments", "Port", "Hook", "Worker",
-    "Source", "Signature", "Diagnostics", "Worktrees", "Fork", "Base",
-    "Version %@", "%lld local", " · %lld cloud", "vision", "Assistant",
+    "Terminal", "Image", "Source", "Signature", "Diagnostics", "Worktrees", "Fork", "Base",
+    "Version %@", "%lld document", "%lld documents", "%lld local", " · %lld cloud", "vision", "Assistant",
 }
-PLACEHOLDER = re.compile(r"%(?:\d+\$)?(?:lld|ld|d|@|f|s)")
+PLACEHOLDER = re.compile(r"%%|%(?:(\d+)\$)?[-+ #0]*(?:\d+)?(?:\.\d+)?(lld|llu|ld|lu|d|u|@|f|s)")
 
-data = json.loads(CATALOG.read_text(encoding="utf-8"))
-strings = data.get("strings", {})
-errors = []
-translated = 0
+def placeholders(value):
+    """Compare argument positions/types, allowing translations to reorder them."""
+    result = []
+    implicit = 0
+    for match in PLACEHOLDER.finditer(value):
+        if match.group(0) == "%%":
+            continue
+        implicit += 1
+        result.append((int(match.group(1) or implicit), match.group(2)))
+    return sorted(result)
 
-for key, entry in strings.items():
-    unit = entry.get("localizations", {}).get(LOCALE, {}).get("stringUnit", {})
-    value = unit.get("value")
-    if not value:
-        errors.append(f"missing {LOCALE} translation: {key!r}")
-        continue
-    translated += 1
-    if value.strip() == key.strip() and key not in BRAND_ONLY and key not in SAME_IN_FRENCH:
-        errors.append(f"untranslated English fallback: {key!r}")
-    if sorted(PLACEHOLDER.findall(key)) != sorted(PLACEHOLDER.findall(value)):
-        errors.append(
-            f"placeholder mismatch: {key!r} {PLACEHOLDER.findall(key)} -> {value!r} {PLACEHOLDER.findall(value)}"
-        )
+def units(localization):
+    if "stringUnit" in localization:
+        yield localization["stringUnit"]
+    for choices in localization.get("variations", {}).values():
+        for choice in choices.values():
+            yield from units(choice)
 
-print(f"CATALOG_KEYS: {len(strings)}")
-print(f"FRENCH_TRANSLATIONS: {translated}")
-if errors:
+def validate(strings):
+    errors = []
+    translated = 0
+    for key, entry in strings.items():
+        if entry.get("shouldTranslate") is False:
+            continue
+        localization = entry.get("localizations", {}).get(LOCALE, {})
+        leaves = list(units(localization))
+        if not leaves or any(not unit.get("value") for unit in leaves):
+            errors.append(f"missing {LOCALE} translation: {key!r}")
+            continue
+        translated += 1
+        plural = localization.get("variations", {}).get("plural")
+        if plural is not None and not {"one", "other"}.issubset(plural):
+            errors.append(f"missing plural forms: {key!r}")
+        for unit in leaves:
+            value = unit["value"]
+            if unit.get("state") != "translated":
+                errors.append(f"unreviewed {LOCALE} translation: {key!r}")
+            if value.strip() == key.strip() and key not in BRAND_ONLY and key not in SAME_IN_FRENCH:
+                errors.append(f"untranslated English fallback: {key!r}")
+            if placeholders(key) != placeholders(value):
+                errors.append(f"placeholder mismatch: {key!r} -> {value!r}")
+    return translated, errors
+
+def main():
+    strings = json.loads(CATALOG.read_text(encoding="utf-8"))["strings"]
+    translated, errors = validate(strings)
+    print(f"CATALOG_KEYS: {len(strings)}")
+    print(f"FRENCH_TRANSLATIONS: {translated}")
+    print(f"VERBATIM_KEYS: {sum(e.get('shouldTranslate') is False for e in strings.values())}")
     print(f"FAILURES: {len(errors)}")
     for error in errors:
         print("  " + error)
-    sys.exit(1)
-print("FAILURES: 0")
+    return bool(errors)
+
+if __name__ == "__main__":
+    sys.exit(main())

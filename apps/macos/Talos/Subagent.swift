@@ -26,7 +26,7 @@ struct SubagentOutcome {
     }
 }
 
-/// Runs a delegated task in a fresh, read-only context.
+/// Runs a delegated task in an isolated conversation with its supplied tool permissions.
 ///
 /// The engine owns the tool loop but not the provider: `complete` streams one
 /// assistant reply for a message history, so the same engine works with every
@@ -38,24 +38,38 @@ struct SubagentEngine {
     let maxSteps: Int
     let context: ToolContext
     let projectInstructions: String?
+    var specialist: Specialist? = nil
     var instructions: String? = nil
     var depth: Int = 0
     var maxDepth: Int = 2
+    var historyCharacterBudget = 32_000
     var nestedRunner: (@MainActor (ToolCall, Int) async -> ToolResult)? = nil
     let complete: @MainActor ([ChatMessage]) async throws -> (String, TokenUsage)
 
     func run() async throws -> SubagentOutcome {
-        var messages: [ChatMessage] = [
-            ChatMessage(role: .system, text: systemPrompt),
+        var context = specialist?.scoped(to: self.context) ?? self.context
+        if !context.enabledFileEdits {
+            context.enabledLSP = false
+            context.enabledSemanticIndex = false
+        }
+        let initial: [ChatMessage] = [
+            ChatMessage(role: .system, text: systemPrompt(context)),
             ChatMessage(role: .user, text: task),
         ]
+        var history: [ChatMessage] = []
+        var earlierResults: [String] = []
         var steps: [String] = []
         var usage = TokenUsage(prompt: 0, completion: 0, estimated: false)
         let runner = ToolRunner(context: context)
         let limit = max(1, maxSteps)
 
+        var lastStatus: ToolStatus?
+        var failures = ToolFailureTracker()
+        var reads = UnchangedReadTracker()
         for _ in 0..<limit {
-            let (raw, used) = try await complete(messages)
+            try Task.checkCancellation()
+            let (raw, used) = try await complete(initial + compactHistory(&history, earlierResults: &earlierResults))
+            try Task.checkCancellation()
             usage = TokenUsage(
                 prompt: usage.prompt + used.prompt,
                 completion: usage.completion + used.completion,
@@ -63,13 +77,18 @@ struct SubagentEngine {
             )
 
             let parsed = ToolParser.extractAll(from: raw)
-            guard !parsed.calls.isEmpty else {
+            let feedback = parsed.batchFeedback(limit: 8)
+            if parsed.calls.isEmpty, feedback == nil {
+                guard !parsed.cleaned.isEmpty else {
+                    throw ToolError.message("The provider ended the agent turn without a reply.")
+                }
+                if GoalRunReply.unsupportedResult(parsed.cleaned, lastToolStatus: lastStatus) {
+                    throw ToolError.message(RunCheckpoint.PauseReason.unverifiedAction.message)
+                }
                 return SubagentOutcome(
                     label: label,
                     task: task,
-                    summary: parsed.cleaned.isEmpty
-                        ? raw.trimmingCharacters(in: .whitespacesAndNewlines)
-                        : parsed.cleaned,
+                    summary: parsed.cleaned,
                     steps: steps,
                     usage: usage,
                     hitStepLimit: false
@@ -77,14 +96,26 @@ struct SubagentEngine {
             }
 
             let names = parsed.calls.map(\.name).joined(separator: ", ")
-            messages.append(ChatMessage(
-                role: .assistant,
-                text: parsed.cleaned.isEmpty ? "Calling \(names)." : parsed.cleaned
-            ))
-            for call in parsed.calls.prefix(8) {
+            let narration = names.isEmpty ? "The tool request was incomplete." : "Calling \(names)."
+            history.append(ChatMessage(role: .assistant,
+                                       text: clipped(parsed.cleaned.isEmpty ? narration : parsed.cleaned)))
+            if let feedback {
+                lastStatus = .failed
+                history.append(ChatMessage(role: .tool, text: feedback, toolName: "tool_batch", toolStatus: .failed))
+                if failures.record(ToolCall(name: "tool_batch", arguments: [:]), result: .fail(feedback)) {
+                    throw ToolError.message(RunCheckpoint.PauseReason.repeatedFailure.message)
+                }
+                continue
+            }
+            for (offset, call) in parsed.calls.enumerated() {
+                try Task.checkCancellation()
                 let result: ToolResult
-                if call.name == "subagent" {
-                    if let nestedRunner, depth < maxDepth {
+                if let specialist, !specialist.permits(call, in: context) {
+                    result = .denied("Agent \(specialist.name) cannot use \(call.name) with this scope.")
+                } else if call.name == "subagent" {
+                    if !context.allowNestedAgents || nestedRunner == nil {
+                        result = .fail("Nested delegation is disabled for this task.")
+                    } else if let nestedRunner, depth < maxDepth {
                         result = await nestedRunner(call, depth + 1)
                     } else {
                         result = .fail("Nested subagents are blocked at the depth limit (depth \(depth), limit \(maxDepth)).")
@@ -92,16 +123,25 @@ struct SubagentEngine {
                 } else {
                     result = await runner.run(call)
                 }
+                try Task.checkCancellation()
+                if reads.record(call, result: result) {
+                    throw ToolError.message(RunCheckpoint.PauseReason.unchangedReads.message)
+                }
+                lastStatus = result.status
+                if failures.record(call, result: result) {
+                    throw ToolError.message(RunCheckpoint.PauseReason.repeatedFailure.message + " " + String(result.output.prefix(240)))
+                }
                 steps.append("\(call.name): \(result.status.rawValue) — \(result.output.prefix(120))")
-                let clipped = result.output.count > 12_000
-                    ? String(result.output.prefix(12_000)) + "\n…"
-                    : result.output
-                messages.append(ChatMessage(
+                history.append(ChatMessage(
                     role: .tool,
-                    text: "Tool result (\(call.name)):\n\(clipped)",
+                    text: "Tool result (\(call.name)):\n\(clipped(result.output))",
                     toolName: call.name,
                     toolStatus: result.status
                 ))
+                if result.status != .succeeded, let skipped = parsed.skippedAfterFailure(at: offset) {
+                    history.append(ChatMessage(role: .tool, text: skipped, toolName: "tool_batch", toolStatus: .failed))
+                    break
+                }
             }
         }
 
@@ -115,21 +155,49 @@ struct SubagentEngine {
         )
     }
 
-    private var systemPrompt: String {
-        var prompt = ToolPrompt.system(context: context)
+    private func clipped(_ text: String) -> String {
+        let limit = max(256, min(12_000, historyCharacterBudget / 3))
+        guard text.count > limit else { return text }
+        let first = limit / 3
+        return String(text.prefix(first)) + "\n[Output shortened]\n" + String(text.suffix(limit - first))
+    }
+
+    private func compactHistory(_ history: inout [ChatMessage], earlierResults: inout [String]) -> [ChatMessage] {
+        let budget = max(1_024, historyCharacterBudget)
+        var size = history.reduce(0) { $0 + $1.text.count }
+        var cutoff = history.startIndex
+        while size > budget, cutoff < history.endIndex - 1 {
+            let removed = history[cutoff]
+            cutoff += 1
+            size -= removed.text.count
+            if removed.role == .tool {
+                let firstLine = removed.text.split(separator: "\n", maxSplits: 2).dropFirst().first
+                earlierResults.append("\(removed.toolName ?? "tool") [\(removed.toolStatus?.rawValue ?? "unknown")]: "
+                                      + String((firstLine ?? Substring(removed.text)).prefix(160)))
+            }
+        }
+        if cutoff > 0 { history.removeFirst(cutoff) }
+        if earlierResults.count > 16 { earlierResults.removeFirst(earlierResults.count - 16) }
+        guard !earlierResults.isEmpty else { return history }
+        let ledger = String(earlierResults.joined(separator: "\n").suffix(budget / 4))
+        return [ChatMessage(role: .assistant, text: "Earlier tool outcomes (abridged):\n" + ledger)] + history
+    }
+
+    private func systemPrompt(_ context: ToolContext) -> String {
+        var prompt = specialist?.prompt(in: context) ?? ToolPrompt.system(context: context)
         if let instructions {
             prompt += "\n\n" + instructions
-        } else {
+        } else if specialist == nil {
             prompt += "\n\n" + """
             You are a subagent. The parent agent delegated one focused task to you.
             You share the workspace but not the parent's conversation.
             You are read-only: inspect files, search, and use the web when it is enabled. You cannot edit files or run shell commands.
             Do not ask for approval. When you have enough evidence, answer with a concise report: findings, exact file paths, and anything the parent should verify.
             """
-            if depth < maxDepth {
+            if context.allowNestedAgents, nestedRunner != nil, depth < maxDepth {
                 prompt += "\nYou may delegate focused research to one more subagent. It is also read-only."
             } else {
-                prompt += "\nYou are at the subagent depth limit and cannot spawn another subagent."
+                prompt += "\nNested delegation is disabled. Complete this task directly."
             }
         }
         if let projectInstructions {

@@ -1,5 +1,10 @@
 # Cross-tool parity matrix
 
+> Current measured evidence and limitations: [macOS validation](apps/macos/Validation.md).
+> Checkmarks below describe implementation coverage, not proof of Codex equivalence
+> or unattended multi-day reliability. The shipped app is macOS only.
+
+
 Approximate audit of Talos against documented Codex, Claude Code, and Cursor
 surfaces as of November 2026. Peer cells describe public/documented capability,
 not exhaustive testing of those products.
@@ -38,8 +43,8 @@ work.
 | Semantic codebase index | 🟡 | ❌ | ✅ | ✅ | `search_codebase` builds a cached on-device index with `NLEmbedding` word vectors plus IDF, file-level, path, basename, and declaration ranking; 20/20 authored and 15/15 held-out acceptable top-1 results on this repository |
 | Debugger integration | ❌ | ❌ | ✅ | ➖ | Out of scope: no embedded editor/debug adapter |
 | Multi-file apply preview | ✅ | ✅ | ✅ | ✅ | `apply_patch` approvals render a parsed per-file preview with hunks, +/− counts, new/deleted markers, and colored lines before anything is written; verified live on a two-file patch through the approval flow |
-| IDE extensions | ✅ | ✅ | ✅ (IDE) | ➖ | Out of scope: Talos ships as an app, CLI, daemon, and iOS client |
-| Headless chat CLI | ✅ | ✅ | 🟡 | ✅ | `talos` CLI over the app server: info, sessions, new, send with SSE streaming, interactive/stdin chat, show, stop, approvals, approve/deny, `--json`, `--no-stream`, and `--yes`; verified live end to end |
+| IDE extensions | ✅ | ✅ | ✅ (IDE) | ➖ | Out of scope for the macOS app |
+| Headless chat CLI | ✅ | ✅ | 🟡 | ➖ | Removed from the current app |
 | **Tools and desktop** | | | | | |
 | Web fetch/search | ✅ | ✅ | ✅ | ✅ | Network-gated tools |
 | Browser automation | 🟡 | 🟡 | ✅ | ✅ | Safari accessibility, Chrome CDP, packaged extension |
@@ -55,15 +60,15 @@ work.
 | Memory and goals | 🟡 | ✅ | ✅ | ✅ | Persistent injection plus model tools |
 | Chronicle/ambient suggestions | 🟡 | 🟡 | ✅ | ✅ | Opt-in local history and dismissible rules |
 | **Agents and remote execution** | | | | | |
-| Subagents | ✅ | ✅ | ✅ | ✅ | Read-only isolated child tasks |
+| Subagents | ✅ | ✅ | ✅ | ✅ | Read-only delegation and approved local write-capable worktree batches |
 | Nested delegation / fan-out | ✅ | ✅ | ✅ | ✅ | Depth-2 nesting and bounded parallel fan-out |
 | Automatic review before approval | ✅ | ✅ | 🟡 | ✅ | Read-only reviewer in approval sheet |
-| Self-hosted cloud task queue | 🟡 | 🟡 | 🟡 | ✅ | HTTP queue, worker, worktree isolation |
+| Self-hosted cloud task queue | 🟡 | 🟡 | 🟡 | ➖ | Removed from the current app |
 | Vendor-hosted cloud agents | ✅ | 🟡 | ✅ | ➖ | Out of scope: use provider APIs and logins instead of a Talos-hosted cloud |
-| Parallel cloud workers | ✅ | 🟡 | ✅ | ➖ | Out of scope for hosted cloud; local fan-out and a self-hosted queue are included |
-| App server / SDK transport | ✅ | 🟡 | 🟡 | ✅ | JSON-RPC + SSE, sessions/messages/approvals |
-| Remote-control daemon | ✅ | ✅ | 🟡 | ✅ | Token-authenticated daemon and mobile web UI |
-| Native mobile client | ✅ | ✅ | 🟡 | ✅ | SwiftUI iOS client; Android is out of scope |
+| Parallel cloud workers | ✅ | 🟡 | ✅ | ➖ | Local worktree batches and read-only fan-out are available |
+| App server / SDK transport | ✅ | 🟡 | 🟡 | ➖ | Removed from the current app |
+| Remote-control daemon | ✅ | ✅ | 🟡 | ➖ | Removed from the current app |
+| Native mobile client | ✅ | ✅ | 🟡 | ➖ | Talos ships for macOS |
 | Menu-bar quick panel | ✅ | ❌ | ❌ | ✅ | Status, model, new task, stop, show/settings |
 | Voice dictation | ✅ | ✅ | ✅ | ✅ | Speech + AVAudioEngine, verified live |
 | **Enterprise, platform, operations** | | | | | |
@@ -72,16 +77,15 @@ work.
 | SSO/OIDC and SCIM | ✅ | ✅ | ✅ | ➖ | Out of scope: single-user local app |
 | Team admin, billing, quotas | ✅ | ✅ | ✅ | ➖ | Out of scope: no Talos backend or billing |
 | Cloud sync across devices | ✅ | ✅ | ✅ | ➖ | Out of scope: local storage by design |
-| Central audit export | ✅ | ✅ | ✅ | ✅ | JSON export of sessions, token usage, policy, and hook activity from Settings → Usage or `talos audit`; usage is pruned at 365 days and the hook log is capped at 40 entries; no vendor-hosted collection |
+| Central audit export | ✅ | ✅ | ✅ | ✅ | JSON export of sessions, token usage, policy, and hook activity from Settings → Usage; usage is pruned at 365 days and the hook log is capped at 40 entries; no vendor-hosted collection |
 | Auto-update and notarized distribution | ✅ | ✅ | ✅ | ➖ | Out of scope by decision: local development builds |
 | Windows and Linux | ✅ | ✅ | ✅ | ➖ | Out of scope: macOS-only by decision |
 | Accessibility of the client UI | ✅ | ✅ | ✅ | ✅ | Explicit labels on icon-only and form controls; `make ax-audit` walks the live AX tree and reports 0 unlabeled app-owned controls in the main window, Changes/Diagnostics, GitHub panel, and General settings; no full WCAG contrast certification |
 
-## Verified, targeted gaps
+## Historical verification
 
-- **Native mobile UI actions** — `TalosMobileUITests.testSendStopAndApprove`
-  passed on the iOS Simulator against a live daemon, covering send, stop, and
-  allow-approval plus tool result.
+See the [current validation report](apps/macos/Validation.md) for outstanding live checks.
+
 - **GitHub pull request workflow** — unit-level checks against a mock API passed,
   and a live draft PR round-trip on `james8464/Talos` (create, lookup, inline
   comment, review submit) passed; the verification PR and branch were then
@@ -91,17 +95,11 @@ work.
   through a live model session and the native Diagnostics panel showed the same
   errors. TypeScript, Python, Go, Rust, and JSON servers are supported when
   their executables are installed but were not present on this machine.
-- **Headless CLI** — `TalosCLI` was exercised against a live app server for
-  info, session listing and creation, streamed prompts, interactive and stdin
-  chat, stop, approval listing, approval allow/deny, non-streaming replies,
-  JSON output, and authentication failures.
 - **Multi-file patch preview** — a two-file unified diff was shown in the
   approval sheet as parsed files, hunks, and colored additions/removals, then
-  allowed through the app server; both files changed and `git diff --stat`
+  applied in a development-build validation; both files changed and `git diff --stat`
   reported `2 files changed, 2 insertions(+), 1 deletion(-)`.
-- **Audit export** — `talos audit` produced `talos.audit.v1` JSON with 35
-  sessions, 55 usage records, policy state, and hook activity; the same document
-  backs the Settings → Usage export button.
+- **Audit export** — Settings → Usage exports local `talos.audit.v1` JSON.
 - **Accessibility audit** — an AXUIElement audit (`make ax-audit`) counted
   app-owned interactive controls and found zero unlabeled ones after adding
   labels to icon-only composer controls, GitHub form fields, and General

@@ -3,8 +3,23 @@ import Foundation
 struct GitHubRepository: Sendable {
     let owner: String
     let name: String
+    var host = "github.com"
 
     var fullName: String { "\(owner)/\(name)" }
+
+    func apiEndpoint(configured: String) throws -> String {
+        let publicAPI = "https://api.github.com"
+        let endpoint = host != "github.com" && configured == publicAPI ? "https://\(host)/api/v3" : configured
+        guard let components = URLComponents(string: endpoint),
+              components.scheme?.lowercased() == "https",
+              components.host?.lowercased() == (host == "github.com" ? "api.github.com" : host),
+              components.user == nil, components.password == nil,
+              components.query == nil, components.fragment == nil,
+              let url = components.url else {
+            throw GitHubError.message(String(localized: "The GitHub API address must match the repository host and use HTTPS."))
+        }
+        return url.absoluteString
+    }
 }
 
 struct GitHubPullRequest: Identifiable, Sendable {
@@ -14,6 +29,7 @@ struct GitHubPullRequest: Identifiable, Sendable {
     let htmlURL: String
     let state: String
     let head: String
+    let headSHA: String?
     let base: String
     let draft: Bool
 }
@@ -35,19 +51,27 @@ enum GitHubError: LocalizedError {
 }
 
 struct GitHubService: Sendable {
-    let root: URL
+    private static let apiSession = URLSession(configuration: .ephemeral, delegate: GitHubRedirectGuard(), delegateQueue: nil)
+
     let apiBase: URL
     let token: String
+    let session: URLSession
 
-    init(root: URL, apiBase: String, token: String) {
-        self.root = root
+    init(apiBase: String, token: String, session: URLSession? = nil) {
         self.token = token
+        self.session = session ?? Self.apiSession
         self.apiBase = URL(string: apiBase) ?? URL(string: "https://api.github.com")!
     }
 
-    static func resolveToken() -> String? {
+    static func resolveToken(for host: String) async -> String? {
+        await Task.detached(priority: .userInitiated) { readToken(for: host) }.value
+    }
+
+    private static func readToken(for host: String) -> String? {
         let environment = ProcessInfo.processInfo.environment
-        for key in ["GITHUB_TOKEN", "GH_TOKEN"] {
+        let keys = host == "github.com" ? ["GH_TOKEN", "GITHUB_TOKEN"]
+            : environment["GH_HOST"]?.lowercased() == host ? ["GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN"] : []
+        for key in keys {
             if let value = environment[key], !value.isEmpty { return value }
         }
         let home = FileManager.default.homeDirectoryForCurrentUser
@@ -58,15 +82,21 @@ struct GitHubService: Sendable {
             "/usr/bin/gh",
         ]
         for path in candidates where FileManager.default.isExecutableFile(atPath: path) {
-            if let token = runToken(executable: path) { return token }
+            if let token = runToken(executable: path, host: host) { return token }
         }
         return nil
     }
 
-    private static func runToken(executable: String) -> String? {
+    private static func runToken(executable: String, host: String) -> String? {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: executable)
-        process.arguments = ["auth", "token"]
+        process.arguments = ["auth", "token", "--hostname", host]
+        var environment = ProcessInfo.processInfo.environment
+        for key in ["GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN"] {
+            environment.removeValue(forKey: key)
+        }
+        process.environment = environment
+        process.standardInput = FileHandle.nullDevice
         let pipe = Pipe()
         process.standardOutput = pipe
         process.standardError = FileHandle.nullDevice
@@ -79,49 +109,44 @@ struct GitHubService: Sendable {
     }
 
     static func repository(in root: URL) async -> GitHubRepository? {
-        guard let remote = await git(["remote", "get-url", "origin"], in: root) else { return nil }
+        guard let remote = await GitService.originRemote(in: root) else { return nil }
         return parseRemote(remote)
     }
 
     static func parseRemote(_ remote: String) -> GitHubRepository? {
         let value = remote.trimmingCharacters(in: .whitespacesAndNewlines)
+        func isGitHub(_ host: String) -> Bool {
+            let host = host.lowercased()
+            return host == "github.com" || host.hasPrefix("github.") || host.hasSuffix(".github.com")
+        }
         if value.hasPrefix("git@") {
-            let parts = value.split(separator: ":", maxSplits: 1)
-            guard parts.count == 2 else { return nil }
-            return repoPath(String(parts[1]))
+            let parts = value.dropFirst(4).split(separator: ":", maxSplits: 1)
+            guard parts.count == 2, isGitHub(String(parts[0])) else { return nil }
+            return repoPath(String(parts[1]), host: String(parts[0]))
         }
-        if let url = URL(string: value), let host = url.host, host.contains("github") {
-            return repoPath(url.path)
-        }
-        if value.contains("github.com/") {
-            return repoPath(value)
-        }
-        return nil
+        guard let url = URL(string: value), let host = url.host, isGitHub(host) else { return nil }
+        return repoPath(url.path, host: host)
     }
 
-    private static func repoPath(_ raw: String) -> GitHubRepository? {
-        var path = raw
-        if let range = path.range(of: "github.com/") {
-            path = String(path[range.upperBound...])
-        }
-        path = path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+    private static func repoPath(_ raw: String, host: String) -> GitHubRepository? {
+        var path = raw.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
         if path.hasSuffix(".git") { path.removeLast(4) }
         let parts = path.split(separator: "/")
-        guard parts.count >= 2 else { return nil }
-        return GitHubRepository(owner: String(parts[0]), name: String(parts[1]))
-    }
-
-    static func currentBranch(in root: URL) async -> String? {
-        await git(["branch", "--show-current"], in: root)
-    }
-
-    static func headSHA(in root: URL) async -> String? {
-        await git(["rev-parse", "HEAD"], in: root)
+        guard parts.count == 2, parts.allSatisfy({
+            $0 != "." && $0 != ".." && $0.range(of: "^[A-Za-z0-9_.-]+$", options: .regularExpression) != nil
+        }) else { return nil }
+        let host = host.lowercased()
+        return GitHubRepository(owner: String(parts[0]), name: String(parts[1]),
+                                host: host == "ssh.github.com" ? "github.com" : host)
     }
 
     static func push(in root: URL, branch: String) async -> Result<String, Error> {
-        guard let result = await gitResult(["push", "-u", "origin", branch], in: root) else {
-            return .failure(GitHubError.message("Could not run git."))
+        let result = await ToolRunner.runProcessDirect(
+            "/usr/bin/git", ["push", "--set-upstream", "--", "origin", branch],
+            directory: root, timeout: 120, environment: ["GIT_TERMINAL_PROMPT": "0"]
+        )
+        if result.timedOut {
+            return .failure(GitHubError.message(String(localized: "The Git push timed out. Refresh the remote branch before retrying.")))
         }
         guard result.code == 0 else {
             return .failure(GitHubError.message(result.text.isEmpty ? "git push failed." : result.text))
@@ -134,7 +159,10 @@ struct GitHubService: Sendable {
             "GET",
             path: "/repos/\(repository.owner)/\(repository.name)"
         )
-        return response["default_branch"] as? String ?? "main"
+        guard let branch = response["default_branch"] as? String, !branch.isEmpty else {
+            throw GitHubError.message("GitHub returned no default branch.")
+        }
+        return branch
     }
 
     func openPullRequests(repository: GitHubRepository, branch: String) async throws -> [GitHubPullRequest] {
@@ -146,8 +174,17 @@ struct GitHubService: Sendable {
                 "head": "\(repository.owner):\(branch)",
             ]
         )
-        let rows = response as? [[String: Any]] ?? []
+        guard let rows = response as? [[String: Any]] else {
+            throw GitHubError.message("GitHub returned an unreadable response.")
+        }
         return rows.compactMap(parsePullRequest)
+    }
+
+    func pullRequestState(repository: GitHubRepository, branch: String) async throws -> (base: String, open: GitHubPullRequest?) {
+        async let base = defaultBranch(repository: repository)
+        if branch.isEmpty { return (try await base, nil) }
+        async let open = openPullRequests(repository: repository, branch: branch)
+        return try await (base, open.first)
     }
 
     func createPullRequest(
@@ -243,7 +280,9 @@ struct GitHubService: Sendable {
         body: [String: Any]? = nil
     ) async throws -> Any {
         var components = URLComponents(url: apiBase, resolvingAgainstBaseURL: false)
-        components?.path = path
+        let basePath = components?.path.trimmingCharacters(in: CharacterSet(charactersIn: "/")) ?? ""
+        components?.path = "/" + [basePath, path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))]
+            .filter { !$0.isEmpty }.joined(separator: "/")
         if !query.isEmpty {
             components?.queryItems = query.map { URLQueryItem(name: $0.key, value: $0.value) }
         }
@@ -261,7 +300,7 @@ struct GitHubService: Sendable {
             request.setValue("application/json", forHTTPHeaderField: "Content-Type")
             request.httpBody = try JSONSerialization.data(withJSONObject: body)
         }
-        let (data, response) = try await URLSession.shared.data(for: request)
+        let (data, response) = try await session.data(for: request)
         guard let http = response as? HTTPURLResponse else {
             throw GitHubError.message("GitHub returned no response.")
         }
@@ -269,7 +308,11 @@ struct GitHubService: Sendable {
             let object = (try? JSONSerialization.jsonObject(with: data) as? [String: Any]) ?? [:]
             throw GitHubError.message(Self.describe(error: object, status: http.statusCode))
         }
-        return (try? JSONSerialization.jsonObject(with: data)) ?? [:]
+        do {
+            return try JSONSerialization.jsonObject(with: data)
+        } catch {
+            throw GitHubError.message("GitHub returned an unreadable response.")
+        }
     }
 
     static func describe(error object: [String: Any], status: Int) -> String {
@@ -292,34 +335,23 @@ struct GitHubService: Sendable {
             htmlURL: row["html_url"] as? String ?? "",
             state: row["state"] as? String ?? "open",
             head: ((row["head"] as? [String: Any])?["ref"] as? String) ?? "",
+            headSHA: (row["head"] as? [String: Any])?["sha"] as? String,
             base: ((row["base"] as? [String: Any])?["ref"] as? String) ?? "",
             draft: row["draft"] as? Bool ?? false
         )
     }
 
-    private static func git(_ arguments: [String], in root: URL) async -> String? {
-        guard let result = await gitResult(arguments, in: root), result.code == 0 else { return nil }
-        let text = result.text.trimmingCharacters(in: .whitespacesAndNewlines)
-        return text.isEmpty ? nil : text
-    }
+}
 
-    private static func gitResult(
-        _ arguments: [String],
-        in root: URL
-    ) async -> (code: Int32, text: String)? {
-        await Task.detached(priority: .userInitiated) {
-            let process = Process()
-            process.executableURL = URL(fileURLWithPath: "/usr/bin/git")
-            process.arguments = arguments
-            process.currentDirectoryURL = root
-            process.environment = ProcessInfo.processInfo.environment.merging(["PWD": root.path]) { _, new in new }
-            let pipe = Pipe()
-            process.standardOutput = pipe
-            process.standardError = pipe
-            do { try process.run() } catch { return nil }
-            let data = pipe.fileHandleForReading.readDataToEndOfFile()
-            process.waitUntilExit()
-            return (process.terminationStatus, String(decoding: data, as: UTF8.self))
-        }.value
+private final class GitHubRedirectGuard: NSObject, URLSessionTaskDelegate {
+    func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
+                    newRequest request: URLRequest, completionHandler: @escaping @Sendable (URLRequest?) -> Void) {
+        guard let origin = task.originalRequest?.url, let target = request.url,
+              target.scheme?.lowercased() == "https", origin.host?.lowercased() == target.host?.lowercased(),
+              (origin.port ?? 443) == (target.port ?? 443), target.user == nil, target.password == nil else {
+            completionHandler(nil)
+            return
+        }
+        completionHandler(request)
     }
 }

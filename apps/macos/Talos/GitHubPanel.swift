@@ -13,6 +13,8 @@ struct GitHubPanel: View {
     @State private var defaultBranch = "main"
     @State private var pullRequest: GitHubPullRequest?
     @State private var tokenAvailable = false
+    @State private var service: GitHubService?
+    @State private var workspace: URL?
     @State private var title = ""
     @State private var prBody = ""
     @State private var draft = false
@@ -24,14 +26,6 @@ struct GitHubPanel: View {
     @State private var busy = false
     @State private var notice: String?
     @State private var error: String?
-
-    private var service: GitHubService {
-        GitHubService(
-            root: model.projectURL,
-            apiBase: settings.githubAPIBase,
-            token: GitHubService.resolveToken() ?? ""
-        )
-    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -51,23 +45,37 @@ struct GitHubPanel: View {
                     LabeledContent("Branch", value: branch.isEmpty ? "—" : branch)
                     LabeledContent("Default base", value: defaultBranch)
                     LabeledContent("Authentication") {
-                        Text(LocalizedStringKey(tokenAvailable ? "gh CLI token" : "Not available"))
+                        if service != nil {
+                            Text("Connected")
+                        } else if tokenAvailable {
+                            Text("Connection unverified")
+                        } else {
+                            Text("Not available")
+                        }
                     }
-                    if !tokenAvailable {
-                        Text("Run `gh auth login` or set GITHUB_TOKEN before creating pull requests.")
+                    if !tokenAvailable, let repository {
+                        Text("Sign in with `gh auth login --hostname \(repository.host)` and refresh.")
                             .font(.caption)
-                            .foregroundStyle(.orange)
+                            .foregroundStyle(.secondary)
                     }
                     TextField("GitHub API base", text: $settings.githubAPIBase)
                         .textFieldStyle(.roundedBorder)
                         .font(.system(.caption, design: .monospaced))
                         .accessibilityLabel("GitHub API base URL")
+                        .disabled(busy)
+                        .onChange(of: settings.githubAPIBase) {
+                            service = nil
+                            pullRequest = nil
+                        }
                 }
 
                 if let pullRequest {
                     Section("Open pull request") {
                         LabeledContent("#\(pullRequest.number)", value: pullRequest.title)
                         LabeledContent("Base", value: pullRequest.base)
+                        LabeledContent("Status") {
+                            Text(LocalizedStringKey(pullRequest.draft ? "Draft" : "Open"))
+                        }
                         HStack {
                             Button("Open in Browser") {
                                 if let url = URL(string: pullRequest.htmlURL) {
@@ -94,7 +102,8 @@ struct GitHubPanel: View {
                             .frame(minHeight: 64)
                             .accessibilityLabel("Review comment body")
                         Button("Add Review Comment") { addComment() }
-                            .disabled(busy || reviewPath.isEmpty || reviewBody.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                            .disabled(busy || service == nil || pullRequest.headSHA == nil || reviewPath.isEmpty
+                                      || reviewBody.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                     }
 
                     Section("Submit review") {
@@ -108,7 +117,7 @@ struct GitHubPanel: View {
                             .frame(minHeight: 54)
                             .accessibilityLabel("Review summary")
                         Button("Submit Review") { submitReview() }
-                            .disabled(busy)
+                            .disabled(busy || service == nil || pullRequest.headSHA == nil)
                     }
                 } else {
                     Section("Create pull request") {
@@ -129,7 +138,8 @@ struct GitHubPanel: View {
                                 .disabled(busy || branch.isEmpty)
                             Spacer()
                             Button("Create Pull Request") { create() }
-                                .disabled(busy || title.isEmpty || branch.isEmpty || repository == nil)
+                                .disabled(busy || title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                                          || branch.isEmpty || service == nil)
                         }
                     }
                 }
@@ -160,56 +170,58 @@ struct GitHubPanel: View {
 
     private func refresh() {
         busy = true
+        service = nil
+        error = nil
+        let root = model.projectURL
+        let configured = settings.githubAPIBase
         Task {
-            let repo = await GitHubService.repository(in: model.projectURL)
-            let current = await GitHubService.currentBranch(in: model.projectURL) ?? ""
-            let token = GitHubService.resolveToken()
-            var base = "main"
-            var open: [GitHubPullRequest] = []
-            if let repo, token != nil {
-                let api = GitHubService(
-                    root: model.projectURL,
-                    apiBase: settings.githubAPIBase,
-                    token: token!
-                )
-                base = (try? await api.defaultBranch(repository: repo)) ?? "main"
-                open = (try? await api.openPullRequests(repository: repo, branch: current)) ?? []
+            defer { busy = false }
+            async let detection = GitHubService.repository(in: root)
+            async let currentBranch = GitService.currentBranch(in: root)
+            let (repo, current) = await (detection, currentBranch)
+            workspace = root
+            repository = repo
+            branch = current ?? ""
+            pullRequest = nil
+            tokenAvailable = false
+            if title.isEmpty { title = branch.replacingOccurrences(of: "-", with: " ") }
+            if reviewPath.isEmpty { reviewPath = initialPath ?? model.gitStatus.files.first?.path ?? "" }
+            guard let repo else {
+                error = String(localized: "No GitHub origin remote was found.")
+                return
             }
-            await MainActor.run {
-                repository = repo
-                branch = current
-                tokenAvailable = token != nil
-                defaultBranch = base
-                pullRequest = open.first
-                if title.isEmpty {
-                    title = current.replacingOccurrences(of: "-", with: " ")
-                }
-                if reviewPath.isEmpty {
-                    reviewPath = initialPath ?? model.gitStatus.files.first?.path ?? ""
-                }
-                busy = false
-                error = repo == nil ? "No GitHub origin remote was found." : nil
+            do {
+                let endpoint = try repo.apiEndpoint(configured: configured)
+                guard let token = await GitHubService.resolveToken(for: repo.host) else { return }
+                tokenAvailable = true
+                let api = GitHubService(apiBase: endpoint, token: token)
+                let state = try await api.pullRequestState(repository: repo, branch: branch)
+                defaultBranch = state.base
+                pullRequest = state.open
+                service = api
+            } catch {
+                self.error = error.localizedDescription
             }
         }
     }
 
     private func push() {
+        guard let workspace else { return }
         busy = true
         error = nil
         Task {
-            switch await GitHubService.push(in: model.projectURL, branch: branch) {
+            defer { busy = false }
+            switch await GitHubService.push(in: workspace, branch: branch) {
             case .success(let output):
                 notice = output.isEmpty ? "Pushed \(branch)." : output
             case .failure(let failure):
                 error = failure.localizedDescription
             }
-            busy = false
-            refresh()
         }
     }
 
     private func create() {
-        guard let repository else { return }
+        guard let repository, let service else { return }
         busy = true
         error = nil
         notice = nil
@@ -238,17 +250,10 @@ struct GitHubPanel: View {
     }
 
     private func addComment() {
-        guard let repository, let pullRequest else { return }
+        guard let repository, let pullRequest, let commit = pullRequest.headSHA, let service else { return }
         busy = true
         error = nil
         Task {
-            guard let commit = await GitHubService.headSHA(in: model.projectURL) else {
-                await MainActor.run {
-                    error = "Could not read HEAD."
-                    busy = false
-                }
-                return
-            }
             do {
                 let url = try await service.addReviewComment(
                     repository: repository,
@@ -271,17 +276,10 @@ struct GitHubPanel: View {
     }
 
     private func submitReview() {
-        guard let repository, let pullRequest else { return }
+        guard let repository, let pullRequest, let commit = pullRequest.headSHA, let service else { return }
         busy = true
         error = nil
         Task {
-            guard let commit = await GitHubService.headSHA(in: model.projectURL) else {
-                await MainActor.run {
-                    error = "Could not read HEAD."
-                    busy = false
-                }
-                return
-            }
             var comments: [GitHubReviewCommentInput] = []
             if !reviewPath.isEmpty,
                !reviewBody.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {

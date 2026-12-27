@@ -1,6 +1,4 @@
 const HOST = "app.talos.native";
-let sessionId = null;
-let pollTimer = null;
 
 async function native(payload) {
   return new Promise((resolve, reject) => {
@@ -37,15 +35,11 @@ function setStatus(text, isError = false) {
   element.className = isError ? "status error" : "status";
 }
 
-function setOutput(text) {
-  document.getElementById("output").textContent = text || "—";
-}
-
 async function ping() {
   try {
     const response = await native({ action: "ping" });
     setStatus(response.ok
-      ? `Host ready · app server ${response.serverRunning ? "connected" : "not running"}`
+      ? "Talos is ready."
       : `Host error: ${response.error}`, !response.ok);
     return response;
   } catch (error) {
@@ -64,72 +58,6 @@ async function savePage() {
   }
 }
 
-async function ask() {
-  try {
-    const page = await pageContext();
-    const prompt = document.getElementById("prompt").value.trim() || "Summarize this page.";
-    const response = await native({ action: "ask", params: { ...page, prompt } });
-    if (!response.ok) {
-      setStatus(response.error || "Talos rejected the request.", true);
-      return;
-    }
-    sessionId = response.sessionId;
-    await chrome.storage.local.set({ talosSessionId: sessionId });
-    setStatus("Sent to Talos. Waiting for a reply…");
-    setOutput("Working…");
-    startPolling();
-  } catch (error) {
-    setStatus(error.message, true);
-  }
-}
-
-function startPolling() {
-  stopPolling();
-  pollTimer = setInterval(refreshStatus, 1000);
-  refreshStatus();
-}
-
-function stopPolling() {
-  if (pollTimer) {
-    clearInterval(pollTimer);
-    pollTimer = null;
-  }
-}
-
-async function refreshStatus() {
-  if (!sessionId) return;
-  try {
-    const response = await native({ action: "status", params: { sessionId } });
-    if (!response.ok) {
-      setStatus(response.error || "Status failed.", true);
-      stopPolling();
-      return;
-    }
-    setOutput(response.lastAssistant || (response.streaming ? "Working…" : "No reply yet."));
-    setStatus(response.streaming ? "Talos is working…" : "Reply received.");
-    if (!response.streaming) {
-      stopPolling();
-    }
-  } catch (error) {
-    setStatus(error.message, true);
-    stopPolling();
-  }
-}
-
-async function cancel() {
-  if (!sessionId) {
-    setStatus("No Talos session to cancel.");
-    return;
-  }
-  try {
-    const response = await native({ action: "cancel", params: { sessionId } });
-    setStatus(response.ok ? "Cancelled." : `Cancel failed: ${response.error}`, !response.ok);
-    stopPolling();
-  } catch (error) {
-    setStatus(error.message, true);
-  }
-}
-
 async function openApp() {
   try {
     const response = await native({ action: "open" });
@@ -141,14 +69,6 @@ async function openApp() {
 
 document.getElementById("ping").addEventListener("click", ping);
 document.getElementById("save").addEventListener("click", savePage);
-document.getElementById("ask").addEventListener("click", ask);
-document.getElementById("cancel").addEventListener("click", cancel);
 document.getElementById("open").addEventListener("click", openApp);
 
-chrome.storage.local.get("talosSessionId").then((value) => {
-  if (value.talosSessionId) {
-    sessionId = value.talosSessionId;
-    refreshStatus();
-  }
-});
 ping();

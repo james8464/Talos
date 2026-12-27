@@ -47,15 +47,15 @@ let queries: [Query] = [
     Query(text: "confirm that a hook can run commands",
           primary: "apps/macos/Talos/Hooks.swift",
           expected: ["apps/macos/Talos/Hooks.swift", "apps/macos/Talos/AutomationSettings.swift"]),
-    Query(text: "how does a cloud worker claim a queued job",
-          primary: "apps/macos/Talos/CloudTasks.swift",
-          expected: ["apps/macos/Talos/CloudTasks.swift", "apps/macos/Talos/AppModel.swift"]),
+    Query(text: "map Retina screenshot pixels to Quartz desktop coordinates",
+          primary: "apps/macos/Talos/ComputerGeometry.swift",
+          expected: ["apps/macos/Talos/ComputerGeometry.swift", "apps/macos/Talos/ComputerActivity.swift"]),
     Query(text: "message prefix used when editing or retrying",
           primary: "apps/macos/Talos/ConversationBranching.swift",
           expected: ["apps/macos/Talos/ConversationBranching.swift", "apps/macos/Talos/AppModel.swift"]),
-    Query(text: "server-sent events for app-server clients",
-          primary: "apps/macos/Talos/AppServer.swift",
-          expected: ["apps/macos/Talos/AppServer.swift"]),
+    Query(text: "filter browser accessibility controls and validate the snapshot before clicking",
+          primary: "apps/macos/Talos/Browser.swift",
+          expected: ["apps/macos/Talos/Browser.swift"]),
     Query(text: "elicitation form fields and defaults from an MCP server",
           primary: "apps/macos/Talos/MCPElicitationView.swift",
           expected: ["apps/macos/Talos/MCPElicitationView.swift", "apps/macos/Talos/MCP.swift", "apps/macos/Talos/AppModel.swift"]),
@@ -71,6 +71,14 @@ let workspace = URL(
     fileURLWithPath: CommandLine.arguments.count > 1 ? CommandLine.arguments[1] : ".",
     isDirectory: true
 ).standardizedFileURL
+
+let missingFixtures = Set(queries.flatMap(\.expected)).filter { path in
+    !FileManager.default.fileExists(atPath: workspace.appendingPathComponent(path).path)
+}
+guard missingFixtures.isEmpty else {
+    for path in missingFixtures.sorted() { print("MISSING EVALUATION FILE: \(path)") }
+    exit(2)
+}
 
 var top1 = 0
 var primaryHits = 0

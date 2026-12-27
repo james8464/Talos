@@ -8,7 +8,7 @@ struct AmbientSuggestionBar: View {
            let suggestion = model.chronicle.activeSuggestions.first {
             HStack(alignment: .center, spacing: 10) {
                 Image(systemName: "sparkles")
-                    .foregroundStyle(Brand.bronze)
+                    .foregroundStyle(Color.accentColor)
                 VStack(alignment: .leading, spacing: 2) {
                     Text(suggestion.title)
                         .font(.caption.weight(.semibold))
@@ -87,7 +87,7 @@ struct ChronicleSettingsView: View {
                 ForEach(active) { suggestion in
                     HStack(alignment: .top, spacing: 10) {
                         Image(systemName: "sparkles")
-                            .foregroundStyle(Brand.bronze)
+                            .foregroundStyle(Color.accentColor)
                             .frame(width: 18)
                         VStack(alignment: .leading, spacing: 2) {
                             Text(suggestion.title)

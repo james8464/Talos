@@ -5,7 +5,7 @@ import AppKit
 @MainActor
 final class RemoteServer: ObservableObject {
     @Published private(set) var running = false
-    @Published private(set) var status = "Off"
+    @Published private(set) var status = String(localized: "Off")
     @Published private(set) var url: String?
     @Published var enabled: Bool {
         didSet {
@@ -54,7 +54,7 @@ final class RemoteServer: ObservableObject {
             let parameters = NWParameters.tcp
             parameters.allowLocalEndpointReuse = true
             guard let nwPort = NWEndpoint.Port(rawValue: UInt16(port)) else {
-                status = "Invalid port"
+                status = String(localized: "Invalid port")
                 return
             }
             let listener = try NWListener(using: parameters, on: nwPort)
@@ -64,7 +64,7 @@ final class RemoteServer: ObservableObject {
                     switch state {
                     case .ready:
                         self.running = true
-                        self.status = "Serving on \(self.address)"
+                        self.status = String(localized: "Serving on \(self.address)")
                         self.url = "http://\(self.address):\(self.port)/?token=\(self.token)"
                     case .failed(let error):
                         self.running = false
@@ -74,7 +74,7 @@ final class RemoteServer: ObservableObject {
                         self.listener = nil
                     case .cancelled:
                         self.running = false
-                        self.status = "Off"
+                        self.status = String(localized: "Off")
                         self.url = nil
                     default:
                         break
@@ -88,7 +88,7 @@ final class RemoteServer: ObservableObject {
             }
             self.listener = listener
             listener.start(queue: queue)
-            status = "Starting…"
+            status = String(localized: "Starting…")
         } catch {
             status = error.localizedDescription
         }
@@ -98,7 +98,7 @@ final class RemoteServer: ObservableObject {
         listener?.cancel()
         listener = nil
         running = false
-        status = "Off"
+        status = String(localized: "Off")
         url = nil
     }
 
@@ -290,7 +290,7 @@ final class RemoteServer: ObservableObject {
         return string
     }
 
-    private static func contentLength(_ header: String) -> Int {
+    nonisolated private static func contentLength(_ header: String) -> Int {
         for line in header.components(separatedBy: "\r\n") {
             let parts = line.split(separator: ":", maxSplits: 1).map(String.init)
             if parts.count == 2, parts[0].lowercased() == "content-length" {

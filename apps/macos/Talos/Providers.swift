@@ -42,7 +42,7 @@ enum Provider: String, Codable, CaseIterable, Identifiable {
     var defaultBaseURL: String {
         switch self {
         case .local: return "http://127.0.0.1:11434"
-        case .openCode: return "https://opencode.ai/zen/go/v1"
+        case .openCode: return "https://opencode.ai/inference/go/openai/v1"
         case .openAI: return "https://api.openai.com/v1"
         case .anthropic: return "https://api.anthropic.com"
         case .gemini: return "https://generativelanguage.googleapis.com/v1beta/openai"
@@ -85,19 +85,11 @@ enum Provider: String, Codable, CaseIterable, Identifiable {
     }
 
     var privacyNote: String {
-        switch self {
-        case .local:
-            return "Requests stay on this Mac and go only to your Ollama server."
-        case .openCode:
-            return "Requests go to OpenCode Zen. Talos keeps the subscription key in the macOS Keychain and does not write prompts to disk."
-        case .openAI:
-            return "Requests go to OpenAI. Talos keeps the key in the macOS Keychain and does not write prompts to disk."
-        case .anthropic:
-            return "Requests go to Anthropic. Talos keeps the key in the macOS Keychain and does not write prompts to disk."
-        case .gemini:
-            return "Requests go to Google. Talos keeps the key in the macOS Keychain and does not write prompts to disk."
-        }
+        self == .local
+            ? String(localized: "Requests go to your configured Ollama server. Conversation history is stored on this Mac.")
+            : String(localized: "Requests go to your configured provider endpoint. Conversation history is stored on this Mac; credentials are kept in Keychain.")
     }
+
 }
 
 struct ModelChoice: Identifiable, Hashable {
@@ -107,10 +99,47 @@ struct ModelChoice: Identifiable, Hashable {
     var display: String { "\(provider.title) · \(id)" }
 }
 
+/// Prompts, attachments and provider keys must stay at the configured endpoint.
+final class ProviderTransport: NSObject, URLSessionTaskDelegate {
+    /// Only the OpenCode catalog can supply an inference route. Never forward a
+    /// subscription key to a different origin supplied by a catalog entry.
+    static func openCodeRoute(_ raw: String?) -> String? {
+        guard let raw, let components = URLComponents(string: raw),
+              components.scheme?.lowercased() == "https",
+              components.host?.lowercased() == "opencode.ai",
+              components.user == nil, components.password == nil,
+              components.port == nil || components.port == 443,
+              components.query == nil, components.fragment == nil else { return nil }
+        let path = components.percentEncodedPath.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        guard !path.isEmpty, !path.contains("%"),
+              !path.split(separator: "/").contains(where: { $0 == "." || $0 == ".." }) else { return nil }
+        return "https://opencode.ai/" + path
+    }
+
+    static let session: URLSession = {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.urlCache = nil
+        configuration.httpCookieStorage = nil
+        configuration.urlCredentialStorage = nil
+        return URLSession(configuration: configuration, delegate: ProviderTransport(), delegateQueue: nil)
+    }()
+
+    func urlSession(_ session: URLSession, task: URLSessionTask,
+                    willPerformHTTPRedirection response: HTTPURLResponse,
+                    newRequest request: URLRequest,
+                    completionHandler: @escaping (URLRequest?) -> Void) {
+        completionHandler(nil)
+    }
+}
+
 struct ChatTurn {
     let role: Role
     let text: String
     var attachments: [String] = []
+
+    static func instructions(_ messages: [ChatTurn]) -> String {
+        messages.filter { $0.role == .system && !$0.text.isEmpty }.map(\.text).joined(separator: "\n\n")
+    }
 }
 
 enum ProviderError: LocalizedError {
@@ -141,7 +170,7 @@ struct OpenAICompatibleClient {
         var request = URLRequest(url: url)
         request.timeoutInterval = 15
         applyHeaders(to: &request, accept: "application/json")
-        let (data, response) = try await URLSession.shared.data(for: request)
+        let (data, response) = try await ProviderTransport.session.data(for: request)
         guard let http = response as? HTTPURLResponse else {
             throw ProviderError.message("The provider returned no response.")
         }
@@ -171,7 +200,7 @@ struct OpenAICompatibleClient {
                     var payload: [String: Any] = [
                         "model": model,
                         "stream": true,
-                        "messages": payloadMessages(messages),
+                        "messages": payloadMessages(messages, allowImages: settings.allowImages),
                     ]
                     let reasoningModel = supportsReasoning(model)
                     let tokenKey = usesCompletionTokens && reasoningModel ? "max_completion_tokens" : "max_tokens"
@@ -181,7 +210,7 @@ struct OpenAICompatibleClient {
                     }
                     if sendsReasoningEffort, reasoningModel,
                        let effort = settings.reasoning,
-                       ["low", "medium", "high"].contains(effort) {
+                       !effort.isEmpty, isOpenCode || ["low", "medium", "high"].contains(effort) {
                         payload["reasoning_effort"] = effort
                     }
                     if usesCompletionTokens {
@@ -189,40 +218,14 @@ struct OpenAICompatibleClient {
                     }
                     request.httpBody = try JSONSerialization.data(withJSONObject: payload)
 
-                    let (bytes, response) = try await URLSession.shared.bytes(for: request)
+                    let (bytes, response) = try await ProviderTransport.session.bytes(for: request)
                     guard let http = response as? HTTPURLResponse else {
                         throw ProviderError.message("The provider returned no response.")
                     }
                     guard http.statusCode == 200 else {
-                        throw ProviderError.message("The provider answered \(http.statusCode). Check the API key and model.")
+                        throw ProviderHTTPFailure(http, detail: "The provider answered \(http.statusCode). Check the API key and model.")
                     }
-                    var yieldedUsage = false
-                    for try await line in bytes.lines {
-                        if Task.isCancelled { break }
-                        guard line.hasPrefix("data:") else { continue }
-                        let payload = line.dropFirst(5).trimmingCharacters(in: .whitespaces)
-                        if payload == "[DONE]" { break }
-                        guard let data = payload.data(using: .utf8),
-                              let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-                            continue
-                        }
-                        if !yieldedUsage,
-                           let usage = object["usage"] as? [String: Any],
-                           let prompt = usage["prompt_tokens"] as? Int,
-                           let completion = usage["completion_tokens"] as? Int {
-                            continuation.yield(.usage(TokenUsage(
-                                prompt: prompt,
-                                completion: completion,
-                                estimated: false
-                            )))
-                            yieldedUsage = true
-                        }
-                        guard let choices = object["choices"] as? [[String: Any]],
-                              let delta = choices.first?["delta"] as? [String: Any],
-                              let text = delta["content"] as? String,
-                              !text.isEmpty else { continue }
-                        continuation.yield(.text(text))
-                    }
+                    try await consumeHostedStream(bytes, format: .chat, into: continuation)
                     continuation.finish()
                 } catch {
                     continuation.finish(throwing: error)
@@ -233,7 +236,7 @@ struct OpenAICompatibleClient {
     }
 
     private func supportsReasoning(_ model: String) -> Bool {
-        if isOpenCode, openCodeSession != nil { return true }
+        if isOpenCode { return true }
         let id = model.lowercased()
         return id.hasPrefix("gpt-5")
             || id.hasPrefix("gpt-6")
@@ -242,10 +245,10 @@ struct OpenAICompatibleClient {
             || id.hasPrefix("o4")
     }
 
-    private func payloadMessages(_ messages: [ChatTurn]) -> [[String: Any]] {
+    func payloadMessages(_ messages: [ChatTurn], allowImages: Bool) -> [[String: Any]] {
         messages.map { message in
             let role = message.role.chatRole
-            if sendsImages,
+            if allowImages, sendsImages,
                message.role == .user || message.role == .tool,
                !message.attachments.isEmpty {
                 let images = ImageLoader.load(paths: message.attachments)
@@ -306,7 +309,7 @@ struct OpenAIResponsesClient {
                     request.setValue("https://opencode.ai/", forHTTPHeaderField: "Referer")
                     request.setValue(session ?? UUID().uuidString, forHTTPHeaderField: "x-opencode-session")
 
-                    let instructions = messages.first(where: { $0.role == .system })?.text ?? ""
+                    let instructions = ChatTurn.instructions(messages)
                     var input: [[String: Any]] = []
                     for message in messages where message.role != .system {
                         let role = message.role == .assistant ? "assistant" : "user"
@@ -326,7 +329,7 @@ struct OpenAIResponsesClient {
                             }
                         }
                         if content.isEmpty {
-                            content.append(["type": "input_text", "text": " "])
+                            content.append(["type": role == "assistant" ? "output_text" : "input_text", "text": " "])
                         }
                         input.append(["role": role, "content": content])
                     }
@@ -345,52 +348,15 @@ struct OpenAIResponsesClient {
                     }
                     request.httpBody = try JSONSerialization.data(withJSONObject: payload)
 
-                    let (bytes, response) = try await URLSession.shared.bytes(for: request)
+                    let (bytes, response) = try await ProviderTransport.session.bytes(for: request)
                     guard let http = response as? HTTPURLResponse else {
                         throw ProviderError.message("OpenCode returned no response.")
                     }
                     guard http.statusCode == 200 else {
-                        throw ProviderError.message("OpenCode answered \(http.statusCode).")
+                        throw ProviderHTTPFailure(http, detail: "OpenCode answered \(http.statusCode).")
                     }
 
-                    var used = false
-                    for try await line in bytes.lines {
-                        if Task.isCancelled { break }
-                        guard line.hasPrefix("data:") else { continue }
-                        let raw = line.dropFirst(5).trimmingCharacters(in: .whitespaces)
-                        if raw == "[DONE]" { break }
-                        guard let data = raw.data(using: .utf8),
-                              let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-                              let type = object["type"] as? String else {
-                            continue
-                        }
-                        switch type {
-                        case "response.output_text.delta":
-                            if let delta = object["delta"] as? String, !delta.isEmpty {
-                                continuation.yield(.text(delta))
-                            }
-                        case "response.completed":
-                            if let response = object["response"] as? [String: Any],
-                               let usage = response["usage"] as? [String: Any],
-                               let input = usage["input_tokens"] as? Int,
-                               let output = usage["output_tokens"] as? Int,
-                               !used {
-                                used = true
-                                continuation.yield(.usage(TokenUsage(
-                                    prompt: input,
-                                    completion: output,
-                                    estimated: false
-                                )))
-                            }
-                        case "response.failed", "error":
-                            let message = (object["error"] as? [String: Any])?["message"] as? String
-                                ?? (object["response"] as? [String: Any])?["error"] as? String
-                                ?? "OpenCode response failed."
-                            throw ProviderError.message(message)
-                        default:
-                            break
-                        }
-                    }
+                    try await consumeHostedStream(bytes, format: .responses, into: continuation)
                     continuation.finish()
                 } catch {
                     continuation.finish(throwing: error)
@@ -421,7 +387,7 @@ struct AnthropicClient {
         request.timeoutInterval = 15
         request.setValue(apiKey, forHTTPHeaderField: "x-api-key")
         request.setValue("2023-06-01", forHTTPHeaderField: "anthropic-version")
-        let (data, response) = try await URLSession.shared.data(for: request)
+        let (data, response) = try await ProviderTransport.session.data(for: request)
         guard let http = response as? HTTPURLResponse else {
             throw ProviderError.message("Anthropic returned no response.")
         }
@@ -455,8 +421,8 @@ struct AnthropicClient {
                         request.setValue(openCodeSession ?? UUID().uuidString, forHTTPHeaderField: "x-opencode-session")
                     }
 
-                    let system = messages.first(where: { $0.role == .system })?.text ?? ""
-                    let turns = payloadMessages(messages)
+                    let system = ChatTurn.instructions(messages)
+                    let turns = payloadMessages(messages, allowImages: settings.allowImages)
 
                     var payload: [String: Any] = [
                         "model": model,
@@ -467,76 +433,28 @@ struct AnthropicClient {
                     if !system.isEmpty {
                         payload["system"] = system
                     }
-                    if isOpenCode,
-                       let effort = settings.reasoning,
-                       supportsThinking(model) {
-                        payload["thinking"] = ["type": "adaptive"]
-                        payload["output_config"] = ["effort": effort]
+                    if isOpenCode {
+                        if let effort = settings.reasoning, !effort.isEmpty {
+                            payload["thinking"] = ["type": "adaptive"]
+                            payload["output_config"] = ["effort": effort]
+                        }
+                    } else if let budget = settings.reasoning.flatMap(Int.init),
+                              budget >= 1024, budget <= Int.max - 1024, supportsThinking(model) {
+                        payload["thinking"] = ["type": "enabled", "budget_tokens": budget]
+                        payload["max_tokens"] = max(settings.maxTokens, budget + 1024)
                     } else {
-                        let budget: Int?
-                        if isOpenCode {
-                            budget = settings.reasoning.flatMap {
-                                ["low": 1024, "medium": 2048, "high": 4096, "xhigh": 8192, "max": 16384][$0]
-                            }
-                        } else {
-                            budget = settings.reasoning.flatMap(Int.init)
-                        }
-                        if let budget, supportsThinking(model) {
-                            payload["thinking"] = ["type": "enabled", "budget_tokens": budget]
-                            payload["max_tokens"] = max(settings.maxTokens, budget + 1024)
-                        } else if !isOpenCode {
-                            payload["temperature"] = settings.temperature
-                        }
+                        payload["temperature"] = settings.temperature
                     }
                     request.httpBody = try JSONSerialization.data(withJSONObject: payload)
 
-                    let (bytes, response) = try await URLSession.shared.bytes(for: request)
+                    let (bytes, response) = try await ProviderTransport.session.bytes(for: request)
                     guard let http = response as? HTTPURLResponse else {
                         throw ProviderError.message("Anthropic returned no response.")
                     }
                     guard http.statusCode == 200 else {
-                        throw ProviderError.message("Anthropic answered \(http.statusCode). Check the API key and model.")
+                        throw ProviderHTTPFailure(http, detail: "Anthropic answered \(http.statusCode). Check the API key and model.")
                     }
-                    var promptTokens = 0
-                    var completionTokens = 0
-                    for try await line in bytes.lines {
-                        if Task.isCancelled { break }
-                        guard line.hasPrefix("data:") else { continue }
-                        let payload = line.dropFirst(5).trimmingCharacters(in: .whitespaces)
-                        guard let data = payload.data(using: .utf8),
-                              let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-                            continue
-                        }
-                        switch object["type"] as? String {
-                        case "message_start":
-                            if let message = object["message"] as? [String: Any],
-                               let usage = message["usage"] as? [String: Any],
-                               let input = usage["input_tokens"] as? Int {
-                                promptTokens = input
-                            }
-                        case "message_delta":
-                            if let usage = object["usage"] as? [String: Any],
-                               let output = usage["output_tokens"] as? Int {
-                                completionTokens = output
-                            }
-                        case "content_block_delta":
-                            if let delta = object["delta"] as? [String: Any],
-                               delta["type"] as? String == "text_delta",
-                               let text = delta["text"] as? String,
-                               !text.isEmpty {
-                                continuation.yield(.text(text))
-                            }
-                        default:
-                            break
-                        }
-                    }
-                    if promptTokens > 0 || completionTokens > 0 {
-                        continuation.yield(.usage(TokenUsage(
-                            prompt: promptTokens,
-                            completion: completionTokens,
-                            estimated: false
-                        )))
-                    }
+                    try await consumeHostedStream(bytes, format: .anthropic, into: continuation)
                     continuation.finish()
                 } catch {
                     continuation.finish(throwing: error)
@@ -546,10 +464,10 @@ struct AnthropicClient {
         }
     }
 
-    private func payloadMessages(_ messages: [ChatTurn]) -> [[String: Any]] {
+    func payloadMessages(_ messages: [ChatTurn], allowImages: Bool) -> [[String: Any]] {
         messages.filter { $0.role != .system }.map { message in
             let role = message.role == .assistant ? "assistant" : "user"
-            if sendsImages, message.role != .assistant, !message.attachments.isEmpty {
+            if allowImages, sendsImages, message.role != .assistant, !message.attachments.isEmpty {
                 let images = ImageLoader.load(paths: message.attachments)
                 if !images.isEmpty {
                     var blocks: [[String: Any]] = [
@@ -573,11 +491,26 @@ struct AnthropicClient {
     }
 
     private func supportsThinking(_ model: String) -> Bool {
-        if isOpenCode { return true }
         return model.contains("claude-sonnet-4") || model.contains("claude-opus-4") || model.contains("claude-3-7")
     }
 
     private var root: String {
-        baseURL.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        let base = baseURL.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        return base.hasSuffix("/v1") ? String(base.dropLast(3)) : base
     }
+}
+
+private func consumeHostedStream(
+    _ bytes: URLSession.AsyncBytes, format: HostedResponseStream.Format,
+    into continuation: AsyncThrowingStream<ModelStreamEvent, Error>.Continuation
+) async throws {
+    var stream = HostedResponseStream(format)
+    for try await line in bytes.lines {
+        try Task.checkCancellation()
+        if let text = try stream.receive(line), !text.isEmpty { continuation.yield(.text(text)) }
+        if stream.finished { break }
+    }
+    try Task.checkCancellation()
+    try stream.validateEnd()
+    if let usage = stream.usage { continuation.yield(.usage(usage)) }
 }

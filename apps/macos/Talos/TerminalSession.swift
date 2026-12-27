@@ -1,4 +1,5 @@
 import Foundation
+import Darwin
 
 struct TerminalResult: Sendable {
     let output: String
@@ -31,11 +32,15 @@ actor TerminalSession {
     private var started = false
     private var closed = false
     private var busy = false
-    private var nextMarker = 1
+    private var pendingMarker: String?
+    let profile: String?
+
+    var isClosed: Bool { closed }
     private var startupDirectory: URL?
 
-    init(workspace: URL) {
+    init(workspace: URL, profile: String? = nil) {
         self.workspace = workspace
+        self.profile = profile
     }
 
     func start() async throws {
@@ -55,7 +60,9 @@ actor TerminalSession {
         try rc.write(to: directory.appendingPathComponent(".zshrc"), atomically: true, encoding: .utf8)
 
         process.executableURL = URL(fileURLWithPath: "/usr/bin/script")
-        process.arguments = ["-q", "/dev/null", "/bin/zsh", "-i"]
+        // script allocates the PTY. Sandbox zsh itself and all its children.
+        let wrapper = profile.map { ["/usr/bin/sandbox-exec", "-p", $0] } ?? []
+        process.arguments = ["-q", "/dev/null"] + wrapper + ["/bin/zsh", "-i"]
         process.currentDirectoryURL = workspace
         var environment = ProcessInfo.processInfo.environment
         environment["ZDOTDIR"] = directory.path
@@ -63,6 +70,7 @@ actor TerminalSession {
         environment["PROMPT"] = ""
         environment["PS1"] = ""
         process.environment = environment
+        _ = fcntl(input.fileHandleForWriting.fileDescriptor, F_SETNOSIGPIPE, 1)
         process.standardInput = input
         process.standardOutput = output
         process.standardError = output
@@ -102,14 +110,18 @@ actor TerminalSession {
         guard started, !closed else {
             throw TerminalError.message("The terminal is not running.")
         }
-        guard !busy else {
+        if let pendingMarker, let result = extract(marker: pendingMarker) {
+            self.pendingMarker = nil
+            buffer = result.output + "\n" + buffer
+        }
+        guard !busy, pendingMarker == nil else {
             throw TerminalError.message("A terminal command is already running. Send Ctrl-C to interrupt it first.")
         }
         busy = true
         defer { busy = false }
 
-        let marker = "__TALOS_DONE_\(nextMarker)__"
-        nextMarker += 1
+        let marker = "__TALOS_DONE_\(UUID().uuidString)__"
+        pendingMarker = marker
         buffer = ""
         try write(command + "\n")
         try write("printf '\\n\(marker):%s\\n' $?\n")
@@ -117,12 +129,20 @@ actor TerminalSession {
         let deadline = Date().addingTimeInterval(timeout)
         while Date() < deadline {
             if let result = extract(marker: marker) {
+                pendingMarker = nil
                 return result
             }
             if closed {
                 return TerminalResult(output: Self.clean(buffer), exitCode: nil, timedOut: false)
             }
-            try await Task.sleep(nanoseconds: 100_000_000)
+            do {
+                try await Task.sleep(nanoseconds: 100_000_000)
+            } catch {
+                // A cancelled foreground command must not outlive its task.
+                try? interrupt()
+                close()
+                throw error
+            }
         }
         return TerminalResult(output: Self.clean(buffer), exitCode: nil, timedOut: true)
     }
@@ -135,6 +155,15 @@ actor TerminalSession {
     }
 
     func read() -> String {
+        if let pendingMarker {
+            if let result = extract(marker: pendingMarker) {
+                self.pendingMarker = nil
+                let text = result.output
+                return text
+            }
+            // Keep the sentinel while a timed-out command is still active.
+            return Self.clean(buffer)
+        }
         let text = Self.clean(buffer)
         buffer = ""
         return text
@@ -177,7 +206,7 @@ actor TerminalSession {
         let text = String(normalized[normalized.startIndex..<end])
         let result = TerminalResult(
             output: Self.clean(text),
-            exitCode: Int(codeText) ?? 0,
+            exitCode: Int(codeText),
             timedOut: false
         )
         buffer = String(normalized[normalized.index(after: newline)...])
@@ -222,26 +251,54 @@ actor TerminalManager {
     static let shared = TerminalManager()
 
     private var sessions: [String: TerminalSession] = [:]
+    private var starting: [String: (id: UUID, profile: String?, task: Task<TerminalSession, Error>)] = [:]
 
-    func session(for workspace: String) async throws -> TerminalSession {
+    func session(for workspace: String, profile: String? = nil) async throws -> TerminalSession {
         let key = URL(fileURLWithPath: workspace).standardizedFileURL.path
-        if let existing = sessions[key] {
-            return existing
+        while true {
+            try Task.checkCancellation()
+            if let pending = starting[key] {
+                if pending.profile == profile {
+                    let session = try await pending.task.value
+                    guard starting[key]?.id == pending.id || sessions[key] === session else { throw CancellationError() }
+                    return session
+                }
+                await close(for: workspace)
+                continue
+            }
+            guard let existing = sessions[key] else { break }
+            let closed = await existing.isClosed
+            guard sessions[key] === existing else { continue }
+            if !closed && existing.profile == profile { return existing }
+            sessions[key] = nil
+            await existing.close()
         }
-        let session = TerminalSession(workspace: URL(fileURLWithPath: key, isDirectory: true))
-        try await session.start()
+        let id = UUID()
+        let task = Task {
+            let session = TerminalSession(workspace: URL(fileURLWithPath: key, isDirectory: true), profile: profile)
+            do { try await session.start(); try Task.checkCancellation(); return session }
+            catch { await session.close(); throw error }
+        }
+        starting[key] = (id, profile, task)
+        defer { if starting[key]?.id == id { starting[key] = nil } }
+        let session = try await task.value
+        guard starting[key]?.id == id else { await session.close(); throw CancellationError() }
         sessions[key] = session
         return session
     }
 
     func close(for workspace: String) async {
         let key = URL(fileURLWithPath: workspace).standardizedFileURL.path
-        if let session = sessions.removeValue(forKey: key) {
-            await session.close()
+        let existing = sessions.removeValue(forKey: key)
+        if let pending = starting.removeValue(forKey: key) {
+            pending.task.cancel()
+            if let session = try? await pending.task.value { await session.close() }
         }
+        await existing?.close()
     }
 
     func closeAll() async {
+        for key in Array(starting.keys) { await close(for: key) }
         for session in sessions.values {
             await session.close()
         }

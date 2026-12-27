@@ -5,6 +5,18 @@ surface. “Implemented” means the behavior exists in Talos and is not a
 placeholder. “Partial” means a real implementation exists with a narrower
 scope. “Not yet” is deliberately not exposed as a working control.
 
+## Replacement readiness
+
+The [validation report](apps/macos/Validation.md) covers the current build.
+Several differences still affect a daily switch.
+
+| Reference workflow | Talos coverage |
+| --- | --- |
+| [Codex parallel worktrees](https://learn.chatgpt.com/docs/environments/git-worktrees) | `/implement-parallel` starts two or three editing tasks from committed HEAD. Each gets a worktree with file tools. Agent chats run concurrently in separate workspaces. Overlapping roots wait for the other run to finish. |
+| [Codex project instructions](https://developers.openai.com/codex/guides/agents-md) | Workspace overrides and nested guides on reads and listings. Discovery stops at the selected workspace. |
+| [Claude Code subagents](https://code.claude.com/docs/en/sub-agents) | Named read-only specialists with tool lists, instructions, cancellation, fan-out and personal model overrides. Editing tasks use the worktree workflow. |
+| [Claude Code checkpointing](https://code.claude.com/docs/en/checkpointing) | Conversation rewind and multi-file undo for up to ten tracked edit turns. Shell commands, external tools, and unsupported patches are outside the snapshot history. |
+
 ## Implemented
 
 | Area | Talos |
@@ -16,7 +28,7 @@ scope. “Not yet” is deliberately not exposed as a working control.
 | Response speed | Fast / Balanced / Thorough output budgets |
 | Chat | Streaming, stop, per-message model labels, copy, retry, edit-and-resend |
 | Message queue | Send while streaming; queue strip, remove, clear, auto-consume |
-| Attachments | File picker, file/image chips, inline image previews, native image blocks sent to vision models |
+| Attachments | Bounded UTF-8 snapshots, file picker, file/image chips, inline image previews, native image blocks sent to vision models |
 | Projects | Project switcher, recent projects, project-scoped tasks |
 | File browser | Lazy project tree, text/image preview, open/reveal, new file |
 | Git review | Branch/status, changed files, colored diff, stage all, commit |
@@ -24,10 +36,10 @@ scope. “Not yet” is deliberately not exposed as a working control.
 | Documents | `create_document` for md, txt, html, csv, json, rtf, docx |
 | Shell | Sandboxed zsh commands under workspace root |
 | Files | Read with line ranges, write, list, search |
-| Patches | Unified diff through `git apply` with `patch` fallback |
+| Patches | Unified diff through `git apply` |
 | Computer use | Screenshot, frontmost app, windows, click, type, keys, scroll, activate app, open URL |
 | Browser CDP | `browser_cdp` talks to Chrome's DevTools Protocol for status, page read with selectors, navigation, JavaScript evaluation, click by selector/text, typing, and PNG screenshots; endpoint configurable, mutating actions approval-gated |
-| Browser extension | Packaged Manifest V3 extension plus a native messaging host; saves page/selection context, sends browser prompts into the app server, polls replies, cancels runs, and opens Talos; installer pins the extension ID and registers the host. Verified loaded in Chrome for Testing with popup ping, native page save, and the “Save page context for Talos” context menu |
+| Browser extension | Packaged Manifest V3 extension plus a native messaging host; saves page or selection context and opens Talos; installer pins the extension ID and registers the host. Verified loaded in Chrome for Testing with popup ping, native page save, and the “Save page context for Talos” context menu |
 | Browser | Safari/Chrome accessibility page reading, indexed click/type, navigation, back/forward/reload, screenshot OCR; verified live against Safari and example.com |
 | Web | Fetch and search, gated by network setting |
 | Plan | `update_plan` with inspector progress |
@@ -38,10 +50,10 @@ scope. “Not yet” is deliberately not exposed as a working control.
 | Context | Capability/model/override window, live usage meter, exact tokenizer counts for supported families |
 | Compaction | Automatic threshold + `/compact`, same-model summarization |
 | Usage | Reported provider tokens, exact cl100k/o200k BPE fallback for supported OpenAI/OpenCode GPT families, character estimate elsewhere, 12-week heatmap, per-model totals |
-| Slash commands | `/new`, `/clear`, `/compact`, `/stop`, `/retry`, `/rewind`, `/fork`, `/archive`, `/rename`, `/model`, `/queue`, `/context`, `/status`, `/usage`, `/cost`, `/diff`, `/review`, `/security-review`, `/export`, `/doctor`, `/init`, `/memory`, `/resume`, `/permissions`, `/config`, `/providers`, `/models`, `/skills`, `/plugins`, `/profiles`, `/policy`, `/cloud`, `/app-server`, `/hooks`, `/mcp`, `/remote`, `/browser`, `/worktree`, `/worktrees`, `/merge`, `/subagent`, `/fanout`, `/todos`, `/help` |
+| Slash commands | `/new`, `/clear`, `/compact`, `/stop`, `/retry`, `/rewind`, `/undo-turn`, `/undo-edit`, `/undo-patch`, `/fork`, `/archive`, `/rename`, `/model`, `/queue`, `/context`, `/status`, `/usage`, `/cost`, `/diff`, `/review`, `/security-review`, `/export`, `/doctor`, `/init`, `/instructions`, `/memory`, `/resume`, `/permissions`, `/config`, `/providers`, `/models`, `/skills`, `/plugins`, `/profiles`, `/policy`, `/hooks`, `/mcp`, `/remote`, `/browser`, `/worktree`, `/worktrees`, `/merge`, `/agents`, `/subagent`, `/fanout`, `/implement-parallel`, `/todos`, `/help` |
 | Subagents | `subagent` tool and `/subagent` run a read-only child task in a fresh context and return a report with tool trace; read-only enforcement blocks writes and shell |
 | Nested subagents | Children can delegate again while under an explicit depth limit of 2 (parent → child → grandchild); deeper calls are blocked, every level keeps its own read-only context, and nested delegation is only advertised while allowed |
-| Fan-out | `fanout` tool and `/fanout` run multiple isolated read-only tasks concurrently with a configurable cap, per-task timeouts and usage, independent failures, and one report per task |
+| Fan-out | `fanout` tool and `/fanout` run multiple isolated read-only tasks concurrently with a configurable cap, up to 32 tasks, independent failures, and one bounded report per task |
 | Auto-review | A read-only reviewer runs against the pending tool call, arguments, and working tree diff before an approval prompt; the sheet shows verdict, risk, reasons, and reviewer model |
 | Hooks | Typed `session_start`, `session_end`, `user_prompt_submit`, `pre_tool_use`, and `post_tool_use` hooks with JSON/env payloads, tool matchers, block decisions, additional context, timeouts, activity log, and per-hook trust confirmation |
 | Profiles | Named profiles switch provider, model, reasoning, sandbox, approval, network, speed, and tool toggles; persisted with the active profile shown in status |
@@ -77,22 +89,18 @@ scope. “Not yet” is deliberately not exposed as a working control.
 | Reasoning | provider-specific options only where the transport exposes them |
 | Usage | provider-reported where available, otherwise clearly marked estimated |
 | Sandbox | shell/file enforcement via `sandbox-exec`; no managed network proxy/domain allowlist |
-| Remote | In-app local-network page plus a headless `TalosRemoteDaemon` with token auth, mobile web UI, session create/select, prompt, stop, approval, and status proxying to the app server |
-| Mobile client | Native SwiftUI iOS companion in `apps/mobile/TalosMobile`; daemon URL/token setup, session selection and creation, prompt sending, stop, transcript polling, and approval allow/deny. Built for the iOS Simulator and connected to a live daemon |
-| Cloud tasks | Self-hosted JSON task queue with a bearer-token HTTP worker protocol: enqueue/list/get/cancel/delete, claim, event logs, completion and failure, persisted tasks, isolated git worktrees, and a local worker that runs tasks with shell and file tools |
-| App server | Headless local JSON-RPC + SSE API with bearer auth: initialize, session create/list/get, prompt, cancel, pending approval, approval resolve, message retry/edit/fork, and live transcript/tool/approval/run events |
+| Remote | In-app local-network page with token authentication |
 | Menu bar | NSStatusItem quick panel with live ready/working/error status, model menu, context and queue state, New Task, Stop while running, Open Talos, Settings, and Quit |
 | Voice input | macOS Speech + AVAudioEngine live dictation with on-device preference, composer mic control, partial-transcript merging, permission status/request UI, and a 15s authorization timeout. Verified with a generated AIFF through file transcription and live microphone capture, including a recognized transcript in the composer |
 | Memory and goals | Persistent local memories and active goals injected into every system prompt; enabled/disabled state, goal status, add/edit/delete UI, `/memory`, and model-facing `remember` and `update_goal` tools |
-| Message lineage | Persisted `parentID`, `revisionOf`, and `retryOf` links; edit-and-resend, retry any selected assistant message, and fork from any message into a new session with `forkedFromSessionID` and `forkedFromMessageID`; context-menu actions and app-server methods |
+| Message lineage | Persisted `parentID`, `revisionOf`, and `retryOf` links; edit-and-resend, retry any selected assistant message, and fork from any message into a new session with `forkedFromSessionID` and `forkedFromMessageID`; context-menu actions |
 | Chronicle | Opt-in local activity history and rule-based ambient suggestions for repeated failures, completed runs, and working-tree changes; dedupe/cooldown, three-active cap, persisted dismiss/act state, composer banner, and Settings history/suggestion UI |
 | Sessions | persist, archive, fork, rename, retry; no resume picker yet |
 
 ## Not yet
 
-No explicitly tracked Codex feature gaps remain in this list. This does not
-prove absolute parity with every Codex/Claude Code/Cursor surface, only that
-each feature previously tracked here is now implemented.
+The [current validation report](apps/macos/Validation.md) tracks the live
+desktop, long-running goal, and integration checks still needed.
 
 Talos is intentionally a local-first macOS app. Hosted cloud agents, an
 embedded editor/debugger, team/SSO/billing infrastructure, cloud sync, and

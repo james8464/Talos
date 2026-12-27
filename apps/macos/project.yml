@@ -25,47 +25,6 @@ targets:
         CODE_SIGNING_ALLOWED: NO
         CODE_SIGNING_REQUIRED: NO
 
-  TalosMobile:
-    type: application
-    platform: iOS
-    deploymentTarget: "17.0"
-    sources:
-      - path: ../mobile/TalosMobile
-    info:
-      path: ../mobile/TalosMobile/Info.plist
-      properties:
-        CFBundleDisplayName: Talos Remote
-        UILaunchScreen: {}
-        UISupportedInterfaceOrientations:
-          - UIInterfaceOrientationPortrait
-          - UIInterfaceOrientationLandscapeLeft
-          - UIInterfaceOrientationLandscapeRight
-        NSAppTransportSecurity:
-          NSAllowsArbitraryLoads: true
-    settings:
-      base:
-        PRODUCT_BUNDLE_IDENTIFIER: app.talos.mobile
-        PRODUCT_NAME: TalosMobile
-        TARGETED_DEVICE_FAMILY: "1,2"
-        CODE_SIGNING_ALLOWED: NO
-        CODE_SIGNING_REQUIRED: NO
-        SWIFT_EMIT_LOC_STRINGS: YES
-
-  TalosMobileUITests:
-    type: bundle.ui-testing
-    platform: iOS
-    deploymentTarget: "17.0"
-    sources:
-      - path: ../mobile/TalosMobileUITests
-    dependencies:
-      - target: TalosMobile
-    settings:
-      base:
-        PRODUCT_BUNDLE_IDENTIFIER: app.talos.mobile.uitests
-        TEST_TARGET_NAME: TalosMobile
-        CODE_SIGNING_ALLOWED: NO
-        CODE_SIGNING_REQUIRED: NO
-
   TalosToolParser:
     type: library.static
     platform: macOS
@@ -86,36 +45,53 @@ targets:
     sources:
       - path: Tests
       - path: Talos/Interaction/InteractionSupport.swift
+      - path: Talos/Interaction/ChatTitle.swift
+      - path: Talos/RunCheckpoint.swift
+      - path: Talos/SessionPersistence.swift
+      - path: Talos/BackgroundCommands.swift
+      - path: Talos/ComputerGeometry.swift
+      - path: Talos/ComputerActivity.swift
+      - path: Talos/Subagent.swift
+      - path: Talos/FanOut.swift
+      - path: Talos/LocalImplementation.swift
+      - path: Talos/Models.swift
+      - path: Talos/EditHistory.swift
+      - path: Talos/Specialist.swift
+      - path: Talos/RunCoordination.swift
+      - path: Talos/Providers.swift
+      - path: Talos/OllamaClient.swift
+      - path: Talos/Reviewer.swift
+      - path: Talos/ProjectInstructions.swift
+      - path: Talos/TextAttachments.swift
+      - path: Talos/ConversationBranching.swift
+      - path: Talos/ProjectStore.swift
+      - path: Talos/MemoryStore.swift
+      - path: Talos/GitHubService.swift
+      - path: Talos/Git.swift
+      - path: Talos/TerminalSession.swift
+      - path: Talos/Plugins.swift
+      - path: Talos/Skills.swift
+      - path: Talos/MCPServerConfig.swift
+      - path: Talos/ToolError.swift
+      - path: Talos/WorkspacePath.swift
+      - path: Talos/Projects.swift
+      - path: Talos/PatchPreview.swift
+      - path: Talos/OnDeviceChatTitle.swift
+      - path: Talos/MCP.swift
+      - path: Talos/Keychain.swift
+      - path: Talos/Tools.swift
+      - path: Talos/Browser.swift
+      - path: Talos/CDPClient.swift
+      - path: Talos/SemanticIndex.swift
+      - path: Talos/LSPService.swift
+      - path: Talos/PDFLoader.swift
+      - path: Talos/ImageLoader.swift
     dependencies:
       - target: TalosToolParser
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: app.talos.macos.tests
-        CODE_SIGNING_ALLOWED: NO
-        CODE_SIGNING_REQUIRED: NO
-
-  TalosCLI:
-    type: tool
-    platform: macOS
-    deploymentTarget: "14.0"
-    sources:
-      - path: CLI
-    settings:
-      base:
-        PRODUCT_BUNDLE_IDENTIFIER: app.talos.cli
-        PRODUCT_NAME: talos
-        CODE_SIGNING_ALLOWED: NO
-        CODE_SIGNING_REQUIRED: NO
-
-  TalosRemoteDaemon:
-    type: tool
-    platform: macOS
-    sources:
-      - path: RemoteDaemon
-    settings:
-      base:
-        PRODUCT_BUNDLE_IDENTIFIER: app.talos.remotedaemon
-        PRODUCT_NAME: TalosRemoteDaemon
+        LM_SKIP_METADATA_EXTRACTION: YES
         CODE_SIGNING_ALLOWED: NO
         CODE_SIGNING_REQUIRED: NO
 
@@ -124,6 +100,8 @@ targets:
     platform: macOS
     sources:
       - path: Talos
+      - path: Branding/Talos.icon
+        buildPhase: resources
     dependencies:
       - target: TalosToolParser
     info:
@@ -145,6 +123,10 @@ targets:
         MARKETING_VERSION: "0.3.0"
         CURRENT_PROJECT_VERSION: "3"
         COMBINE_HIDPI_IMAGES: YES
+        # This macOS client declares no App Intents or App Shortcuts.
+        LM_SKIP_METADATA_EXTRACTION: YES
+        ASSETCATALOG_COMPILER_APPICON_NAME: Talos
+        ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME: AccentColor
 schemes:
   TalosTests:
     build:
@@ -156,29 +138,10 @@ schemes:
       targets:
         - TalosTests
 
-  TalosCLI:
-    build:
-      targets:
-        TalosCLI: all
-    run:
-      config: Debug
-  TalosMobile:
-    build:
-      targets:
-        TalosMobile: all
-        TalosMobileUITests: [test]
-    test:
-      config: Debug
-      targets:
-        - TalosMobileUITests
-    run:
-      config: Debug
   Talos:
     build:
       targets:
         Talos: all
         TalosNativeHost: all
-        TalosRemoteDaemon: all
-        TalosCLI: all
     run:
       config: Debug

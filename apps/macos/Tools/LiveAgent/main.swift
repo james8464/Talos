@@ -1,0 +1,163 @@
+@testable import Talos
+import Foundation
+
+@main
+struct LiveAgent {
+    struct Failure: Error, CustomStringConvertible {
+        let description: String
+        init(_ detail: String) { description = detail }
+    }
+
+    @MainActor
+    static func main() async {
+        do { try await run() }
+        catch {
+            print("FAIL live agent — \(error)")
+            exit(1)
+        }
+    }
+
+    @MainActor
+    static func run() async throws {
+        let home = URL(fileURLWithPath: CommandLine.arguments[1], isDirectory: true)
+        let workspace = home.appendingPathComponent("workspace", isDirectory: true)
+        var store = SessionPersistence()
+        guard WorkspacePath.contains(store.fileURL, in: home),
+              !FileManager.default.fileExists(atPath: store.fileURL.path) else {
+            throw Failure("Expected isolated application support.")
+        }
+        let name = CommandLine.arguments.dropFirst(3).first ?? "qwen3.5:2b-q4_K_M"
+        let endpoint = "http://127.0.0.1:11434"
+        guard try await OllamaClient().models().contains(where: { $0.name == name }) else {
+            throw Failure("Ollama must already have \(name) installed.")
+        }
+        try FileManager.default.createDirectory(at: workspace, withIntermediateDirectories: false)
+        let mode = CommandLine.arguments.dropFirst(2).first ?? "read"
+        let editing = ["edit", "guided", "project"].contains(mode)
+        let step = mode == "project" ? Int.random(in: 11...99) : 1
+        let spec = "The counter increment is +\(step)."
+        if mode == "project" {
+            try spec.write(to: workspace.appendingPathComponent("SPEC.txt"), atomically: true, encoding: .utf8)
+        }
+        let source = workspace.appendingPathComponent(editing ? "Counter.swift" : "sample.txt")
+        let value = String(Int.random(in: 100000...999999))
+        let original = editing ? "// ID \(value)\nfunc increment(_ x: Int) -> Int { x - 1 }\n" : value
+        try original.write(to: source, atomically: true, encoding: .utf8)
+        UserDefaults.standard.setVolatileDomain([
+            "reasoningByModel": Data("{}".utf8),
+            "workspacePath": workspace.path, "localURL": endpoint, "selectedProvider": "local",
+            "selectedModel": name, "completionSound": false, "automaticChatTitles": false,
+            "autoReviewTools": false, "notifyOnFinish": false, "enableComputerUse": false,
+            "enableShell": false, "enableWeb": false, "enableBrowser": false, "enablePlan": false,
+            "enableSemanticIndex": false, "enableLSP": false, "enableFileEdits": true,
+            "keepAlive": "5s", "exactProviderTokenCounting": false,
+            "temperature": 0.0, "maxToolSteps": mode == "project" ? 8 : (editing ? 7 : 4), "sandboxMode": editing ? "workspaceWrite" : "readOnly"
+        ], forName: UserDefaults.argumentDomain)
+        let model = AppModel()
+        let deadline = ContinuousClock.now + .seconds(165)
+        func wait(until ready: () -> Bool) async throws {
+            while !ready() {
+                if let request = model.pendingApproval {
+                    guard editing, request.toolName == "write_file",
+                          [source.lastPathComponent, source.path].contains(request.summary) else {
+                        model.resolveApproval(.deny)
+                        throw Failure("Unexpected approval request")
+                    }
+                    model.resolveApproval(.allowOnce)
+                }
+                guard ContinuousClock.now < deadline else {
+                    model.stop()
+                    throw Failure("Timed out.")
+                }
+                try await Task.sleep(for: .milliseconds(50))
+            }
+        }
+        try await wait { model.choices.contains(model.choice) && model.localAgentNotice != .unknown }
+        let readTask = """
+        Read sample.txt from the workspace and return its six digits. First reply with exactly this tool call. The app will run it.
+        ```tool
+        {"name":"read_file","arguments":{"path":"sample.txt"}}
+        ```
+        Once you receive Tool result, reply with only the six digit number from the file.
+        """
+        let guidedTask = #"""
+        Fix increment in Counter.swift to add one. Preserve the ID comment exactly.
+        First reply with this tool call:
+        ```tool
+        {"name":"read_file","arguments":{"path":"Counter.swift"}}
+        ```
+        After receiving the file, replace ID_NUMBER with the actual digits you read in the following tool call and send it:
+        ```tool
+        {"name":"write_file","arguments":{"path":"Counter.swift","content":"// ID ID_NUMBER\nfunc increment(_ x: Int) -> Int { x + 1 }\n"}}
+        ```
+        Then read the file back to check your work.
+        """#
+        let editTask = "Fix the increment function in Counter.swift so it adds one. Read the file, preserve its ID comment and signature, then use write_file to save the correction. Verify by reading it back."
+        let task: String
+        switch mode {
+        case "guided": task = guidedTask
+        case "edit": task = editTask
+        case "project":
+            task = "Read SPEC.txt and Counter.swift. Correct the arithmetic in Counter.swift to implement the specified increment. Preserve the ID comment and signature. Save with write_file and read it back to verify."
+        case "plain": task = "Read sample.txt in the workspace. Return only the six digits it contains."
+        case "read": task = readTask
+        default: throw Failure("Unknown live test mode")
+        }
+        guard model.choice == ModelChoice(provider: .local, id: name),
+              model.settings.localURL == endpoint, model.settings.sandboxMode == (editing ? .workspaceWrite : .readOnly),
+              model.projectURL.standardizedFileURL.path == workspace.standardizedFileURL.path, let id = model.selectedID,
+              await model.submitWithHooks(task, sessionID: id) else {
+            throw Failure("Unexpected provider, workspace or submission failure.")
+        }
+        try await wait { !model.hasActiveRuns }
+        guard let session = try store.load()?.sessions.first(where: { $0.id == id }),
+              let checkpoint = session.runCheckpoint else {
+            throw Failure("Missing checkpoint")
+        }
+        guard checkpoint.status == .completed else {
+            let tools = session.messages.compactMap { $0.toolStatus?.rawValue }.joined(separator: ",")
+            let reason = checkpoint.pauseReason?.rawValue ?? checkpoint.detail ?? "unknown"
+            throw Failure("Run " + checkpoint.status.rawValue + " — " + reason + " — tool outcomes [" + tools + "]")
+        }
+        if editing {
+            let actions = session.messages.filter { $0.toolStatus == .succeeded }
+            let updated = try String(contentsOf: source, encoding: .utf8)
+            let expected = original.replacingOccurrences(of: "x - 1", with: "x + \(step)")
+            guard let write = actions.firstIndex(where: { $0.toolName == "write_file" }),
+                  actions[..<write].contains(where: { $0.toolName == "read_file" && $0.text.contains(value) }),
+                  mode != "project" || actions[..<write].contains(where: { $0.toolName == "read_file" && $0.text.contains(spec) }),
+                  actions.dropFirst(write + 1).contains(where: {
+                      $0.toolName == "read_file" && $0.text.contains(value) && $0.text.contains("+")
+                  }),
+                  updated.replacingOccurrences(of: "return ", with: "").filter({ !$0.isWhitespace })
+                    == expected.filter({ !$0.isWhitespace }) else {
+                throw Failure("Expected a read, approved correction, preserved ID and read-back")
+            }
+            // Type-check only the validated arithmetic fixture. Never execute generated code.
+            let check = Process()
+            check.executableURL = URL(fileURLWithPath: "/usr/bin/xcrun")
+            check.arguments = ["swiftc", "-typecheck", "-module-cache-path", home.appendingPathComponent("modules").path, source.path]
+            try check.run()
+            check.waitUntilExit()
+            guard check.terminationStatus == 0 else { throw Failure("Edited source did not type-check") }
+            model.submit("/undo-turn")
+            guard try String(contentsOf: source, encoding: .utf8) == updated else { throw Failure("Undo preview mutated source") }
+            model.submit("/undo-turn confirm")
+            guard try String(contentsOf: source, encoding: .utf8) == original,
+                  model.selected?.editHistory.latestPaths.isEmpty == true else { throw Failure("Undo did not restore source") }
+            print("PASS live Ollama \(name) \(mode) Swift correction, read-back, type-check and undo")
+            return
+        }
+        guard session.messages.contains(where: {
+            $0.toolName == "read_file" && $0.toolStatus == .succeeded && $0.text.contains(value)
+        }) else { throw Failure("No successful read of the random value") }
+        guard try String(contentsOf: source, encoding: .utf8) == value else {
+            throw Failure("Read-only fixture changed")
+        }
+        guard let answer = session.messages.last, answer.role == .assistant,
+              answer.text.trimmingCharacters(in: .whitespacesAndNewlines) == value else {
+            throw Failure("File read succeeded but the answer was not exactly the six digits")
+        }
+        print("PASS live Ollama \(name) AppModel read_file, exact random value and persisted evidence")
+    }
+}

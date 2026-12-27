@@ -67,3 +67,29 @@ enum TranscriptParser {
         return result
     }
 }
+
+/// A bounded cache for the active conversation’s local token count. Streaming
+/// replaces the entry; it never accumulates previous conversation contents.
+struct ContextTokenCache {
+    private struct Input: Equatable {
+        let model: String
+        let texts: [String]
+        let hasAttachments: Bool
+    }
+    private var input: Input?
+    private var storedCount = 0
+
+    mutating func count(
+        model: String,
+        texts: [String],
+        hasAttachments: Bool,
+        calculate: () -> Int
+    ) -> Int {
+        let next = Input(model: model, texts: texts, hasAttachments: hasAttachments)
+        if input == next { return storedCount }
+        let count = calculate()
+        input = next
+        storedCount = count
+        return count
+    }
+}

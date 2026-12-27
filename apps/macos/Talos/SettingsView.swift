@@ -1,5 +1,7 @@
 import SwiftUI
 import AppKit
+import AVFoundation
+import Speech
 import Charts
 import UniformTypeIdentifiers
 import CoreImage
@@ -20,12 +22,26 @@ struct SettingsView: View {
 
     var body: some View {
         NavigationSplitView {
-            List(filteredSections, selection: Binding(
+            List(selection: Binding(
                 get: { model.settingsSection },
-                set: { model.settingsSection = $0 }
-            )) { section in
-                Label(section.title, systemImage: section.symbol)
-                    .tag(section)
+                set: { section in
+                    guard section != model.settingsSection else { return }
+                    // Native List can invoke its setter during a view update.
+                    DispatchQueue.main.async { model.settingsSection = section }
+                }
+            )) {
+                ForEach(SettingsCategory.allCases) { category in
+                    let sections = filteredSections.filter { $0.category == category }
+                    if !sections.isEmpty {
+                        Section(category.title) {
+                            ForEach(sections) { section in
+                                Label(section.title, systemImage: section.symbol)
+                                    .tag(section)
+                                    .padding(.vertical, 2)
+                            }
+                        }
+                    }
+                }
             }
             .listStyle(.sidebar)
             .searchable(text: $query, placement: .sidebar, prompt: "Search Settings")
@@ -45,7 +61,7 @@ struct SettingsView: View {
             detail
                 .navigationTitle(model.settingsSection.title)
         }
-        .frame(width: 880, height: 660)
+        .frame(minWidth: 760, idealWidth: 880, minHeight: 560, idealHeight: 660)
     }
 
     @ViewBuilder
@@ -71,10 +87,6 @@ struct SettingsView: View {
             ChronicleSettingsView()
         case .policy:
             ManagedPolicySettingsView()
-        case .cloud:
-            CloudTasksSettingsView()
-        case .appServer:
-            AppServerSettingsView()
         case .skills:
             SkillsSettingsView()
         case .plugins:
@@ -95,6 +107,21 @@ struct SettingsView: View {
     }
 }
 
+private enum SettingsCategory: String, CaseIterable, Identifiable {
+    case app, workspace, connections, system
+
+    var id: Self { self }
+
+    var title: String {
+        switch self {
+        case .app: return String(localized: "App")
+        case .workspace: return String(localized: "Workspace")
+        case .connections: return String(localized: "Connections")
+        case .system: return String(localized: "System")
+        }
+    }
+}
+
 enum SettingsSection: String, CaseIterable, Identifiable {
     case general
     case projects
@@ -106,8 +133,6 @@ enum SettingsSection: String, CaseIterable, Identifiable {
     case memory
     case chronicle
     case policy
-    case cloud
-    case appServer
     case skills
     case plugins
     case mcp
@@ -118,6 +143,15 @@ enum SettingsSection: String, CaseIterable, Identifiable {
     case about
 
     var id: String { rawValue }
+
+    fileprivate var category: SettingsCategory {
+        switch self {
+        case .general, .appearance, .profiles: return .app
+        case .projects, .tools, .skills, .hooks, .memory, .chronicle: return .workspace
+        case .models, .providers, .plugins, .mcp, .remote: return .connections
+        case .policy, .usage, .advanced, .about: return .system
+        }
+    }
 
     var keywords: [String] {
         switch self {
@@ -141,10 +175,6 @@ enum SettingsSection: String, CaseIterable, Identifiable {
             return ["history", "suggestions", "ambient", "chronicle", "activity"]
         case .policy:
             return ["managed", "mdm", "signed", "policy", "lock", "enterprise"]
-        case .cloud:
-            return ["cloud", "queue", "worker", "tasks", "worktree"]
-        case .appServer:
-            return ["server", "json-rpc", "sse", "token", "port", "api", "headless"]
         case .skills:
             return ["skill", "skills", "skill.md", "instructions"]
         case .plugins:
@@ -176,8 +206,6 @@ enum SettingsSection: String, CaseIterable, Identifiable {
         case .memory: return String(localized: "Memory")
         case .chronicle: return String(localized: "Chronicle")
         case .policy: return String(localized: "Policy")
-        case .cloud: return String(localized: "Cloud Tasks")
-        case .appServer: return String(localized: "App Server")
         case .skills: return String(localized: "Skills")
         case .plugins: return String(localized: "Plugins")
         case .mcp: return "MCP"
@@ -201,8 +229,6 @@ enum SettingsSection: String, CaseIterable, Identifiable {
         case .memory: return "brain"
         case .chronicle: return "clock.arrow.circlepath"
         case .policy: return "checkmark.shield"
-        case .cloud: return "cloud"
-        case .appServer: return "server.rack"
         case .skills: return "sparkles"
         case .plugins: return "puzzlepiece.extension"
         case .mcp: return "point.3.connected.trianglepath.dotted"
@@ -226,7 +252,7 @@ private struct GeneralSettingsView: View {
                     get: { model.choice },
                     set: { model.choose($0) }
                 )) {
-                    ForEach(model.choices) { choice in
+                    ForEach(model.pickerChoices) { choice in
                         Text(choice.display).tag(choice)
                     }
                 }
@@ -292,6 +318,13 @@ private struct GeneralSettingsView: View {
                 }
             }
 
+            Section("Chats") {
+                Toggle("Use local AI for chat titles", isOn: $settings.automaticChatTitles)
+                Text("Titles are created on this Mac. If local AI is unavailable, a short title is taken from your message. Renaming a chat always keeps your chosen title.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
             Section("Window") {
                 Toggle("Show details inspector", isOn: $model.showInspector)
                     .accessibilityLabel("Show details inspector")
@@ -334,7 +367,7 @@ private struct ModelsSettingsView: View {
                     .onChange(of: settings.exactProviderTokenCounting) {
                         Task { await model.refreshCapabilities() }
                     }
-                Text("Anthropic count_tokens, Gemini countTokens, and Ollama prompt_eval give exact context counts for non-BPE models.")
+                Text("Use exact context counts when the selected provider supports them.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
                 Picker("Vision override", selection: Binding(
@@ -420,9 +453,9 @@ private struct ModelsSettingsView: View {
                                 .lineLimit(1)
                         }
                         Spacer()
-                        Text(LocalizedStringKey(settings.savedKeys.contains(provider) ? "Ready" : "No key"))
+                        Text(settings.credentialStatus(for: provider))
                             .font(.caption)
-                            .foregroundStyle(settings.savedKeys.contains(provider) ? Color.secondary : Color.orange)
+                            .foregroundStyle(settings.key(for: provider) != nil ? Color.secondary : Color.orange)
                         Button("Configure…") {
                             editingProvider = provider
                         }
@@ -460,12 +493,6 @@ private struct ProvidersSettingsView: View {
 
     var body: some View {
         Form {
-            Section {
-                Text("Everything provider-specific is in this compact list. Click a row to edit its key, endpoint, and model.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            }
-
             Section("Cloud") {
                 ForEach(Provider.allCases) { provider in
                     if provider != .local {
@@ -522,7 +549,7 @@ private struct ProviderSettingsRow: View {
                 Spacer()
                 Text(status)
                     .font(.caption)
-                    .foregroundStyle(status == String(localized: "Ready") ? Color.secondary : Color.orange)
+                    .foregroundStyle(.secondary)
                 Image(systemName: "chevron.right")
                     .font(.caption2)
                     .foregroundStyle(.secondary)
@@ -545,7 +572,7 @@ private struct ProviderSettingsRow: View {
         if provider == .local {
             return model.localModels.isEmpty ? String(localized: "Offline") : String(localized: "Ready")
         }
-        return settings.savedKeys.contains(provider) ? String(localized: "Ready") : String(localized: "No key")
+        return settings.credentialStatus(for: provider)
     }
 }
 
@@ -672,6 +699,14 @@ private struct ToolsSettingsView: View {
                     .disabled(settings.managed?.network != nil)
                 Stepper("Maximum tool steps: \(settings.maxToolSteps)", value: $settings.maxToolSteps, in: 1...24)
                     .disabled(settings.managed?.maxToolSteps != nil)
+                Picker("Goal round limit", selection: $settings.goalRoundLimit) {
+                    ForEach(RunCheckpoint.roundLimits, id: \.self) { rounds in
+                        Text(rounds.formatted()).tag(rounds)
+                    }
+                }
+                Text("Applies to new goals and manual continuations. Longer runs can increase provider costs.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
                 Toggle("Review high-impact tools before approval", isOn: $settings.autoReviewTools)
                     .accessibilityLabel("Review high-impact tools before approval")
                     .disabled(settings.managed?.autoReview != nil)
@@ -760,6 +795,29 @@ private struct ToolsSettingsView: View {
                         }
                     }
                 }
+                LabeledContent("Running Talos app") {
+                    HStack {
+                        Text(Bundle.main.bundleURL.path)
+                            .font(.caption.monospaced())
+                            .textSelection(.enabled)
+                        Button("Reveal in Finder") {
+                            NSWorkspace.shared.activateFileViewerSelecting([Bundle.main.bundleURL])
+                        }
+                        .font(.caption)
+                    }
+                }
+                if !accessibility || !screenRecording {
+                    Text("If macOS lists Talos as enabled, remove the old entry, add this app, then quit and reopen it.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    if ToolPermission.signingTeam == nil {
+                        Text("No signing team was detected. Rebuilding Talos may invalidate permissions for this copy.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    Button("Check Permissions Again") { refreshPermissions() }
+                }
+                Button("Preview activity indicator") { ComputerActivityController.shared.preview() }
                 Text("Computer use needs both permissions. Shell, file, web, and plan tools do not.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
@@ -768,6 +826,9 @@ private struct ToolsSettingsView: View {
         .formStyle(.grouped)
         .padding()
         .onAppear { refreshPermissions() }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            refreshPermissions()
+        }
     }
 
     private func permissionRow(_ name: String, granted: Bool, open: @escaping () -> Void) -> some View {
@@ -909,7 +970,8 @@ private struct PluginsSettingsView: View {
                     .foregroundStyle(.secondary)
             }
 
-            Section("Remote catalog") {
+            Section {
+                DisclosureGroup("Catalog settings") {
                 TextField("Catalog URL (HTTPS or localhost)", text: $settings.pluginCatalogURL)
                     .textFieldStyle(.roundedBorder)
                     .accessibilityLabel("Catalog URL")
@@ -933,6 +995,7 @@ private struct PluginsSettingsView: View {
                 Text("Remote catalogs must be a signed envelope with base64 payload and Ed25519 signature. Plugin sources must be zip archives with a SHA-256 digest in the signed catalog.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
+            }
             }
 
             Section {
@@ -959,7 +1022,7 @@ private struct PluginsSettingsView: View {
                     } label: {
                         VStack(alignment: .leading, spacing: 2) {
                             Text(catalog.name)
-                            Text("\(catalog.plugins.count) plugin\(catalog.plugins.count == 1 ? "" : "s")")
+                            Text("\(catalog.plugins.count, specifier: "%lld") plugins")
                                 .font(.caption2)
                                 .foregroundStyle(.secondary)
                         }
@@ -1084,6 +1147,11 @@ private struct MCPSettingsView: View {
     @State private var arguments = ""
     @State private var url = ""
     @State private var selectedResource: MCPResource?
+    @State private var useHTTP = false
+    @State private var showsCodexPicker = false
+    @State private var showsCodexPreview = false
+    @State private var codexPreview: CodexMCPImport.Preview?
+    @State private var codexImportFailed = false
 
     var body: some View {
         Form {
@@ -1131,6 +1199,7 @@ private struct MCPSettingsView: View {
                 .disabled(settings.managedMCPLocked)
             }
 
+            if !model.mcpResources.isEmpty || !model.mcpResourceTemplates.isEmpty {
             Section("Resources") {
                 HStack {
                     Text("\(model.mcpResources.count) resources · \(model.mcpResourceTemplates.count) templates")
@@ -1201,28 +1270,34 @@ private struct MCPSettingsView: View {
                 }
             }
 
+            }
+
             Section {
                 TextField("Name", text: $name)
                     .textFieldStyle(.roundedBorder)
                     .accessibilityLabel("MCP server name")
-                TextField("HTTP URL (optional)", text: $url)
-                    .textFieldStyle(.roundedBorder)
-                    .accessibilityLabel("MCP HTTP URL")
-                TextField("Command (stdio)", text: $command)
-                    .textFieldStyle(.roundedBorder)
-                    .accessibilityLabel("MCP command")
-                TextField("Arguments", text: $arguments)
-                    .textFieldStyle(.roundedBorder)
-                    .accessibilityLabel("MCP arguments")
+                Picker("Connection", selection: $useHTTP) {
+                    Text("Local command").tag(false)
+                    Text("Remote URL").tag(true)
+                }.pickerStyle(.segmented)
+                if useHTTP {
+                    TextField("HTTP URL", text: $url)
+                        .textFieldStyle(.roundedBorder).accessibilityLabel("MCP HTTP URL")
+                } else {
+                    TextField("Command (stdio)", text: $command)
+                        .textFieldStyle(.roundedBorder).accessibilityLabel("MCP command")
+                    TextField("Arguments", text: $arguments)
+                        .textFieldStyle(.roundedBorder).accessibilityLabel("MCP arguments")
+                }
                 Button("Add Server") {
                     let values = arguments
                         .split(whereSeparator: { $0.isWhitespace })
                         .map(String.init)
                     settings.addMCPServer(MCPServerConfig(
                         name: name.isEmpty ? "MCP" : name,
-                        command: command,
-                        args: values,
-                        url: url.isEmpty ? nil : url
+                        command: useHTTP ? "" : command,
+                        args: useHTTP ? [] : values,
+                        url: useHTTP ? url : nil
                     ))
                     name = ""
                     command = ""
@@ -1232,8 +1307,7 @@ private struct MCPSettingsView: View {
                 }
                 .disabled(
                     settings.managedMCPLocked
-                        || (command.trimmingCharacters(in: .whitespaces).isEmpty
-                            && url.trimmingCharacters(in: .whitespaces).isEmpty)
+                        || (useHTTP ? url : command).trimmingCharacters(in: .whitespaces).isEmpty
                 )
             } header: {
                 Text("Add server")
@@ -1242,12 +1316,82 @@ private struct MCPSettingsView: View {
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
+
+            Section {
+                Button("Import from Codex…") { showsCodexPicker = true }
+                    .disabled(settings.managedMCPLocked)
+            } footer: {
+                Text("Choose a JSON export from codex mcp list --json. Remove any credentials in command arguments before importing.")
+            }
         }
         .formStyle(.grouped)
         .padding()
         .sheet(item: $selectedResource) { resource in
             MCPResourceView(resource: resource)
                 .environmentObject(model)
+        }
+        .fileImporter(isPresented: $showsCodexPicker, allowedContentTypes: [.json], onCompletion: previewCodexImport)
+        .sheet(isPresented: $showsCodexPreview) {
+            if let codexPreview {
+                VStack(alignment: .leading, spacing: 12) {
+                    Text("Import MCP servers").font(.headline)
+                    Text("Imported servers stay off until you enable them in Settings.")
+                        .foregroundStyle(.secondary)
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: 8) {
+                            ForEach(codexPreview.servers) { server in
+                                Text(server.name)
+                                Text(server.url ?? ([server.command] + server.args).joined(separator: " "))
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                    .textSelection(.enabled)
+                            }
+                            if !codexPreview.skipped.isEmpty {
+                                Text("Skipped servers").font(.subheadline.weight(.semibold))
+                                Text(codexPreview.skipped.joined(separator: ", "))
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    .frame(maxHeight: 240)
+                    HStack {
+                        Spacer()
+                        Button("Cancel") { showsCodexPreview = false }
+                            .keyboardShortcut(.cancelAction)
+                        Button("Import") {
+                            settings.importMCPServers(codexPreview.servers)
+                            showsCodexPreview = false
+                        }
+                        .keyboardShortcut(.defaultAction)
+                        .disabled(codexPreview.servers.isEmpty || settings.managedMCPLocked)
+                    }
+                }
+                .padding(20)
+                .frame(width: 480)
+            }
+        }
+        .alert("Couldn’t read the Codex MCP export", isPresented: $codexImportFailed) {
+            Button("OK", role: .cancel) {}
+        }
+    }
+
+    private func previewCodexImport(_ selection: Result<URL, Error>) {
+        do {
+            let file = try selection.get()
+            let scoped = file.startAccessingSecurityScopedResource()
+            defer { if scoped { file.stopAccessingSecurityScopedResource() } }
+            let handle = try FileHandle(forReadingFrom: file)
+            defer { try? handle.close() }
+            let limit = 1024 * 1024
+            guard let data = try handle.read(upToCount: limit + 1), data.count <= limit else {
+                codexImportFailed = true
+                return
+            }
+            codexPreview = try CodexMCPImport.preview(data, existingNames: Set(settings.mcpServers.map(\.name)))
+            showsCodexPreview = true
+        } catch {
+            codexImportFailed = true
         }
     }
 }
@@ -1264,20 +1408,13 @@ private struct RemoteSettingsView: View {
                 ))
                 .accessibilityLabel("Enable phone control")
 
-                HStack {
-                    Text("Port")
-                    TextField("Port", value: Binding(
-                        get: { model.remote.port },
-                        set: { model.remote.port = $0 }
-                    ), format: .number)
+                TextField("Port", value: Binding(
+                    get: { model.remote.port }, set: { model.remote.port = $0 }
+                ), format: .number.grouping(.never))
                     .textFieldStyle(.roundedBorder)
                     .accessibilityLabel("Phone control port")
-                    .frame(width: 90)
-                    Spacer()
-                    Text(LocalizedStringKey(model.remote.running ? "Serving" : "Off"))
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
+                    .disabled(model.remote.enabled)
+                LabeledContent("Status", value: model.remote.running ? String(localized: "Serving") : String(localized: "Off"))
 
                 if let url = model.remote.url {
                     HStack(alignment: .top, spacing: 16) {
@@ -1361,6 +1498,14 @@ private struct AppearanceSettingsView: View {
 
     var body: some View {
         Form {
+            Section("Appearance") {
+                Picker("Appearance", selection: $settings.appearance) {
+                    ForEach(AppAppearance.allCases) { mode in Text(mode.title).tag(mode) }
+                }
+                .pickerStyle(.segmented)
+                .accessibilityLabel("Appearance")
+            }
+
             Section("Text") {
                 LabeledContent("Transcript size") {
                     HStack(spacing: 10) {
@@ -1377,14 +1522,8 @@ private struct AppearanceSettingsView: View {
             }
 
             Section("Sidebar") {
-                Picker("Group tasks by", selection: $settings.sidebarGrouping) {
-                    ForEach(SidebarGrouping.allCases) { mode in
-                        Text(mode.title).tag(mode)
-                    }
-                }
-                .accessibilityLabel("Group tasks by")
-                Toggle("Show task previews", isOn: $settings.sidebarShowPreviews)
-                    .accessibilityLabel("Show task previews")
+                Toggle("Show chat previews", isOn: $settings.sidebarShowPreviews)
+                    .accessibilityLabel("Show chat previews")
                 Toggle("Show message counts", isOn: $settings.sidebarShowCounts)
                     .accessibilityLabel("Show message counts")
             }
@@ -1580,16 +1719,18 @@ private struct UsageChart: View {
         let peakValue = peak?.tokens ?? 0
         let peakDate = peak?.date
 
-        Chart(series) { day in
+        Chart {
+            ForEach(series) { day in
             BarMark(
                 x: .value("Day", day.date, unit: .day),
                 y: .value("Tokens", day.tokens)
             )
-            .foregroundStyle(Brand.bronze.gradient)
+            .foregroundStyle(Color.accentColor.gradient)
             .cornerRadius(1.5)
             .accessibilityLabel(day.date.formatted(date: .abbreviated, time: .omitted))
             .accessibilityValue("\(day.tokens) tokens")
 
+            }
             if average > 0 {
                 RuleMark(y: .value("Average", average))
                     .foregroundStyle(.secondary.opacity(0.6))
@@ -1636,6 +1777,7 @@ private struct UsageChart: View {
 }
 
 private struct AdvancedSettingsView: View {
+    @State private var confirmingClearHistory = false
     @EnvironmentObject private var model: AppModel
     @EnvironmentObject private var settings: SettingsStore
 
@@ -1685,7 +1827,7 @@ private struct AdvancedSettingsView: View {
                     .font(.caption)
                     .foregroundStyle(.secondary)
                 LabeledContent("Current usage", value: model.contextUsage.label)
-                Button("Compact This Task Now") {
+                Button("Compact Conversation") {
                     model.compactCurrentSession()
                 }
                 .disabled(model.isStreaming)
@@ -1702,7 +1844,14 @@ private struct AdvancedSettingsView: View {
 
             Section("History") {
                 Button("Clear All Tasks", role: .destructive) {
-                    model.clearHistory()
+                    confirmingClearHistory = true
+                }
+                .disabled(model.hasActiveRuns)
+                .confirmationDialog("Clear all tasks?", isPresented: $confirmingClearHistory) {
+                    Button("Clear All Tasks", role: .destructive) { model.clearHistory() }
+                    Button("Cancel", role: .cancel) {}
+                } message: {
+                    Text("This permanently removes all saved tasks and messages from this Mac. This cannot be undone.")
                 }
                 Text("Deletes saved conversation history from this Mac. Provider keys and settings are kept.")
                     .font(.caption)
@@ -1730,7 +1879,7 @@ private struct AboutSettingsView: View {
                 } else {
                     Image(systemName: "circle.hexagongrid.fill")
                         .resizable()
-                        .foregroundStyle(Brand.bronze)
+                        .foregroundStyle(Color.accentColor)
                 }
             }
             .frame(width: 64, height: 64)

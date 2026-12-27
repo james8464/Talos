@@ -3,7 +3,6 @@ import SwiftUI
 struct MemorySettingsView: View {
     @EnvironmentObject private var model: AppModel
     @State private var editing: MemoryItem?
-    @State private var isNew = false
 
     var body: some View {
         Form {
@@ -14,7 +13,6 @@ struct MemorySettingsView: View {
                         .foregroundStyle(.secondary)
                     Spacer()
                     Button("Add Memory…") {
-                        isNew = true
                         editing = MemoryItem(kind: .memory, text: "")
                     }
                 }
@@ -37,7 +35,6 @@ struct MemorySettingsView: View {
                         .foregroundStyle(.secondary)
                     Spacer()
                     Button("Add Goal…") {
-                        isNew = true
                         editing = MemoryItem(kind: .goal, text: "", goalStatus: .active)
                     }
                 }
@@ -68,16 +65,8 @@ struct MemorySettingsView: View {
         .formStyle(.grouped)
         .padding()
         .sheet(item: $editing) { item in
-            MemoryEditor(item: item, isNew: isNew) { saved in
-                if isNew {
-                    model.memories.add(
-                        kind: saved.kind,
-                        text: saved.text,
-                        goalStatus: saved.goalStatus
-                    )
-                } else {
-                    model.memories.update(saved)
-                }
+            MemoryEditor(item: item, isNew: !model.memories.items.contains(where: { $0.id == item.id })) { saved in
+                model.memories.saveDraft(saved)
             }
             .environmentObject(model)
         }
@@ -87,7 +76,7 @@ struct MemorySettingsView: View {
     private func row(_ item: MemoryItem) -> some View {
         HStack(alignment: .top, spacing: 10) {
             Image(systemName: item.kind.symbol)
-                .foregroundStyle(item.enabled ? Brand.bronze : .secondary)
+                .foregroundStyle(item.enabled ? Color.accentColor : .secondary)
                 .frame(width: 20)
             VStack(alignment: .leading, spacing: 3) {
                 Text(item.text)
@@ -108,7 +97,7 @@ struct MemorySettingsView: View {
             }
             Spacer()
             if item.kind == .goal {
-                Menu(item.goalStatus?.title ?? "Active") {
+                Menu(item.goalStatus?.title ?? String(localized: "Active")) {
                     ForEach(GoalStatus.allCases) { status in
                         Button(status.title) {
                             model.memories.setGoalStatus(item, status)
@@ -125,7 +114,6 @@ struct MemorySettingsView: View {
             .labelsHidden()
             .help(item.enabled ? String(localized: "Included in prompts") : String(localized: "Not included in prompts"))
             Button("Edit") {
-                isNew = false
                 editing = item
             }
             Button(role: .destructive) {
@@ -159,7 +147,7 @@ private struct MemoryEditor: View {
                 .font(.title3.weight(.semibold))
 
             Form {
-                Section("Kind") {
+                Section {
                     Picker("Kind", selection: $draft.kind) {
                         ForEach(MemoryKind.allCases) { kind in
                             Text(kind.title).tag(kind)

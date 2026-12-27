@@ -1,4 +1,5 @@
 import Foundation
+import Darwin
 
 struct LSPDiagnostic: Sendable {
     let path: String
@@ -131,6 +132,7 @@ actor LSPServer {
     private let stderrPipe = Pipe()
 
     private var buffer = Data()
+    private var errorText = ""
     private var nextID = 1
     private var pending: [Int: CheckedContinuation<Any, Error>] = [:]
     private var diagnosticsByURI: [String: [[String: Any]]] = [:]
@@ -152,6 +154,8 @@ actor LSPServer {
         process.executableURL = executable
         process.arguments = arguments
         process.currentDirectoryURL = root
+        // A closed subprocess pipe should throw EPIPE rather than terminate Talos.
+        _ = fcntl(stdinPipe.fileHandleForWriting.fileDescriptor, F_SETNOSIGPIPE, 1)
         process.standardInput = stdinPipe
         process.standardOutput = stdoutPipe
         process.standardError = stderrPipe
@@ -163,26 +167,20 @@ actor LSPServer {
         } catch {
             throw LSPError.message("Could not start \(executable.lastPathComponent): \(error.localizedDescription)")
         }
-        let errorHandle = stderrPipe.fileHandleForReading
-        Task.detached(priority: .utility) {
-            let handle = errorHandle
-            while true {
-                let chunk = handle.availableData
-                if chunk.isEmpty { break }
-
+        stderrPipe.fileHandleForReading.readabilityHandler = { [weak self] handle in
+            let chunk = handle.availableData
+            if chunk.isEmpty { handle.readabilityHandler = nil }
+            else { Task { await self?.recordError(chunk) } }
+        }
+        stdoutPipe.fileHandleForReading.readabilityHandler = { [weak self] handle in
+            let chunk = handle.availableData
+            if chunk.isEmpty { handle.readabilityHandler = nil }
+            Task {
+                if chunk.isEmpty { await self?.markClosed() }
+                else { await self?.receive(chunk) }
             }
         }
-        Task.detached(priority: .utility) { [weak self] in
-            guard let self else { return }
-            let handle = self.stdoutPipe.fileHandleForReading
-            while true {
-                let chunk = handle.availableData
-                if chunk.isEmpty { break }
-                await self.receive(chunk)
-            }
-            await self.markClosed()
-        }
-        _ = try? await request("initialize", [
+        _ = try await request("initialize", [
             "processId": ProcessInfo.processInfo.processIdentifier,
             "clientInfo": ["name": "Talos", "version": "1.0"],
             "rootUri": root.absoluteString,
@@ -203,9 +201,11 @@ actor LSPServer {
 
     func shutdown() {
         guard !closed else { return }
-        closed = true
         notify("shutdown", NSNull())
         notify("exit", NSNull())
+        markClosed()
+        stdoutPipe.fileHandleForReading.readabilityHandler = nil
+        stderrPipe.fileHandleForReading.readabilityHandler = nil
         try? stdinPipe.fileHandleForWriting.close()
         DispatchQueue.global().asyncAfter(deadline: .now() + 2) { [process] in
             if process.isRunning { process.terminate() }
@@ -251,7 +251,11 @@ actor LSPServer {
         diagnosticsByURI[uri] = nil
         refresh(path: url.path)
         await waitForDiagnostics(uri: uri, timeout: timeout)
-        let rows = diagnosticsByURI[uri] ?? []
+        try Task.checkCancellation()
+        guard let rows = diagnosticsByURI[uri] else {
+            if closed { throw LSPError.message("The language server exited. \(errorText)") }
+            throw LSPError.timeout("No diagnostics were received for \(url.lastPathComponent).")
+        }
         return rows.compactMap { row in
             guard let range = row["range"] as? [String: Any],
                   let start = range["start"] as? [String: Any] else { return nil }
@@ -395,6 +399,10 @@ actor LSPServer {
         for waiter in waiters.removeValue(forKey: uri) ?? [] {
             waiter.resume()
         }
+    }
+
+    private func recordError(_ chunk: Data) {
+        errorText = String((errorText + String(decoding: chunk, as: UTF8.self)).suffix(4_000))
     }
 
     private func markClosed() {
@@ -618,11 +626,14 @@ actor LSPManager {
         return files
     }
 
-    func stopAll() {
-        for server in servers.values {
-            Task { await server.shutdown() }
-        }
+    func stopAll() async {
+        let activeServers = Array(servers.values)
         servers.removeAll()
+        await withTaskGroup(of: Void.self) { group in
+            for server in activeServers {
+                group.addTask { await server.shutdown() }
+            }
+        }
     }
 
     private func server(for path: String) async throws -> LSPServer {

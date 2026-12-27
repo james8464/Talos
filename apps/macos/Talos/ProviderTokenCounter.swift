@@ -97,7 +97,7 @@ enum ProviderTokenCounter {
         }
         request.httpBody = try? JSONSerialization.data(withJSONObject: payload)
 
-        guard let (data, response) = try? await URLSession.shared.data(for: request),
+        guard let (data, response) = try? await ProviderTransport.session.data(for: request),
               let http = response as? HTTPURLResponse,
               http.statusCode == 200,
               let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
@@ -151,7 +151,7 @@ enum ProviderTokenCounter {
         request.setValue(apiKey, forHTTPHeaderField: "x-goog-api-key")
         request.httpBody = try? JSONSerialization.data(withJSONObject: payload)
 
-        guard let (data, response) = try? await URLSession.shared.data(for: request),
+        guard let (data, response) = try? await ProviderTransport.session.data(for: request),
               let http = response as? HTTPURLResponse,
               http.statusCode == 200,
               let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
@@ -166,7 +166,7 @@ enum ProviderTokenCounter {
         model: String,
         baseURL: String
     ) async -> ProviderTokenCount? {
-        var root = baseURL.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        let root = baseURL.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
         guard let url = URL(string: root + "/api/chat") else { return nil }
         let payloadMessages = messages.map { message -> [String: Any] in
             [
@@ -186,7 +186,7 @@ enum ProviderTokenCounter {
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.httpBody = try? JSONSerialization.data(withJSONObject: payload)
 
-        guard let (data, response) = try? await URLSession.shared.data(for: request),
+        guard let (data, response) = try? await ProviderTransport.session.data(for: request),
               let http = response as? HTTPURLResponse,
               http.statusCode == 200,
               let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],

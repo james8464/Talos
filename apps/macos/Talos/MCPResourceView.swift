@@ -83,7 +83,7 @@ struct MCPResourceView: View {
                         ContentUnavailableView(
                             "Binary resource",
                             systemImage: "doc",
-                            description: Text("\(content.byteCount.formatted()) bytes · \(content.mimeType ?? "unknown type")")
+                            description: Text("\(content.byteCount.formatted()) bytes · \(content.mimeType ?? String(localized: "Unknown type"))")
                         )
                     }
                 }

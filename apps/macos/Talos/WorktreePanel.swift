@@ -33,9 +33,9 @@ struct WorktreePanel: View {
             }
 
             if model.worktrees.isEmpty {
-                Text("No Git worktrees found. Open a Git repository to manage branches.")
-                    .font(.callout)
-                    .foregroundStyle(.secondary)
+                ContentUnavailableView("No Git worktrees", systemImage: "arrow.triangle.branch",
+                                       description: Text("Open a Git repository to manage branches."))
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
                 ScrollView {
                     VStack(spacing: 0) {
@@ -45,7 +45,7 @@ struct WorktreePanel: View {
                         }
                     }
                 }
-                .frame(maxHeight: 360)
+                .frame(maxHeight: .infinity)
             }
 
             if let notice {
@@ -68,6 +68,7 @@ struct WorktreePanel: View {
                         model.showWorktreeSheet = true
                     }
                 }
+                .disabled(!model.gitStatus.isRepository)
                 Spacer()
                 Button("Done") { dismiss() }
                     .keyboardShortcut(.defaultAction)
@@ -94,21 +95,23 @@ struct WorktreePanel: View {
             Text("Talos merges \(worktree.branchLabel) into the current branch of \(model.projectURL.lastPathComponent). The working tree must be clean.")
         }
         .confirmationDialog(
-            forceRemoval ? "Force remove this worktree?" : "Remove this worktree?",
+            LocalizedStringKey(forceRemoval ? "Force remove this worktree?" : "Remove this worktree?"),
             isPresented: Binding(
                 get: { pendingRemoval != nil },
                 set: { if !$0 { pendingRemoval = nil } }
             ),
             presenting: pendingRemoval
         ) { worktree in
-            Button(forceRemoval ? "Force Remove" : "Remove", role: .destructive) {
+            Button(LocalizedStringKey(forceRemoval ? "Force Remove" : "Remove"), role: .destructive) {
                 remove(worktree, force: forceRemoval)
             }
             Button("Cancel", role: .cancel) { pendingRemoval = nil }
         } message: { worktree in
-            Text(forceRemoval
-                ? "Uncommitted changes in \(worktree.name) will be discarded."
-                : "The worktree folder is removed. Its branch is deleted only if it is fully merged.")
+            if forceRemoval {
+                Text("Uncommitted changes in \(worktree.name) will be discarded.")
+            } else {
+                Text("The worktree folder is removed. Its branch is deleted only if it is fully merged.")
+            }
         }
     }
 

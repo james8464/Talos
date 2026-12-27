@@ -20,148 +20,208 @@ final class BrowserController {
     private var elements: [BrowserElement] = []
     private var ownerPID: pid_t = 0
     private var ownerName = "Browser"
+    private var snapshotWindow: AXUIElement?
+    private var snapshotURL = ""
+    private var snapshotID: UUID?
 
-    func read() -> ToolResult {
+    func read(query: String? = nil, offset: Int = 0, expectedURL: String? = nil) -> ToolResult {
+        elements = []
+        snapshotID = nil
+        guard ToolPermission.accessibility else {
+            return .fail("Accessibility is not enabled for Talos.")
+        }
         guard let (app, window) = browserWindow() else {
             return .fail("No Safari or Chrome window is available.")
         }
+        guard let document = webArea(in: window) else {
+            return .fail("The browser did not expose a page. Wait for it to load, then read it again.")
+        }
+        let url = urlAttribute(document) ?? urlAttribute(window)
+        if let expectedURL, !Self.matchesPage(url, expected: expectedURL) {
+            return .fail("The current page does not match expected_url. Open the intended page and read it again.")
+        }
         ownerPID = app.processIdentifier
         ownerName = app.localizedName ?? "Browser"
-        elements = []
+        let id = UUID()
+        snapshotID = id
+        snapshotWindow = window
 
         let title = attribute(window, kAXTitleAttribute) as? String ?? ""
-        let url = documentURL(window) ?? ""
-        var pageText: [String] = []
-        var nodeCount = 0
+        let filter = query?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let offset = max(0, offset)
+        let pageSize = 24
+        let excerptBudget = 1_800
+        var excerpt = ""
+        var matching = 0
 
-        walk(window, depth: 0, nodeCount: &nodeCount) { element, role, label, value, frame in
-            if ["AXStaticText", "AXHeading", "AXParagraph"].contains(role),
-               !label.isEmpty,
-               pageText.count < 400 {
-                pageText.append(label)
+        walk(document) { element, role in
+            if matching > offset, matching - offset > pageSize,
+               !filter.isEmpty || excerpt.count >= excerptBudget, url != nil {
+                return false
             }
-            if isInteractive(role), !label.isEmpty, elements.count < 300 {
-                let index = elements.count
+
+            let isControl = Self.interactiveRoles.contains(role)
+            let wantsText = filter.isEmpty && excerpt.count < excerptBudget
+                && Self.textRoles.contains(role)
+            guard isControl || wantsText else { return true }
+            let (label, value) = labelAndValue(of: element)
+            guard !label.isEmpty else { return true }
+            if wantsText {
+                if !excerpt.isEmpty { excerpt += "\n" }
+                excerpt += label.prefix(min(180, max(0, excerptBudget - excerpt.count)))
+            }
+            if isControl, filter.isEmpty || label.localizedStandardContains(filter) {
+                defer { matching += 1 }
+                guard matching >= offset, elements.count < pageSize else { return true }
                 elements.append(BrowserElement(
-                    index: index,
+                    index: elements.count,
                     role: role.replacingOccurrences(of: "AX", with: ""),
-                    label: label,
-                    value: value,
-                    frame: frame,
+                    label: String(label.prefix(100)),
+                    value: String(value.prefix(48)),
+                    frame: frame(of: element) ?? .zero,
                     element: element
                 ))
             }
+            return true
         }
 
-        let text = pageText
-            .joined(separator: "\n")
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        let clipped = text.count > 18_000 ? String(text.prefix(18_000)) + "\n…" : text
+        snapshotURL = url ?? ""
         let elementLines = elements.map {
             "[\($0.index)] \($0.role) \"\($0.label)\" value=\"\($0.value)\" @ \(Int($0.frame.origin.x)),\(Int($0.frame.origin.y))"
         }.joined(separator: "\n")
 
+        let next = offset + elements.count
+        let pagination = next < matching ? "\nMore matches available. Call read with offset=\(next) and the same query." : ""
+        let textSection = excerpt.isEmpty ? "" : "\n\nPage text excerpt:\n" + excerpt
         return .ok("""
         Browser: \(ownerName)
-        URL: \(url.isEmpty ? "unknown" : url)
+        URL: \(url ?? "unknown")
         Title: \(title)
 
-        Interactive elements (call browser read again if the page changes):
-        \(elementLines.isEmpty ? "No interactive elements found." : elementLines)
-
-        Page text:
-        \(clipped.isEmpty ? "No page text extracted. Use action screenshot for OCR." : clipped)
+        Snapshot: \(id.uuidString). Use snapshot_id when targeting an index. Read again after navigation.
+        Interactive elements (\(elements.count) shown):
+        \(elementLines.isEmpty ? "No matching controls on this page of results." : elementLines)\(pagination)\(textSection)
         """)
     }
 
-    func click(index: Int) -> ToolResult {
-        guard index >= 0, index < elements.count else {
-            return .fail("Element \(index) is not in the last browser snapshot. Run browser read first.")
-        }
-        let element = elements[index].element
-        let result = AXUIElementPerformAction(element, kAXPressAction as CFString)
-        if result == .success {
-            return .ok("Clicked [\(index)] \(elements[index].label).")
-        }
-        AXUIElementSetAttributeValue(element, kAXFocusedAttribute as CFString, kCFBooleanTrue)
-        return .fail("The browser did not expose a press action for [\(index)]. Use browser screenshot and computer click coordinates.")
+    private func checkedElement(index: Int, snapshot: String?) -> BrowserElement? {
+        guard ToolPermission.accessibility, elements.indices.contains(index), let id = snapshotID,
+              snapshot == nil || snapshot.flatMap(UUID.init(uuidString:)) == id,
+              let expectedWindow = snapshotWindow, let (app, window) = browserWindow(),
+              app.processIdentifier == ownerPID, CFEqual(window, expectedWindow),
+              documentURL(window) ?? "" == snapshotURL else { return nil }
+        let entry = elements[index]
+        let currentRole = (attribute(entry.element, kAXRoleAttribute) as? String)?
+            .replacingOccurrences(of: "AX", with: "")
+        guard currentRole == entry.role, String(labelAndValue(of: entry.element).0.prefix(100)) == entry.label,
+              (attribute(entry.element, kAXEnabledAttribute) as? Bool) != false else { return nil }
+        return entry
     }
 
-    func type(index: Int, text: String) -> ToolResult {
-        guard index >= 0, index < elements.count else {
-            return .fail("Element \(index) is not in the last browser snapshot. Run browser read first.")
+    func click(index: Int, snapshot: String? = nil) -> ToolResult {
+        guard let entry = checkedElement(index: index, snapshot: snapshot) else {
+            return .fail("The browser element or snapshot is stale. Read the current page first.")
         }
-        guard ToolPermission.accessibility else {
-            ToolPermission.requestAccessibility()
-            return .fail("Accessibility is not enabled for Talos.")
+        let result = AXUIElementPerformAction(entry.element, kAXPressAction as CFString)
+        if result == .success {
+            return .ok("Clicked [\(index)] \(entry.label).")
         }
-        let element = elements[index].element
-        let direct = AXUIElementSetAttributeValue(element, kAXValueAttribute as CFString, text as CFString)
-        if direct == .success {
-            return .ok("Filled [\(index)] \(elements[index].label).")
+        return .fail("The browser did not expose a press action for [\(index)]. Use a screenshot and computer click coordinates.")
+    }
+
+    func type(index: Int, text: String, snapshot: String? = nil) async -> ToolResult {
+        guard let entry = checkedElement(index: index, snapshot: snapshot),
+              ["TextField", "TextArea", "SearchField", "ComboBox"].contains(entry.role) else {
+            return .fail("Read the current browser page and choose an editable element.")
+        }
+        let element = entry.element
+        let browserPID = ownerPID
+        let snapshot = snapshotID?.uuidString
+        let originalValue = attribute(element, kAXValueAttribute) as? String
+        if originalValue != text {
+            _ = AXUIElementSetAttributeValue(element, kAXValueAttribute as CFString, text as CFString)
+        }
+        if (attribute(element, kAXValueAttribute) as? String) == text {
+            return .ok("Filled [\(index)] \(entry.label).")
         }
 
-        AXUIElementSetAttributeValue(element, kAXFocusedAttribute as CFString, kCFBooleanTrue)
+        guard let browser = NSRunningApplication(processIdentifier: browserPID) else {
+            return .fail("The browser closed before text could be entered.")
+        }
+        do {
+            guard try await browser.activateAndConfirmForeground() else {
+                return .fail("The browser did not become frontmost. Activate it and read the page again.")
+            }
+        } catch {
+            return .fail("Typing cancelled before paste was dispatched.")
+        }
+        guard !Task.isCancelled, NSWorkspace.shared.frontmostApplication?.processIdentifier == browserPID,
+              checkedElement(index: index, snapshot: snapshot) != nil,
+              AXUIElementSetAttributeValue(element, kAXFocusedAttribute as CFString, kCFBooleanTrue) == .success,
+              (attribute(element, kAXFocusedAttribute) as? Bool) == true else {
+            return .fail("The selected field could not be focused. Activate the browser and read the page again.")
+        }
         let pasteboard = NSPasteboard.general
-        let previous = pasteboard.string(forType: .string)
+        let previous = pasteboard.pasteboardItems?.map { item in
+            item.types.compactMap { type in item.data(forType: type).map { (type, $0) } }
+        } ?? []
         pasteboard.clearContents()
         pasteboard.setString(text, forType: .string)
-        postKey(9, flags: .maskCommand)
-        if let previous {
-            pasteboard.clearContents()
-            pasteboard.setString(previous, forType: .string)
+        let ownChange = pasteboard.changeCount
+        defer {
+            if pasteboard.changeCount == ownChange {
+                pasteboard.clearContents()
+                let items = previous.map { representations -> NSPasteboardItem in
+                    let item = NSPasteboardItem()
+                    for (type, data) in representations { item.setData(data, forType: type) }
+                    return item
+                }
+                pasteboard.writeObjects(items)
+            }
         }
-        return .ok("Focused [\(index)] and typed \(text.count) characters.")
+        postKey(0, flags: .maskCommand, to: browserPID)
+        postKey(9, flags: .maskCommand, to: browserPID)
+        for _ in 0..<10 {
+            do { try await Task.sleep(for: .milliseconds(50)) }
+            catch { return .fail("Typing cancelled after paste was dispatched. Check the browser state.") }
+            if (attribute(element, kAXValueAttribute) as? String) == text {
+                return .ok("Filled [\(index)] \(entry.label).")
+            }
+        }
+        return .fail("Could not verify the value after typing. Read the current browser page before trying again.")
     }
 
     func navigate(to url: URL) async -> ToolResult {
+        snapshotID = nil
+        elements = []
         guard let (app, _) = browserWindow() else {
             return .fail("No Safari or Chrome window is available.")
         }
-        guard let appURL = NSWorkspace.shared.urlForApplication(withBundleIdentifier: app.bundleIdentifier ?? "") else {
-            NSWorkspace.shared.open(url)
-            return .ok("Opened \(url.absoluteString) in the default browser.")
+        guard let appURL = app.bundleURL else {
+            return .fail("Could not locate the selected browser bundle.")
         }
-        let configuration = NSWorkspace.OpenConfiguration()
-        await withCheckedContinuation { continuation in
-            NSWorkspace.shared.open([url], withApplicationAt: appURL, configuration: configuration) { _, _ in
-                continuation.resume()
-            }
+        do {
+            let configuration = NSWorkspace.OpenConfiguration()
+            let opened = try await NSWorkspace.shared.open([url], withApplicationAt: appURL, configuration: configuration)
+            return .ok("Requested navigation in \(opened.localizedName ?? "the browser"). Use browser read to verify the page.")
+        } catch {
+            return .fail("Navigation failed: \(error.localizedDescription)")
         }
-        try? await Task.sleep(nanoseconds: 800_000_000)
-        return .ok("Opened \(url.absoluteString) in \(ownerName).")
     }
 
-    func screenshot() async -> ToolResult {
+    func screenshot(capture: (CGRect, URL) async -> ToolResult?) async -> ToolResult {
         guard ToolPermission.screenRecording else {
-            ToolPermission.requestScreenRecording()
             return .fail("Screen Recording is not enabled for Talos.")
         }
-        guard let (app, window) = browserWindow() else {
-            return .fail("No Safari or Chrome window is available.")
+        guard let (app, window) = browserWindow(), app.isActive else {
+            return .fail("Activate the browser before capturing its window.")
         }
-        ownerName = app.localizedName ?? "Browser"
-        guard let frame = frame(of: window) else {
+        guard let frame = frame(of: window), !frame.isEmpty else {
             return .fail("Could not read the browser window bounds.")
         }
         let path = FileManager.default.temporaryDirectory
             .appendingPathComponent("talos-browser-\(UUID().uuidString).png")
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/usr/sbin/screencapture")
-        process.arguments = [
-            "-x",
-            "-R", "\(Int(frame.origin.x)),\(Int(frame.origin.y)),\(Int(frame.width)),\(Int(frame.height))",
-            path.path,
-        ]
-        do {
-            try process.run()
-        } catch {
-            return .fail(error.localizedDescription)
-        }
-        process.waitUntilExit()
-        guard process.terminationStatus == 0 else {
-            return .fail("Browser screenshot failed.")
-        }
+        if let failure = await capture(frame, path) { return failure }
         let ocr = await recognizeText(at: path)
         return .ok("Browser screenshot saved to \(path.path).\n\nPage text from screenshot:\n\(ocr)", attachment: path.path)
     }
@@ -182,22 +242,19 @@ final class BrowserController {
     }
 
     private func runningBrowsers() -> [NSRunningApplication] {
-        let known = Self.browserBundleIDs.flatMap {
+        Self.browserBundleIDs.flatMap {
             NSRunningApplication.runningApplications(withBundleIdentifier: $0)
         }
-        let others = NSWorkspace.shared.runningApplications.filter(isBrowser)
-        var seen = Set<pid_t>()
-        return (known + others).filter { seen.insert($0.processIdentifier).inserted }
     }
 
     private func browserWindow() -> (NSRunningApplication, AXUIElement)? {
         let front = NSWorkspace.shared.frontmostApplication
         let browsers = runningBrowsers()
         guard !browsers.isEmpty else { return nil }
-        let ordered = browsers.sorted { lhs, rhs in
-            if lhs.processIdentifier == front?.processIdentifier { return true }
-            if rhs.processIdentifier == front?.processIdentifier { return false }
-            return lhs.isActive && !rhs.isActive
+        var ordered = browsers
+        if let index = ordered.firstIndex(where: { $0.processIdentifier == front?.processIdentifier || $0.isActive }),
+           index != ordered.startIndex {
+            ordered.insert(ordered.remove(at: index), at: ordered.startIndex)
         }
         for app in ordered {
             let axApp = AXUIElementCreateApplication(app.processIdentifier)
@@ -213,24 +270,26 @@ final class BrowserController {
         return nil
     }
 
-    private func isBrowser(_ app: NSRunningApplication) -> Bool {
-        let id = app.bundleIdentifier?.lowercased() ?? ""
-        return id.contains("safari")
-            || id.contains("google.chrome")
-            || id.contains("chromium")
-            || id.contains("thebrowser")
-            || id.contains("edgemac")
-            || id.contains("firefox")
+    nonisolated static func matchesPage(_ actual: String?, expected: String) -> Bool {
+        guard let actual, let currentURL = URL(string: actual), let expectedURL = URL(string: expected),
+              currentURL.scheme != nil, expectedURL.scheme != nil else { return false }
+        if currentURL.isFileURL, expectedURL.isFileURL {
+            return currentURL.resolvingSymlinksInPath().standardizedFileURL.path
+                == expectedURL.resolvingSymlinksInPath().standardizedFileURL.path
+                && currentURL.query == expectedURL.query && currentURL.fragment == expectedURL.fragment
+        }
+        return currentURL == expectedURL
     }
 
     private func documentURL(_ element: AXUIElement) -> String? {
-        if let direct = urlAttribute(element) { return direct }
-        var found: String?
-        var nodeCount = 0
-        walk(element, depth: 0, nodeCount: &nodeCount) { node, role, _, _, _ in
-            if found == nil, role == "AXWebArea" {
-                found = urlAttribute(node)
-            }
+        webArea(in: element).flatMap(urlAttribute) ?? urlAttribute(element)
+    }
+
+    private func webArea(in window: AXUIElement) -> AXUIElement? {
+        var found: AXUIElement?
+        walk(window) { node, role in
+            if role == "AXWebArea" { found = node }
+            return found == nil
         }
         return found
     }
@@ -245,33 +304,41 @@ final class BrowserController {
         return nil
     }
 
-    private func walk(
-        _ element: AXUIElement,
-        depth: Int,
-        nodeCount: inout Int,
-        visit: (AXUIElement, String, String, String, CGRect) -> Void
-    ) {
-        guard depth < 32, nodeCount < 7_000 else { return }
-        nodeCount += 1
-        let role = attribute(element, kAXRoleAttribute) as? String ?? ""
-        let title = attribute(element, kAXTitleAttribute) as? String ?? ""
-        let description = attribute(element, kAXDescriptionAttribute) as? String ?? ""
-        let value = attribute(element, kAXValueAttribute) as? String ?? ""
-        let placeholder = attribute(element, "AXPlaceholderValue") as? String ?? ""
-        let label = [title, description, value, placeholder]
-            .first { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }?
-            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        visit(element, role, label, value, frame(of: element) ?? .zero)
-        for child in children(of: element) {
-            walk(child, depth: depth + 1, nodeCount: &nodeCount, visit: visit)
+    private static let textRoles: Set<String> = ["AXStaticText", "AXHeading", "AXParagraph"]
+    private static let interactiveRoles: Set<String> = [
+        "AXButton", "AXLink", "AXTextField", "AXTextArea", "AXSearchField",
+        "AXComboBox", "AXPopUpButton", "AXCheckBox", "AXRadioButton", "AXMenuItem",
+    ]
+    private static let labelKeys = [kAXTitleAttribute, kAXDescriptionAttribute, kAXValueAttribute, "AXPlaceholderValue"]
+
+    private func labelAndValue(of element: AXUIElement) -> (String, String) {
+        var raw: CFArray?
+        let status = AXUIElementCopyMultipleAttributeValues(element, Self.labelKeys as CFArray, [], &raw)
+        let values: [Any]
+        if status == .success, let result = raw as? [Any], result.count == Self.labelKeys.count {
+            values = result
+        } else {
+            values = Self.labelKeys.map { attribute(element, $0) ?? NSNull() }
         }
+        let label = values.lazy.compactMap { ($0 as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .first(where: { !$0.isEmpty }) ?? ""
+        return (label, values[2] as? String ?? "")
     }
 
-    private func isInteractive(_ role: String) -> Bool {
-        [
-            "AXButton", "AXLink", "AXTextField", "AXTextArea", "AXSearchField",
-            "AXComboBox", "AXPopUpButton", "AXCheckBox", "AXRadioButton", "AXMenuItem",
-        ].contains(role)
+    private func walk(_ root: AXUIElement, visit: (AXUIElement, String) -> Bool) {
+        var visited = 0
+        func descend(_ element: AXUIElement, depth: Int) -> Bool {
+            if visited >= 7_000 { return false }
+            guard depth < 32 else { return true }
+            visited += 1
+            let role = attribute(element, kAXRoleAttribute) as? String ?? ""
+            guard visit(element, role) else { return false }
+            for child in children(of: element) {
+                if !descend(child, depth: depth + 1) { return false }
+            }
+            return true
+        }
+        _ = descend(root, depth: 0)
     }
 
     private func children(of element: AXUIElement) -> [AXUIElement] {
@@ -301,14 +368,14 @@ final class BrowserController {
         return CGRect(origin: point, size: size)
     }
 
-    private func postKey(_ code: CGKeyCode, flags: CGEventFlags) {
+    private func postKey(_ code: CGKeyCode, flags: CGEventFlags, to pid: pid_t) {
         let source = CGEventSource(stateID: .hidSystemState)
         let down = CGEvent(keyboardEventSource: source, virtualKey: code, keyDown: true)
         down?.flags = flags
-        down?.post(tap: .cghidEventTap)
+        down?.postToPid(pid)
         let up = CGEvent(keyboardEventSource: source, virtualKey: code, keyDown: false)
         up?.flags = flags
-        up?.post(tap: .cghidEventTap)
+        up?.postToPid(pid)
     }
 
     private func recognizeText(at url: URL) async -> String {

@@ -6,7 +6,7 @@ tools work regardless of which model is selected.
 ## Requirements
 
 - macOS 14 or later
-- Xcode 16 or later
+- Xcode 26 or later to build the Icon Composer app icon
 - [Ollama](https://ollama.com) for local models
 - OpenCode Go, OpenAI, Anthropic, or Google Gemini credentials for hosted models
 - OpenCode Go imports the local OpenCode OAuth access token via `opencode auth export`; other providers use API keys
@@ -18,6 +18,26 @@ make run
 ```
 
 Or open `Talos.xcodeproj`. After changing `project.yml`, run `make project`.
+
+To bring over MCP connections, export `codex mcp list --json` and choose
+**Settings → MCP → Import from Codex…**. Review the preview before importing.
+Compatible servers start disabled and can be enabled individually. Settings
+that need Codex-specific launch options or credential fields are skipped.
+Remove any credentials embedded in command arguments from the export first.
+
+For desktop-control testing, use the same Talos build shown under **Settings →
+Tools → Running Talos app** when granting macOS permissions. If a development
+signing identity is installed, set `TALOS_SIGN_IDENTITY` to that identity when
+running `make build` or `make run`. Grant permissions to one fixed copy, then
+launch it directly from Finder to test. If System Settings shows an enabled
+entry for an older signature, remove just that Talos entry and add the fixed
+copy again. The Tools pane shows the running bundle, and `/doctor` reports
+whether the process has a signing team.
+
+`make test` builds and runs the hostless XCTest bundle and reports service
+skips. `make test-xcode` uses Xcode's test runner, which is useful when checking
+system services. `make check` includes the app build, localization checks,
+XCTest, and the held-out semantic search evaluation.
 
 ## Layout
 
@@ -34,7 +54,6 @@ Or open `Talos.xcodeproj`. After changing `project.yml`, run `make project`.
 - `Talos/SemanticIndex.swift` — on-device embedding index for `search_codebase`
 - `Talos/LSPService.swift` and `DiagnosticsPanel.swift` — language-server
   JSON-RPC client, diagnostics, symbols, code actions, and formatting
-- `CLI/TalosCLI.swift` — headless `talos` client for the app server
 - `Talos/Skills.swift` — SKILL.md discovery
 - `Talos/Plugins.swift` — plugin bundles containing skills and declared MCP servers
 - `Talos/MCP.swift` — stdio and Streamable HTTP MCP client and tool bridge
@@ -55,10 +74,6 @@ Or open `Talos.xcodeproj`. After changing `project.yml`, run `make project`.
 - `Talos/Reviewer.swift` — read-only auto-review for approval prompts
 - `Talos/ManagedPolicy.swift` — MDM/signed/local managed policy loader, merge, and signature checks
 - `Talos/PolicySettings.swift` — read-only policy status pane
-- `Talos/CloudTasks.swift` — self-hosted queue, HTTP worker protocol, and local worker
-- `Talos/CloudTasksSettings.swift` — task server, worker, enqueue, and task list UI
-- `Talos/AppServer.swift` — headless JSON-RPC and SSE app-server transport
-- `Talos/AppServerSettings.swift` — app-server configuration and API reference
 - `Talos/MenuBarController.swift` — NSStatusItem quick panel and window/settings actions
 - `Talos/MemoryStore.swift` — persistent memories and goals
 - `Talos/MemorySettings.swift` — memory and goal editor
@@ -197,35 +212,13 @@ With the app running and Accessibility permission granted to your terminal:
 
 ```sh
 make ax-audit
+# For multiple Talos instances, specify the one under test.
+make ax-audit PID=12345
 ```
 
 The script walks the live AX tree, skips the menu bar and system window or
 scrollbar chrome, and fails if any app-owned interactive control has no title,
 description, help, or placeholder. Run it on whichever panel you are auditing.
-
-## Headless CLI
-
-Build the CLI with `xcodebuild -scheme TalosCLI` (or `make cli`). The binary is
-`.build/Build/Products/Debug/talos`.
-
-```sh
-export TALOS_APP_SERVER_URL=http://127.0.0.1:8790
-export TALOS_APP_SERVER_TOKEN=…
-
-talos info
-talos sessions
-talos chat --title "Fix the failing test"
-talos send <session-id> "Summarize the diff" --yes
-talos stop <session-id>
-talos audit --output audit.json
-talos approvals
-talos approve <approval-id>
-```
-
-`send` and `chat` stream replies over SSE and prompt for tool approvals when
-stdin is a terminal. Use `--yes` to auto-allow, `--json` for scripts, and
-`--no-stream` to poll for the final reply. Exit codes: `0` success, `1` runtime
-error, `2` usage or authentication error, `130` interrupted.
 
 ## Language servers
 
@@ -252,6 +245,21 @@ a test fixture.
 
 Settings → Remote starts a local HTTP page. It is protected by a random token
 and can send, stop, and compact the current task. No cloud relay is involved.
+
+## Checking a goal
+
+Use `/goal-run` for work with an observable result. For example, try
+`/goal-run Fix the failing parser test, then run the parser suite and report its result.`
+
+Open **Details → Tool activity** to see how many actions succeeded or
+failed and whether verification is pending. Talos asks once for missing
+checks before pausing an unsupported completion claim. After an edit it
+expects a read of each changed file or a successful command. Patches and
+language-server edits require a command. After browser or desktop actions
+it expects a fresh observation from the same interface.
+
+Review the tool output to confirm the check was relevant. Use regular
+chat for questions that need no external action.
 
 ## Parity
 

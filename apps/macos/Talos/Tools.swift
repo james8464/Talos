@@ -1,14 +1,84 @@
 import Foundation
+import ImageIO
+import UniformTypeIdentifiers
+import Darwin
 import AppKit
 import ApplicationServices
 import CoreGraphics
 import CoreFoundation
+import Security
 import TalosToolParser
+
+/// Run-local only. Retain one signature, never the arguments or output.
+/// Detect repeated reads with unchanged results, including short alternating
+/// sequences. Only per-process hashes are kept. Polling jobs and actions
+/// that can change external state must never be treated as static reads.
+struct UnchangedReadTracker {
+    private var recent: [Int] = []
+
+    mutating func record(_ call: ToolCall, result: ToolResult) -> Bool {
+        guard result.status == .succeeded,
+              ["read_file", "list_files", "search_files", "search_codebase", "read_skill", "discover_tools"].contains(call.name) else {
+            recent.removeAll(keepingCapacity: true)
+            return false
+        }
+        var signature = Hasher()
+        signature.combine(call.name)
+        signature.combine(call.arguments)
+        signature.combine(result.output)
+        recent.append(signature.finalize())
+        if recent.count > 12 { recent.removeFirst() }
+        for period in 1...4 where recent.count >= period * 3 {
+            let suffix = recent.suffix(period * 3)
+            if suffix.dropFirst(period).elementsEqual(suffix.dropLast(period)) { return true }
+        }
+        return false
+    }
+}
+
+struct ToolFailureTracker {
+    private var previous: Int?
+    private var count = 0
+
+    mutating func record(_ call: ToolCall, result: ToolResult) -> Bool {
+        guard result.status == .failed else {
+            previous = nil
+            count = 0
+            return false
+        }
+        var signature = Hasher()
+        signature.combine(call.name)
+        signature.combine(call.arguments)
+        signature.combine(result.output)
+        let key = signature.finalize()
+        count = previous == key ? count + 1 : 1
+        previous = key
+        return count >= 3
+    }
+}
+
+extension ToolCall {
+    /// Keep commands, URLs, typed input and file contents out of the activity label.
+    var activityLabel: String? {
+        let value: String?
+        switch name {
+        case "read_file", "write_file", "list_files", "view_image":
+            value = string("path").map { URL(fileURLWithPath: $0).lastPathComponent }
+        case "computer", "browser", "terminal", "lsp":
+            value = string("action")?.replacingOccurrences(of: "_", with: " ")
+        default: return nil
+        }
+        return value.map { String($0.prefix(80)) }
+    }
+}
 
 struct ToolResult: Sendable {
     let status: ToolStatus
     let output: String
     var attachmentPath: String? = nil
+    var fileWriteCheckpoint: FileWriteCheckpoint? = nil
+    var patchCheckpoint: PatchCheckpoint? = nil
+    var editChanges: EditHistory.Changes? = nil
 
     static func ok(_ output: String, attachment: String? = nil) -> ToolResult {
         ToolResult(status: .succeeded, output: output, attachmentPath: attachment)
@@ -36,21 +106,77 @@ struct ToolContext: Sendable {
     let skills: [Skill]
     let mcpTools: [MCPTool]
     var readOnly = false
+    var trackFileWrites = false
     var allowNestedAgents = false
     var cdpEndpoint = "http://127.0.0.1:9222"
+    var workspaceOnly = false
     var enabledLSP = true
     var enabledSemanticIndex = true
     let maxOutputCharacters = 30_000
 }
 
+/// Keep the common prompt small. Discovery reads only the connected catalog,
+/// never contacts a server and grants no permission to invoke the result.
+enum ToolDiscovery {
+    static func prompt(_ tools: [MCPTool]) -> String {
+        guard !tools.isEmpty else { return "" }
+        var lines = [
+            "Connected MCP tools (\(tools.count)). Search before assuming a capability is unavailable.",
+            #"- discover_tools: {"query":"keyword","offset":0} Search names and descriptions. Empty query lists all. Use {"name":"exact_tool_name","offset":0} to read the full argument schema in pages. Invoke the returned name normally."#
+        ]
+        var remaining = 3000
+        for tool in tools {
+            let item = "- \(tool.toolName): \(tool.promptDescription)"
+            guard item.utf8.count <= remaining else {
+                let servers = Set(tools.map(\.serverName)).sorted().joined(separator: ", ")
+                lines.append("Servers include: " + servers.prefix(480))
+                break
+            }
+            lines.append(item)
+            remaining -= item.utf8.count
+        }
+        return lines.joined(separator: "\n")
+    }
+
+    static func lookup(_ call: ToolCall, in tools: [MCPTool]) -> ToolResult {
+        let offset = call.int("offset") ?? 0
+        guard offset >= 0 else { return .fail("Use a nonnegative offset.") }
+        if let name = call.string("name"), !name.isEmpty {
+            let matches = tools.filter { $0.toolName == name }
+            guard matches.count == 1, let tool = matches.first else {
+                return .fail("No unique tool matches that name. Search again or check connected servers.")
+            }
+            let detail = "\(name)\n\(tool.description)\nArguments: \(tool.inputSchema)"
+            guard offset < detail.count else { return .fail("Offset exceeds tool details.") }
+            let page = detail.dropFirst(offset).prefix(4000)
+            let next = offset + page.count
+            return .ok(String(page) + (next < detail.count ? "\nNext offset: \(next)" : ""))
+        }
+        let terms = (call.string("query") ?? "").lowercased().split(whereSeparator: \.isWhitespace)
+        let matches = tools.filter { tool in
+            guard !terms.isEmpty else { return true }
+            let text = (tool.toolName + " " + tool.description).lowercased()
+            return terms.allSatisfy { text.contains($0) }
+        }.sorted { $0.toolName < $1.toolName }
+        guard offset < matches.count else { return .ok("No more matching tools.") }
+        let page = matches.dropFirst(offset).prefix(10)
+        var lines = page.map { "\($0.toolName): \($0.description.prefix(160))" }
+        let next = offset + page.count
+        if next < matches.count { lines.append("Next offset: \(next)") }
+        return .ok(lines.joined(separator: "\n"))
+    }
+}
+
 enum ToolPrompt {
     static func system(context: ToolContext) -> String {
         var lines = [
-            "You are a coding agent with access to real tools on the user's Mac.",
+            "Answer directly when the request needs no external action or information. Do not run tools to repeat an answer.",
             "Use tools when you need to inspect files, run commands, edit code, search the web, make a plan, or control the desktop.",
-            "To call a tool, reply with exactly one fenced block and no other content in the block:",
+            "To call a tool, emit a fenced JSON block. Example format (replace the name and arguments for the task):",
             "```tool",
-            "{\"name\":\"tool_name\",\"arguments\":{...}}",
+            context.enabledFileEdits && !context.readOnly
+                ? #"{"name":"read_file","arguments":{"path":"README.md"}}"#
+                : #"{"name":"tool_name","arguments":{}}"#,
             "```",
             "The object must always include a non-empty \"name\" field; a call without it cannot run.",
             "Do not use native tool-call markup, XML tags, or DSML. Use only the fenced JSON block.",
@@ -66,37 +192,38 @@ enum ToolPrompt {
         ]
         if context.enabledShell {
             lines.append("- shell: {\"command\":\"...\",\"timeout_seconds\":30} Run a zsh command in the workspace.")
+            lines.append("- background_task: {\"action\":\"start\"|\"list\"|\"read\"|\"stop\", \"command\":\"...\", \"id\":\"...\", \"timeout_seconds\":3600} Start a tracked background zsh command, or inspect/stop one in this workspace. Returns a job ID immediately. Output is bounded and history persists; running commands stop on app exit.")
             lines.append("- terminal: {\"action\":\"run\"|\"send\"|\"read\"|\"interrupt\"|\"close\", ...} Use a persistent interactive zsh session. run takes command and timeout_seconds and keeps cwd, environment, and shell state between calls; send writes raw input for REPLs; read returns unread output; interrupt sends Ctrl-C; close ends the session.")
         }
         if context.enabledFileEdits {
             lines.append("- read_file: {\"path\":\"...\",\"start_line\":1,\"end_line\":200} Read a text file.")
             lines.append("- list_files: {\"path\":\".\",\"depth\":2,\"limit\":200} List files in the workspace.")
-            if context.readOnly {
-                lines.append("- search_files: {\"query\":\"...\",\"path\":\".\",\"glob\":\"*.swift\",\"limit\":100} Search text files in the project.")
-                lines.append("- view_image: {\"path\":\"...\"} Show an image or file from disk to the user.")
+            if context.readOnly || context.sandbox == .readOnly {
+                lines.append("- search_files: {\"query\":\"...\",\"path\":\".\",\"glob\":\"*.swift\",\"limit\":100} Search text files using a basic regular expression. Set literal=true for exact text or ignore_case=true to ignore case.")
+                lines.append("- view_image: {\"path\":\"...\"} Attach an image or PDF from disk for viewing.")
             } else {
                 lines.append("- write_file: {\"path\":\"...\",\"content\":\"...\"} Write a text file.")
                 lines.append("- create_document: {\"path\":\"notes/plan.md\",\"content\":\"...\",\"format\":\"md\"} Create a document from scratch (md, txt, html, csv, json, rtf, docx).")
-                lines.append("- search_files: {\"query\":\"...\",\"path\":\".\",\"glob\":\"*.swift\",\"limit\":100} Search text files in the project.")
-                lines.append("- view_image: {\"path\":\"...\"} Show an image or file from disk to the user.")
+                lines.append("- search_files: {\"query\":\"...\",\"path\":\".\",\"glob\":\"*.swift\",\"limit\":100} Search text files using a basic regular expression. Set literal=true for exact text or ignore_case=true to ignore case.")
+                lines.append("- view_image: {\"path\":\"...\"} Attach an image or PDF from disk for viewing.")
                 lines.append("- apply_patch: {\"patch\":\"...\"} Apply a unified diff inside the workspace.")
             }
         }
         if context.enabledComputerUse {
-            lines.append("- computer: {\"action\":\"screenshot\"|\"frontmost_app\"|\"list_windows\"|\"click\"|\"type\"|\"key\"|\"scroll\"|\"activate_app\"|\"open_url\", ...} Control the Mac. click takes x,y; type takes text; key takes key (for example cmd+shift+p); scroll takes dx,dy.")
+            lines.append("- computer: {\"action\":\"screenshot\"|\"frontmost_app\"|\"list_windows\"|\"move\"|\"click\"|\"drag\"|\"type\"|\"key\"|\"scroll\"|\"activate_app\"|\"open_url\", ...} Control the Mac. Screenshot takes display and optionally region_x, region_y, region_width, region_height in global desktop points. Use a tight region for small controls. Move/click/drag take x,y, drag also takes end_x,end_y and optional duration_ms. Supply capture_id to interpret points as pixels from that screenshot. Click/drag accept left, right, or middle button and modifiers (e.g. shift+alt). Scroll takes dx,dy and optional x,y. Always specify expected_app (name or bundle ID) for key and type. For keyboard input use {\"action\":\"key\",\"key\":\"cmd+shift+p\",\"expected_app\":\"bundle ID\"} or {\"action\":\"type\",\"text\":\"...\",\"expected_app\":\"bundle ID\"}. Activate the intended app first and wait for confirmation.")
         }
         if context.enabledWeb {
             lines.append("- web_fetch: {\"url\":\"https://...\"} Fetch a page as text.")
             lines.append("- web_search: {\"query\":\"...\"} Search the web.")
         }
         if context.enabledBrowser {
-            lines.append("- browser: {\"action\":\"read\"|\"click\"|\"type\"|\"navigate\"|\"screenshot\"|\"key\"|\"scroll\"|\"back\"|\"forward\"|\"reload\", ...} Control the front Safari or Chrome window. Run read before click/type; read returns page text and indexed elements. click takes index; type takes index and text; navigate takes url; screenshot returns OCR text; key takes key.")
+            lines.append("- browser: {\"action\":\"read\"|\"click\"|\"type\"|\"navigate\"|\"screenshot\"|\"key\"|\"scroll\"|\"back\"|\"forward\"|\"reload\", ...} Control a supported browser window. Run read before click/type. Pass expected_url to read when the intended URL is known. Read returns page text, indexed elements, and a snapshot ID. Click takes index and snapshot_id; type also takes text. Navigate takes url; screenshot returns OCR text; key takes key.")
             lines.append("- browser_cdp: {\"action\":\"status\"|\"read\"|\"navigate\"|\"eval\"|\"click\"|\"type\"|\"screenshot\", ...} Control Chrome through the DevTools Protocol when Chrome runs with --remote-debugging-port. read returns page text and selectors; click takes selector or text; type takes selector and text; eval takes a JavaScript expression; navigate takes url.")
         }
-        if context.enabledSemanticIndex {
+        if context.enabledFileEdits && context.enabledSemanticIndex {
             lines.append("- search_codebase: {\"query\":\"...\",\"limit\":8,\"path\":\".\"} Semantic search over the workspace using on-device embeddings. Use it to find concepts when you do not know the file or exact identifier; use search_files for exact strings. action \"status\" reports the index; action \"rebuild\" refreshes it.")
         }
-        if context.enabledLSP {
+        if context.enabledFileEdits && context.enabledLSP {
             lines.append("- lsp: {\"action\":\"diagnostics\",\"path\":\".\"} Run a real language server. actions: diagnostics (file or directory), symbols (file), code_actions (file, line, character), apply_code_action (file, line, title), format (file). Use diagnostics after edits instead of guessing whether code compiles. Use code_actions at a diagnostic position to find fixes and refactors, then apply_code_action.")
         }
         if context.enabledPlan {
@@ -121,18 +248,29 @@ enum ToolPrompt {
             }
             lines.append("- read_skill: {\"name\":\"...\"} Load a skill's full instructions.")
         }
-        if !context.mcpTools.isEmpty {
-            lines.append("")
-            lines.append("MCP tools:")
-            for tool in context.mcpTools {
-                lines.append("- \(tool.toolName): \(tool.promptDescription)")
-            }
+        if !context.readOnly, !context.mcpTools.isEmpty {
+            lines.append(ToolDiscovery.prompt(context.mcpTools))
+        }
+        if context.enabledFileEdits && !context.readOnly {
+            lines.append("When asked to read a workspace file, first call read_file with its actual relative path. Wait for the application's result before answering. Never infer that a file is missing or inaccessible without checking.")
         }
         return lines.joined(separator: "\n")
     }
 }
 
 enum ToolPermission {
+    static let signingTeam: String? = {
+        var code: SecCode?
+        guard SecCodeCopySelf([], &code) == errSecSuccess, let code else { return nil }
+        var staticCode: SecStaticCode?
+        guard SecCodeCopyStaticCode(code, [], &staticCode) == errSecSuccess, let staticCode else { return nil }
+        var details: CFDictionary?
+        let flags = SecCSFlags(rawValue: kSecCSSigningInformation)
+        guard SecCodeCopySigningInformation(staticCode, flags, &details) == errSecSuccess,
+              let values = details as? [String: Any] else { return nil }
+        return values[kSecCodeInfoTeamIdentifier as String] as? String
+    }()
+
     static var accessibility: Bool {
         AXIsProcessTrusted()
     }
@@ -163,13 +301,64 @@ enum ToolPermission {
     }
 }
 
+struct DesktopApprovalFocus: Sendable {
+    let processID: pid_t
+    let launchDate: Date?
+
+    enum Decision: Equatable {
+        case proceed, restore, refuse
+    }
+
+    @MainActor
+    static func capture(for call: ToolCall) -> Self? {
+        guard call.requiresKeyboardTarget,
+              let expected = call.string("expected_app"),
+              let front = NSWorkspace.shared.frontmostApplication,
+              front.processIdentifier != ProcessInfo.processInfo.processIdentifier,
+              front.bundleIdentifier == expected || front.localizedName == expected else { return nil }
+        return Self(processID: front.processIdentifier, launchDate: front.launchDate)
+    }
+
+    func decision(foreground: pid_t?, talos: pid_t, targetLaunchDate: Date?) -> Decision {
+        guard let launchDate, targetLaunchDate == launchDate else { return .refuse }
+        if foreground == processID { return .proceed }
+        return foreground == talos ? .restore : .refuse
+    }
+
+    @MainActor
+    func prepareForInput() async throws -> Bool {
+        guard let target = NSRunningApplication(processIdentifier: processID),
+              !target.isTerminated else { return false }
+        let workspace = NSWorkspace.shared
+        // Dismissing an approval sheet can briefly leave no active process.
+        // Wait for a known owner, never reactivate over a third app.
+        for _ in 0..<6 {
+            if workspace.frontmostApplication != nil { break }
+            try await Task.sleep(for: .milliseconds(40))
+        }
+        guard !target.isTerminated else { return false }
+        switch decision(foreground: workspace.frontmostApplication?.processIdentifier,
+                        talos: ProcessInfo.processInfo.processIdentifier,
+                        targetLaunchDate: target.launchDate) {
+        case .proceed: return true
+        case .refuse: return false
+        case .restore:
+            return try await target.activateAndConfirmForeground(
+                reopenIfNeeded: true, onlyFrom: ProcessInfo.processInfo.processIdentifier
+            )
+        }
+    }
+}
+
 struct ToolRunner: Sendable {
     let context: ToolContext
 
     static func requiresApproval(_ call: ToolCall) -> Bool {
         switch call.name {
-        case "shell", "terminal", "write_file", "apply_patch":
+        case "shell", "terminal", "write_file", "create_document", "apply_patch", "implement_parallel":
             return true
+        case "background_task":
+            return !["list", "read"].contains(call.string("action") ?? "")
         case "computer":
             let action = call.string("action") ?? ""
             return !["screenshot", "frontmost_app", "list_windows"].contains(action)
@@ -181,14 +370,34 @@ struct ToolRunner: Sendable {
             return !["read", "screenshot", "status"].contains(action)
         case "lsp":
             let action = call.string("action") ?? ""
-            return ["apply_code_action", "format"].contains(action)
+            return ["apply_code_action", "apply", "format"].contains(action.lowercased())
         default:
-            return false
+            // Plugin tools may mutate external services; absent trusted
+            // read-only metadata, require the normal approval boundary.
+            return call.name.hasPrefix("mcp__")
         }
     }
 
-    func run(_ call: ToolCall) async -> ToolResult {
+    func run(_ call: ToolCall, desktopApprovalFocus: DesktopApprovalFocus? = nil) async -> ToolResult {
+        if context.readOnly && Self.requiresApproval(call) {
+            return .denied("This research task is read-only.")
+        }
+        // The prompt only advertises enabled tools, but any model can still
+        // send a call by name. Apply the same scope to parent and child runs.
         switch call.name {
+        case "read_file", "list_files", "search_files", "view_image", "lsp", "search_codebase":
+            guard context.enabledFileEdits else { return .denied("File reads and edits are disabled in Settings.") }
+            if context.readOnly || context.workspaceOnly {
+                let path = call.string("path") ?? call.string("file") ?? "."
+                guard WorkspacePath.contains(resolve(path), in: workspaceURL) else {
+                    return .denied("This task can only read its own workspace.")
+                }
+            }
+        default: break
+        }
+        switch call.name {
+        case "background_task":
+            return await runBackgroundTask(call)
         case "shell":
             return await runShell(call)
         case "read_file":
@@ -201,6 +410,9 @@ struct ToolRunner: Sendable {
             return await createDocument(call)
         case "search_files":
             return await searchFiles(call)
+        case "discover_tools":
+            guard !context.readOnly else { return .denied("MCP is unavailable in read-only tasks.") }
+            return ToolDiscovery.lookup(call, in: context.mcpTools)
         case "read_skill":
             return readSkill(call)
         case "view_image":
@@ -208,7 +420,7 @@ struct ToolRunner: Sendable {
         case "apply_patch":
             return await applyPatch(call)
         case "computer":
-            return await runComputer(call)
+            return await runComputer(call, approvalFocus: desktopApprovalFocus)
         case "web_fetch":
             return await webFetch(call)
         case "web_search":
@@ -230,6 +442,36 @@ struct ToolRunner: Sendable {
 
     private var workspaceURL: URL {
         URL(fileURLWithPath: context.workspace, isDirectory: true).standardizedFileURL
+    }
+
+    private func runBackgroundTask(_ call: ToolCall) async -> ToolResult {
+        guard context.enabledShell else { return .fail("Shell is disabled in Settings.") }
+        let action = call.string("action") ?? "list"
+        let store = BackgroundCommands.shared
+        switch action {
+        case "start":
+            guard !context.readOnly, let command = call.string("command") else { return .denied("A writable task and a command are required.") }
+            do {
+                let commandLine = shellCommand("/bin/zsh", ["-lc", command])
+                let job = try await store.start(command: command, workspace: context.workspace, executable: commandLine.0,
+                    arguments: commandLine.1, profile: nil, timeout: Double(call.int("timeout_seconds") ?? 3600))
+                return .ok("Background task \(job.id.uuidString) started. Use background_task read/list to inspect output. Working directory: \(job.workspace).")
+            } catch {
+                return .fail(error.localizedDescription)
+            }
+        case "list":
+            let jobs = await store.list(workspace: context.workspace)
+            return .ok(jobs.isEmpty ? "No background tasks in this workspace." : jobs.map { "\($0.id.uuidString) | \($0.status.rawValue) | \($0.command.prefix(200))" }.joined(separator: "\n"))
+        case "read", "stop":
+            guard let raw = call.string("id"), let id = UUID(uuidString: raw),
+                  let job = await store.get(id, workspace: context.workspace) else { return .fail("Background task not found in this workspace.") }
+            if action == "stop" {
+                let stopped = await store.stop(id, workspace: context.workspace)
+                return stopped ? .ok("Stop requested for \(id.uuidString).") : .fail("This background task has already ended.")
+            }
+            return .ok("Task \(id.uuidString): \(job.status.rawValue), exit: \(job.exitCode.map(String.init) ?? "pending")\n" + String(job.output.suffix(context.maxOutputCharacters)))
+        default: return .fail("Use background_task start, list, read, or stop.")
+        }
     }
 
     private func runShell(_ call: ToolCall) async -> ToolResult {
@@ -256,6 +498,13 @@ struct ToolRunner: Sendable {
             return .fail("read_file requires a path.")
         }
         let url = resolve(path)
+        guard let values = try? url.resolvingSymlinksInPath().resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]),
+              values.isRegularFile == true else {
+            return .fail("Could not read \(url.path) as a regular file.")
+        }
+        guard (values.fileSize ?? 0) <= 2_000_000 else {
+            return .fail("File is larger than 2 MB.")
+        }
         guard let data = try? Data(contentsOf: url) else {
             return .fail("Could not read \(url.path).")
         }
@@ -265,14 +514,21 @@ struct ToolRunner: Sendable {
         guard let content = String(data: data, encoding: .utf8) else {
             return .fail("File is not UTF-8 text.")
         }
-        let lines = content.components(separatedBy: "\n")
-        let start = min(max(call.int("start_line") ?? 1, 1), max(lines.count, 1))
-        let requestedEnd = call.int("end_line") ?? min(lines.count, start + 199)
-        let end = min(max(requestedEnd, start), lines.count)
+        let guidance = ProjectInstructions.nested(in: url.resolvingSymlinksInPath().deletingLastPathComponent(),
+                                                  workspace: workspaceURL)
+        var lines = content.replacingOccurrences(of: "\r\n", with: "\n").components(separatedBy: "\n")
+        if lines.last == "" { lines.removeLast() }
+        if lines.isEmpty { return .ok("\(url.path) (0 lines)" + guidance, attachment: url.path) }
+        let start = call.int("start_line") ?? 1
+        guard (1...lines.count).contains(start) else {
+            return .fail("start_line must be between 1 and \(lines.count).")
+        }
+        let end = min(call.int("end_line") ?? start + 199, lines.count)
+        guard end >= start else { return .fail("end_line must be at least start_line.") }
         let numbered = (start...end).map { index in
             "\(index)| \(lines[index - 1])"
         }.joined(separator: "\n")
-        return .ok("\(url.path) (\(lines.count) lines)\n\(numbered)", attachment: url.path)
+        return .ok("\(url.path) (\(lines.count) lines)\n\(numbered)" + guidance, attachment: url.path)
     }
 
     private func listFiles(_ call: ToolCall) -> ToolResult {
@@ -280,7 +536,7 @@ struct ToolRunner: Sendable {
         let root = resolve(relativePath)
         let depth = min(max(call.int("depth") ?? 2, 1), 5)
         let limit = min(max(call.int("limit") ?? 200, 1), 1000)
-        let skipped = Set([".git", ".build", "node_modules", "DerivedData", ".DS_Store"])
+        guard WorkspacePath.isAvailable(root) else { return .fail("Could not list \(root.path).") }
 
         guard let enumerator = FileManager.default.enumerator(
             at: root,
@@ -292,15 +548,14 @@ struct ToolRunner: Sendable {
 
         var entries: [String] = []
         for case let url as URL in enumerator {
-            let components = url.pathComponents
-            if components.contains(where: { skipped.contains($0) }) {
+            if Self.ignoredDirectories.contains(url.lastPathComponent) || url.lastPathComponent == ".DS_Store" {
                 enumerator.skipDescendants()
                 continue
             }
-            let relative = url.path.replacingOccurrences(of: root.path + "/", with: "")
-            if relative.split(separator: "/").count > depth { continue }
+            let relative = url.pathComponents.suffix(enumerator.level).joined(separator: "/")
             let values = try? url.resourceValues(forKeys: [.isDirectoryKey, .fileSizeKey])
             if values?.isDirectory == true {
+                if enumerator.level >= depth { enumerator.skipDescendants() }
                 entries.append(relative + "/")
             } else {
                 let size = values?.fileSize.map { " (\($0) bytes)" } ?? ""
@@ -308,7 +563,8 @@ struct ToolRunner: Sendable {
             }
             if entries.count >= limit { break }
         }
-        return .ok(entries.sorted().joined(separator: "\n"))
+        return .ok(entries.sorted().joined(separator: "\n")
+            + ProjectInstructions.nested(in: root, workspace: workspaceURL))
     }
 
     private func writeFile(_ call: ToolCall) -> ToolResult {
@@ -319,12 +575,23 @@ struct ToolRunner: Sendable {
         let url = resolve(path)
         do {
             try ensureWriteAllowed(url)
+            // Atomic replacement would remove a symlink rather than update
+            // the file that the agent inspected through it.
+            if (try? FileManager.default.destinationOfSymbolicLink(atPath: url.path)) != nil {
+                return .fail("Refusing to replace a symbolic link. Inspect its target and use the target path explicitly.")
+            }
+            let data = Data(content.utf8)
+            let capture = context.trackFileWrites ? EditHistory.prepare(file: url, in: workspaceURL) : nil
+            let checkpoint = context.trackFileWrites ? FileWriteCheckpoint.capture(file: url, root: workspaceURL, written: data) : nil
             try FileManager.default.createDirectory(
                 at: url.deletingLastPathComponent(),
                 withIntermediateDirectories: true
             )
-            try Data(content.utf8).write(to: url, options: .atomic)
-            return .ok("Wrote \(content.utf8.count) bytes to \(url.path).", attachment: url.path)
+            try data.write(to: url, options: .atomic)
+            var result = ToolResult.ok("Wrote \(data.count) bytes to \(url.path).", attachment: url.path)
+            result.fileWriteCheckpoint = checkpoint
+            result.editChanges = capture?.finish(in: workspaceURL)
+            return result
         } catch {
             return .fail(error.localizedDescription)
         }
@@ -357,13 +624,20 @@ struct ToolRunner: Sendable {
         }
     }
 
+    private static let ignoredDirectories = [".git", ".build", "node_modules", "DerivedData"]
+
     private func searchFiles(_ call: ToolCall) async -> ToolResult {
         guard let query = call.string("query"), !query.isEmpty else {
             return .fail("search_files requires a query.")
         }
         let root = resolve(call.string("path") ?? ".")
         let limit = min(max(call.int("limit") ?? 100, 1), 500)
-        var arguments = ["-R", "-n", "--binary-files=without-match"]
+        // BSD grep's -p skips symlinks. Prune before capture so ignored
+        // files cannot exhaust the output budget or hide actual matches.
+        var arguments = ["-R", "-p", "-n", "-H", "--binary-files=without-match"]
+        arguments += Self.ignoredDirectories.map { "--exclude-dir=\($0)" }
+        if call.bool("literal") == true { arguments.append("-F") }
+        if call.bool("ignore_case") == true { arguments.append("-i") }
         if let glob = call.string("glob"), !glob.isEmpty {
             arguments.append("--include=\(glob)")
         }
@@ -380,16 +654,7 @@ struct ToolRunner: Sendable {
         guard result.code == 0 else {
             return .fail(result.text.isEmpty ? "Search failed." : result.text)
         }
-        let lines = result.text
-            .split(separator: "\n")
-            .map(String.init)
-            .filter { line in
-                !line.contains("/.git/")
-                    && !line.contains("/node_modules/")
-                    && !line.contains("/.build/")
-                    && !line.contains("/DerivedData/")
-            }
-            .prefix(limit)
+        let lines = result.text.split(separator: "\n").prefix(limit)
         return .ok(lines.joined(separator: "\n"))
     }
 
@@ -402,7 +667,7 @@ struct ToolRunner: Sendable {
         }) else {
             return .fail("No enabled skill matches '\(name)'.")
         }
-        guard let text = try? String(contentsOfFile: skill.path, encoding: .utf8) else {
+        guard let text = skill.read() else {
             return .fail("Could not read \(skill.path).")
         }
         return .ok(String(text.prefix(60_000)))
@@ -413,10 +678,24 @@ struct ToolRunner: Sendable {
             return .fail("view_image requires a path.")
         }
         let url = resolve(path)
-        guard FileManager.default.fileExists(atPath: url.path) else {
-            return .fail("No file exists at \(url.path).")
+        guard let values = try? url.resolvingSymlinksInPath().resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]),
+              values.isRegularFile == true else {
+            return .fail("Could not open \(url.path) as a regular file.")
         }
-        return .ok("Opened \(url.lastPathComponent) for viewing.", attachment: url.path)
+        if PDFLoader.isPDF(path: url.path) {
+            guard let document = CGPDFDocument(url as CFURL), document.isUnlocked, document.numberOfPages > 0 else {
+                return .fail("Could not read the PDF.")
+            }
+        } else {
+            guard UTType(filenameExtension: url.pathExtension)?.conforms(to: .image) == true,
+                  let size = values.fileSize, size <= 10_000_000,
+                  let source = CGImageSourceCreateWithURL(url as CFURL, nil),
+                  CGImageSourceGetCount(source) > 0,
+                  CGImageSourceCopyPropertiesAtIndex(source, 0, nil) != nil else {
+                return .fail("Expected a readable image up to 10 MB or a PDF. Use read_file for text.")
+            }
+        }
+        return .ok("Attached \(url.lastPathComponent) for viewing.", attachment: url.path)
     }
 
     private func applyPatch(_ call: ToolCall) async -> ToolResult {
@@ -424,6 +703,24 @@ struct ToolRunner: Sendable {
         guard let patch = call.string("patch"), !patch.isEmpty else {
             return .fail("apply_patch requires a patch.")
         }
+        let capture = context.trackFileWrites ? EditHistory.prepare(patch: patch, in: workspaceURL) : nil
+        var result = await applyUnifiedPatch(patch, reverse: false)
+        if context.trackFileWrites, result.status == .succeeded, patch.utf8.count <= 256 * 1024 {
+            result.editChanges = capture?.finish(in: workspaceURL)
+            result.patchCheckpoint = PatchCheckpoint(patch: patch, workspace: WorkspacePath.canonical(workspaceURL).path)
+        }
+        return result
+    }
+
+    func undoPatch(_ checkpoint: PatchCheckpoint) async -> ToolResult {
+        guard context.enabledFileEdits, !context.readOnly, context.sandbox != .readOnly,
+              checkpoint.workspace == WorkspacePath.canonical(workspaceURL).path else {
+            return .fail("This patch can only be reversed in its original editable workspace.")
+        }
+        return await applyUnifiedPatch(checkpoint.patch, reverse: true)
+    }
+
+    private func applyUnifiedPatch(_ patch: String, reverse: Bool) async -> ToolResult {
         do {
             try ensureWriteAllowed(workspaceURL)
         } catch {
@@ -432,31 +729,31 @@ struct ToolRunner: Sendable {
         let patchURL = FileManager.default.temporaryDirectory
             .appendingPathComponent("talos-\(UUID().uuidString).patch")
         do {
-            try patch.write(to: patchURL, atomically: true, encoding: .utf8)
+            // A tool response may omit the diff terminator. Git still
+            // requires it even for hunks marked "No newline at end of file".
+            let terminated = patch.utf8.last == 10 ? patch : patch + "\n"
+            try terminated.write(to: patchURL, atomically: true, encoding: .utf8)
         } catch {
             return .fail("Could not stage the patch: \(error.localizedDescription)")
         }
         defer { try? FileManager.default.removeItem(at: patchURL) }
 
+        var arguments = ["apply", "--whitespace=nowarn"]
+        if reverse { arguments.append("--reverse") }
+        arguments.append(patchURL.path)
         let git = await runProcess(
             "/usr/bin/git",
-            ["apply", "--whitespace=nowarn", patchURL.path],
+            arguments,
             directory: workspaceURL,
             timeout: 30
         )
         if git.code == 0 {
-            return .ok(git.text.isEmpty ? "Patch applied." : git.text)
+            return .ok(git.text.isEmpty ? (reverse ? "Patch reversed." : "Patch applied.") : git.text)
         }
-        let patchResult = await runProcess(
-            "/usr/bin/patch",
-            ["-p1", "--forward", "--batch", "-i", patchURL.path],
-            directory: workspaceURL,
-            timeout: 30
-        )
-        if patchResult.code == 0 {
-            return .ok(patchResult.text)
-        }
-        return .fail("git apply failed:\n\(git.text)\npatch failed:\n\(patchResult.text)")
+        // git apply rejects paths outside the working directory and edits
+        // through symlinks. A second patch engine could bypass those checks or
+        // apply only part of a failed patch.
+        return .fail("Could not \(reverse ? "reverse" : "apply") the patch:\n\(git.text)")
     }
 
     @MainActor
@@ -528,7 +825,8 @@ struct ToolRunner: Sendable {
         }
         let action = (call.string("action") ?? "run").lowercased()
         do {
-            let session = try await TerminalManager.shared.session(for: context.workspace)
+            let session = try await TerminalManager.shared.session(for: context.workspace, profile: sandboxProfile())
+            try Task.checkCancellation()
             switch action {
             case "run":
                 guard let command = call.string("command"), !command.isEmpty else {
@@ -702,33 +1000,91 @@ struct ToolRunner: Sendable {
         }
     }
 
-    private func runComputer(_ call: ToolCall) async -> ToolResult {
+    @MainActor
+    private func runComputer(_ call: ToolCall, approvalFocus: DesktopApprovalFocus? = nil) async -> ToolResult {
         guard context.enabledComputerUse else { return .fail("Computer use is disabled in Settings.") }
         guard let action = call.string("action"), !action.isEmpty else {
             return .fail("computer requires an action.")
         }
 
+        guard !Task.isCancelled else { return .fail("Computer action cancelled.") }
+        let mutatesDesktop = !["screenshot", "frontmost_app", "list_windows"].contains(action)
+        let needsAccessibility = ["move", "click", "drag", "type", "key", "scroll"].contains(action)
+        if call.requiresKeyboardTarget && call.string("expected_app") == nil {
+            return .fail("Keyboard input requires expected_app.")
+        }
+        if let approvalFocus, ToolPermission.accessibility, call.requiresKeyboardTarget {
+            do {
+                guard try await approvalFocus.prepareForInput() else {
+                    return .fail("The approved app changed focus or relaunched. Read the current desktop before sending input.")
+                }
+            } catch {
+                return .fail("Computer action cancelled before input was sent.")
+            }
+        }
+        guard !Task.isCancelled else { return .fail("Computer action cancelled.") }
+        let foreground = NSWorkspace.shared.frontmostApplication
+        if let expected = call.string("expected_app"), needsAccessibility,
+           foreground?.bundleIdentifier != expected && foreground?.localizedName != expected {
+            return .fail("The expected app is no longer frontmost. Read the current desktop before sending input.")
+        }
+        if let approvalFocus, foreground?.processIdentifier != approvalFocus.processID {
+            return .fail("The approved app is no longer frontmost. Read the current desktop before sending input.")
+        }
+        let point = desktopPoint(call, xKey: "x", yKey: "y")
+        let activity = mutatesDesktop && (!needsAccessibility || ToolPermission.accessibility)
+            ? ComputerActivityController.shared.begin(action: action, point: point) : nil
+        defer { if let activity { ComputerActivityController.shared.end(activity) } }
         switch action {
         case "screenshot":
+            ComputerActivityController.shared.hide()
             guard ToolPermission.screenRecording else {
-                ToolPermission.requestScreenRecording()
                 return .fail("Screen Recording is not enabled for Talos. Enable it in System Settings, then try again.")
+            }
+            let screens = NSScreen.screens
+            let displayIndex = call.int("display") ?? 1
+            guard displayIndex > 0, displayIndex <= screens.count,
+                  let displayBounds = ComputerActivityController.bounds(for: screens[displayIndex - 1]) else {
+                return .fail("Choose a connected display number from 1 to \(screens.count).")
+            }
+            let keys = ["region_x", "region_y", "region_width", "region_height"]
+            let values = keys.compactMap(call.int)
+            let region: CGRect?
+            if keys.contains(where: { call.arguments[$0] != nil }) {
+                guard values.count == 4, values[2] > 0, values[3] > 0 else {
+                    return .fail("A capture region requires x, y, width and height, with positive dimensions.")
+                }
+                region = CGRect(x: values[0], y: values[1], width: values[2], height: values[3])
+            } else {
+                region = nil
+            }
+            guard let bounds = ComputerGeometry.captureBounds(region: region, display: displayBounds) else {
+                return .fail("The capture region must lie wholly inside the selected display.")
             }
             let directory = FileManager.default.temporaryDirectory.appendingPathComponent("TalosScreenshots")
             try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
             let path = directory.appendingPathComponent("talos-\(UUID().uuidString).png")
-            let result = await runProcessDirect(
+            let result = await Self.runProcessDirect(
                 "/usr/sbin/screencapture",
-                ["-x", path.path],
+                ["-x", "-R\(Int(bounds.minX)),\(Int(bounds.minY)),\(Int(bounds.width)),\(Int(bounds.height))", path.path],
                 directory: directory,
                 timeout: 15
             )
             guard result.code == 0 else {
                 return .fail("Screenshot failed: \(result.text)")
             }
-            let size = NSImage(contentsOf: path)?.size ?? .zero
+            guard let source = CGImageSourceCreateWithURL(path as CFURL, nil),
+                  let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [String: Any],
+                  let width = properties[kCGImagePropertyPixelWidth as String] as? Int,
+                  let height = properties[kCGImagePropertyPixelHeight as String] as? Int,
+                  width > 0, height > 0 else {
+                return .fail("The screenshot file could not be read.")
+            }
+            let id = ComputerActivityController.shared.registerCapture(
+                displayBounds: displayBounds, bounds: bounds, pixels: CGSize(width: width, height: height)
+            )
             return .ok(
-                "Screenshot saved to \(path.path) (\(Int(size.width))x\(Int(size.height))).",
+                "Screenshot \(id.uuidString), \(width)x\(height) pixels. Desktop bounds: x=\(Int(bounds.minX)), y=\(Int(bounds.minY)), width=\(Int(bounds.width)), height=\(Int(bounds.height)) points. For image pixels, pass capture_id=\(id.uuidString). Without capture_id, pass global desktop points.",
                 attachment: path.path
             )
 
@@ -755,50 +1111,49 @@ struct ToolRunner: Sendable {
             }
             return .ok(lines.joined(separator: "\n"))
 
-        case "click":
+        case "move", "click", "drag":
             guard ToolPermission.accessibility else {
-                ToolPermission.requestAccessibility()
                 return .fail("Accessibility is not enabled for Talos. Enable it in System Settings, then try again.")
             }
-            guard let x = call.int("x"), let y = call.int("y") else {
-                return .fail("computer click requires x and y screen coordinates.")
+            guard let point else {
+                return .fail("Provide valid x and y desktop points, or pixels from a fresh screenshot with capture_id.")
             }
-            let button = call.string("button")?.lowercased() ?? "left"
-            let count = min(max(call.int("click_count") ?? 1, 1), 3)
-            let point = CGPoint(x: x, y: y)
-            CGEvent(mouseEventSource: nil, mouseType: .mouseMoved, mouseCursorPosition: point, mouseButton: .left)?.post(tap: .cghidEventTap)
-            let down: CGEventType = button == "right" ? .rightMouseDown : .leftMouseDown
-            let up: CGEventType = button == "right" ? .rightMouseUp : .leftMouseUp
-            for _ in 0..<count {
-                CGEvent(mouseEventSource: nil, mouseType: down, mouseCursorPosition: point, mouseButton: button == "right" ? .right : .left)?.post(tap: .cghidEventTap)
-                CGEvent(mouseEventSource: nil, mouseType: up, mouseCursorPosition: point, mouseButton: button == "right" ? .right : .left)?.post(tap: .cghidEventTap)
-                usleep(80_000)
-            }
-            return .ok("Clicked \(button) at \(Int(point.x)),\(Int(point.y)).")
+            return await performPointerAction(action, at: point, call: call)
 
         case "type":
             guard ToolPermission.accessibility else {
-                ToolPermission.requestAccessibility()
                 return .fail("Accessibility is not enabled for Talos. Enable it in System Settings, then try again.")
             }
             guard let text = call.string("text"), !text.isEmpty else {
                 return .fail("computer type requires text.")
             }
             let pasteboard = NSPasteboard.general
-            let previous = pasteboard.string(forType: .string)
+            // Preserve all clipboard representations, including images/files.
+            let previous = pasteboard.pasteboardItems?.map { item in
+                item.types.compactMap { type in item.data(forType: type).map { (type, $0) } }
+            } ?? []
             pasteboard.clearContents()
             pasteboard.setString(text, forType: .string)
-            postKey(9, flags: .maskCommand)
-            try? await Task.sleep(nanoseconds: 150_000_000)
-            if let previous {
-                pasteboard.clearContents()
-                pasteboard.setString(previous, forType: .string)
+            let ownChange = pasteboard.changeCount
+            defer {
+                // Do not overwrite a clipboard change made by the user meanwhile.
+                if pasteboard.changeCount == ownChange {
+                    pasteboard.clearContents()
+                    let items = previous.map { representations -> NSPasteboardItem in
+                        let item = NSPasteboardItem()
+                        for (type, data) in representations { item.setData(data, forType: type) }
+                        return item
+                    }
+                    pasteboard.writeObjects(items)
+                }
             }
+            postKey(9, flags: .maskCommand, to: approvalFocus?.processID)
+            do { try await Task.sleep(nanoseconds: 150_000_000) }
+            catch { return .fail("Typing cancelled after paste was dispatched.") }
             return .ok("Typed \(text.count) characters.")
 
         case "key":
             guard ToolPermission.accessibility else {
-                ToolPermission.requestAccessibility()
                 return .fail("Accessibility is not enabled for Talos. Enable it in System Settings, then try again.")
             }
             guard let key = call.string("key"), !key.isEmpty else {
@@ -807,18 +1162,24 @@ struct ToolRunner: Sendable {
             guard let parsed = parseKey(key) else {
                 return .fail("Unknown key combination '\(key)'.")
             }
-            postKey(parsed.code, flags: parsed.flags)
+            postKey(parsed.code, flags: parsed.flags, to: approvalFocus?.processID)
             return .ok("Pressed \(key).")
 
         case "scroll":
             guard ToolPermission.accessibility else {
-                ToolPermission.requestAccessibility()
                 return .fail("Accessibility is not enabled for Talos. Enable it in System Settings, then try again.")
             }
-            let dx = Int32(call.int("dx") ?? 0)
-            let dy = Int32(call.int("dy") ?? 0)
-            CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 1, wheel1: dy, wheel2: dx, wheel3: 0)?
-                .post(tap: .cghidEventTap)
+            if call.arguments["x"] != nil || call.arguments["y"] != nil || call.arguments["capture_id"] != nil {
+                guard let point else { return .fail("Provide a valid scroll position.") }
+                guard postMouse(.mouseMoved, at: point) else { return .fail("Could not create the pointer event.") }
+            }
+            let dx = Int32(clamping: call.int("dx") ?? 0)
+            let dy = Int32(clamping: call.int("dy") ?? 0)
+            guard let event = CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 2, wheel1: dy, wheel2: dx, wheel3: 0) else {
+                return .fail("Could not create the scroll event.")
+            }
+            if let point { event.location = point }
+            event.post(tap: .cghidEventTap)
             return .ok("Scrolled by \(dx),\(dy).")
 
         case "activate_app":
@@ -830,8 +1191,14 @@ struct ToolRunner: Sendable {
             }) else {
                 return .fail("No running app matches '\(name)'.")
             }
-            app.activate(options: [.activateIgnoringOtherApps])
-            return .ok("Activated \(app.localizedName ?? name).")
+            do {
+                if try await app.activateAndConfirmForeground(reopenIfNeeded: true) {
+                    return .ok("Activated \(app.localizedName ?? name).")
+                }
+            } catch {
+                return .fail("Activation cancelled. Check which app has focus.")
+            }
+            return .fail("\(app.localizedName ?? name) did not become frontmost.")
 
         case "open_url":
             guard let raw = call.string("url"), let url = URL(string: raw) else {
@@ -843,6 +1210,88 @@ struct ToolRunner: Sendable {
         default:
             return .fail("Unknown computer action '\(action)'.")
         }
+    }
+
+    @MainActor
+    private func desktopPoint(_ call: ToolCall, xKey: String, yKey: String) -> CGPoint? {
+        guard let x = call.int(xKey), let y = call.int(yKey) else { return nil }
+        let point = CGPoint(x: x, y: y)
+        if call.arguments["capture_id"] != nil {
+            guard let text = call.string("capture_id"), let id = UUID(uuidString: text) else { return nil }
+            return ComputerActivityController.shared.desktopPoint(for: point, captureID: id)
+        }
+        return NSScreen.screens.contains { ComputerActivityController.bounds(for: $0)?.contains(point) == true } ? point : nil
+    }
+
+    @MainActor
+    private func frontmostAppMatches(_ target: String) -> Bool {
+        guard let app = NSWorkspace.shared.frontmostApplication else { return false }
+        return app.bundleIdentifier == target || app.localizedName == target
+    }
+
+    @MainActor
+    private func performPointerAction(_ action: String, at point: CGPoint, call: ToolCall) async -> ToolResult {
+        if action == "move" {
+            return postMouse(.mouseMoved, at: point) ? .ok("Moved the pointer.") : .fail("Could not move the pointer.")
+        }
+        let buttons: [String: (CGMouseButton, CGEventType, CGEventType, CGEventType)] = [
+            "left": (.left, .leftMouseDown, .leftMouseUp, .leftMouseDragged),
+            "middle": (.center, .otherMouseDown, .otherMouseUp, .otherMouseDragged),
+            "right": (.right, .rightMouseDown, .rightMouseUp, .rightMouseDragged)
+        ]
+        let buttonName = call.string("button")?.lowercased() ?? "left"
+        guard let (button, down, up, dragged) = buttons[buttonName],
+              let flags = modifierFlags(call.string("modifiers")?.split(separator: "+").map(String.init) ?? []) else {
+            return .fail("Use left, right or middle with valid modifier keys.")
+        }
+        let end = desktopPoint(call, xKey: "end_x", yKey: "end_y")
+        guard action != "drag" || end != nil else { return .fail("Drag requires valid end_x and end_y.") }
+        guard postMouse(.mouseMoved, at: point) else { return .fail("Could not position the pointer.") }
+        if action == "drag", let end {
+            let duration = min(2_000, max(100, call.int("duration_ms") ?? 400))
+            let points = ComputerGeometry.dragPoints(from: point, to: end, steps: duration / 16)
+            guard postMouse(down, at: point, button: button, flags: flags) else { return .fail("Could not start the drag.") }
+            var last = point
+            defer { _ = postMouse(up, at: last, button: button, flags: flags) }
+            for next in points {
+                do { try await Task.sleep(for: .milliseconds(duration / points.count)) }
+                catch { return .fail("Drag cancelled after dispatch. Check the application state.") }
+                if let expected = call.string("expected_app"), !frontmostAppMatches(expected) {
+                    return .fail("The app changed during the drag. Check the application state.")
+                }
+                guard postMouse(dragged, at: next, button: button, flags: flags) else { return .fail("Could not continue the drag.") }
+                last = next
+                ComputerActivityController.shared.moveIndicator(to: next)
+            }
+            return .ok("Dragged with the \(buttonName) button.")
+        }
+        let count = min(max(call.int("click_count") ?? 1, 1), 3)
+        for click in 1...count {
+            guard !Task.isCancelled else { return .fail("Click cancelled. Check the application state.") }
+            if let expected = call.string("expected_app"), !frontmostAppMatches(expected) {
+                return .fail("The app changed before the click.")
+            }
+            guard postMouse(down, at: point, button: button, flags: flags, click: click),
+                  postMouse(up, at: point, button: button, flags: flags, click: click) else {
+                return .fail("Could not dispatch the click.")
+            }
+            if click < count {
+                do { try await Task.sleep(for: .milliseconds(80)) }
+                catch { return .fail("Click cancelled. Check the application state.") }
+            }
+        }
+        return .ok("Clicked \(buttonName) at \(point.x),\(point.y).")
+    }
+
+    private func postMouse(_ type: CGEventType, at point: CGPoint, button: CGMouseButton = .left,
+                           flags: CGEventFlags = [], click: Int = 1) -> Bool {
+        guard let event = CGEvent(mouseEventSource: nil, mouseType: type, mouseCursorPosition: point, mouseButton: button) else {
+            return false
+        }
+        event.flags = flags
+        event.setIntegerValueField(.mouseEventClickState, value: Int64(click))
+        event.post(tap: .cghidEventTap)
+        return true
     }
 
     @MainActor
@@ -874,24 +1323,36 @@ struct ToolRunner: Sendable {
         }
         switch action {
         case "read":
-            return BrowserController.shared.read()
+            return BrowserController.shared.read(
+                query: call.string("query"),
+                offset: call.int("offset") ?? 0,
+                expectedURL: call.string("expected_url")
+            )
         case "click":
             guard let index = call.int("index") else {
                 return .fail("browser click requires index. Run browser read first.")
             }
-            return BrowserController.shared.click(index: index)
+            return BrowserController.shared.click(index: index, snapshot: call.string("snapshot_id"))
         case "type":
             guard let index = call.int("index"), let text = call.string("text") else {
                 return .fail("browser type requires index and text.")
             }
-            return BrowserController.shared.type(index: index, text: text)
+            return await BrowserController.shared.type(index: index, text: text, snapshot: call.string("snapshot_id"))
         case "navigate":
             guard let raw = call.string("url"), let url = URL(string: raw) else {
                 return .fail("browser navigate requires a URL.")
             }
             return await BrowserController.shared.navigate(to: url)
         case "screenshot":
-            return await BrowserController.shared.screenshot()
+            ComputerActivityController.shared.hide()
+            return await BrowserController.shared.screenshot { bounds, path in
+                let rectangle = "\(Int(bounds.minX)),\(Int(bounds.minY)),\(Int(bounds.width)),\(Int(bounds.height))"
+                let result = await Self.runProcessDirect(
+                    "/usr/sbin/screencapture", ["-x", "-R" + rectangle, path.path],
+                    directory: path.deletingLastPathComponent(), timeout: 15
+                )
+                return result.code == 0 ? nil : .fail("Browser screenshot failed: \(result.text)")
+            }
         case "key":
             guard let key = call.string("key") else { return .fail("browser key requires key.") }
             return await runComputer(ToolCall(name: "computer", arguments: [
@@ -982,6 +1443,10 @@ struct ToolRunner: Sendable {
     }
 
     private func resolve(_ path: String) -> URL {
+        Self.resolve(path, in: workspaceURL)
+    }
+
+    static func resolve(_ path: String, in workspaceURL: URL) -> URL {
         let expanded = (path as NSString).expandingTildeInPath
         if expanded.hasPrefix("/") {
             return URL(fileURLWithPath: expanded).standardizedFileURL
@@ -990,6 +1455,9 @@ struct ToolRunner: Sendable {
     }
 
     private func ensureWriteAllowed(_ url: URL) throws {
+        if context.workspaceOnly, !WorkspacePath.contains(url, in: workspaceURL) {
+            throw ToolError.message("This task can only edit its own worktree.")
+        }
         switch context.sandbox {
         case .fullAccess:
             return
@@ -1009,12 +1477,10 @@ struct ToolRunner: Sendable {
     }
 
     private func isWithin(_ url: URL, _ root: URL) -> Bool {
-        let path = url.standardizedFileURL.path
-        let rootPath = root.standardizedFileURL.path
-        return path == rootPath || path.hasPrefix(rootPath + "/")
+        WorkspacePath.contains(url, in: root)
     }
 
-    private struct ProcessOutput: Sendable {
+    struct ProcessOutput: Sendable {
         let code: Int32
         let text: String
         let timedOut: Bool
@@ -1026,84 +1492,103 @@ struct ToolRunner: Sendable {
         directory: URL,
         timeout: TimeInterval
     ) async -> ProcessOutput {
-        guard context.sandbox != .fullAccess else {
-            return await runProcessDirect(executable, arguments, directory: directory, timeout: timeout)
-        }
-        let profileURL = FileManager.default.temporaryDirectory
-            .appendingPathComponent("talos-\(UUID().uuidString).sb")
-        do {
-            try sandboxProfile().write(to: profileURL, atomically: true, encoding: .utf8)
-        } catch {
-            return ProcessOutput(code: -1, text: "Could not create the sandbox profile: \(error.localizedDescription)", timedOut: false)
-        }
-        defer { try? FileManager.default.removeItem(at: profileURL) }
-        return await runProcessDirect(
-            "/usr/bin/sandbox-exec",
-            ["-f", profileURL.path, executable] + arguments,
-            directory: directory,
-            timeout: timeout
-        )
+        let command = shellCommand(executable, arguments)
+        return await Self.runProcessDirect(command.0, command.1, directory: directory, timeout: timeout)
     }
 
-    private func runProcessDirect(
+    private func shellCommand(_ executable: String, _ arguments: [String]) -> (String, [String]) {
+        guard let profile = sandboxProfile() else { return (executable, arguments) }
+        return ("/usr/bin/sandbox-exec", ["-p", profile, executable] + arguments)
+    }
+
+    static func runProcessDirect(
         _ executable: String,
         _ arguments: [String],
         directory: URL,
-        timeout: TimeInterval
+        timeout: TimeInterval,
+        environment: [String: String] = [:]
     ) async -> ProcessOutput {
-        await Task.detached(priority: .userInitiated) {
-            let process = Process()
-            process.executableURL = URL(fileURLWithPath: executable)
-            process.arguments = arguments
-            process.currentDirectoryURL = directory
-            process.environment = ProcessInfo.processInfo.environment.merging(["PWD": directory.path]) { _, new in new }
-            let pipe = Pipe()
-            process.standardOutput = pipe
-            process.standardError = pipe
-            process.standardInput = FileHandle.nullDevice
-
-            do {
-                try process.run()
-            } catch {
-                return ProcessOutput(code: -1, text: error.localizedDescription, timedOut: false)
-            }
-
-            let timedOut = TimeoutFlag()
-            let timer = DispatchSource.makeTimerSource(queue: .global())
-            timer.schedule(deadline: .now() + timeout)
-            timer.setEventHandler {
-                if process.isRunning {
-                    timedOut.set()
-                    process.terminate()
+        let cancelled = TimeoutFlag()
+        return await withTaskCancellationHandler {
+            await Task.detached(priority: .userInitiated) {
+                let process = Process()
+                process.executableURL = URL(fileURLWithPath: executable)
+                process.arguments = arguments
+                process.currentDirectoryURL = directory
+                var executionEnvironment = ProcessInfo.processInfo.environment
+                executionEnvironment.merge(environment) { _, new in new }
+                executionEnvironment["PWD"] = directory.path
+                process.environment = executionEnvironment
+                let pipe = Pipe()
+                let captured = ProcessCapture()
+                let fd = pipe.fileHandleForReading.fileDescriptor
+                var buffer = [UInt8](repeating: 0, count: 8192)
+                func drain() {
+                    for _ in 0..<32 {
+                        let count = Darwin.read(fd, &buffer, buffer.count)
+                        guard count > 0 else { return }
+                        captured.append(Data(buffer.prefix(count)))
+                    }
                 }
-            }
-            timer.resume()
-
-            let data = pipe.fileHandleForReading.readDataToEndOfFile()
-            process.waitUntilExit()
-            timer.cancel()
-            let text = String(decoding: data, as: UTF8.self)
-            let truncated = text.count > 30_000 ? String(text.prefix(30_000)) + "\n… output truncated …" : text
-            return ProcessOutput(code: process.terminationStatus, text: truncated, timedOut: timedOut.isSet)
-        }.value
+                guard fcntl(fd, F_SETFL, O_NONBLOCK) != -1 else {
+                    return ProcessOutput(code: -1, text: "Could not configure command output.", timedOut: false)
+                }
+                process.standardOutput = pipe
+                process.standardError = pipe
+                process.standardInput = FileHandle.nullDevice
+                guard !cancelled.isSet else {
+                    return ProcessOutput(code: -1, text: "Cancelled.", timedOut: false)
+                }
+                do { try process.run() }
+                catch { return ProcessOutput(code: -1, text: error.localizedDescription, timedOut: false) }
+                try? pipe.fileHandleForWriting.close()
+                let ownsGroup = getpgid(process.processIdentifier) == process.processIdentifier
+                let deadline = Date().addingTimeInterval(timeout)
+                var timedOut = false
+                while process.isRunning {
+                    drain()
+                    if cancelled.isSet || Date() >= deadline {
+                        timedOut = !cancelled.isSet
+                        if ownsGroup { kill(-process.processIdentifier, SIGTERM) }
+                        else { process.terminate() }
+                        let stopDeadline = Date().addingTimeInterval(1)
+                        while process.isRunning && Date() < stopDeadline { try? await Task.sleep(nanoseconds: 20_000_000) }
+                        if process.isRunning {
+                            kill(ownsGroup ? -process.processIdentifier : process.processIdentifier, SIGKILL)
+                        }
+                        break
+                    }
+                    try? await Task.sleep(nanoseconds: 20_000_000)
+                }
+                // After cancellation, never wait indefinitely for Foundation’s
+                // termination notification.
+                let exitCode = process.isRunning ? -1 : process.terminationStatus
+                // Drain bytes already delivered without waiting for descendants
+                // that might keep inherited output descriptors open.
+                drain()
+                return ProcessOutput(code: exitCode,
+                                     text: cancelled.isSet ? "Cancelled.\n" + captured.text : captured.text,
+                                     timedOut: timedOut)
+            }.value
+        } onCancel: {
+            cancelled.set()
+        }
     }
 
-    private func sandboxProfile() -> String {
-        var rules = [
-            "(version 1)",
-            "(allow default)",
-            "(deny file-write*)",
-        ]
-        let temp = FileManager.default.temporaryDirectory.path
-        var writable = [temp, "/tmp", "/private/tmp"]
-        if context.sandbox == .workspaceWrite {
-            writable.append(workspaceURL.path)
+    func sandboxProfile() -> String? {
+        if context.sandbox == .fullAccess && context.network { return nil }
+        var rules = ["(version 1)", "(allow default)"]
+        if context.sandbox != .fullAccess {
+            rules.append("(deny file-write*)")
+            if context.sandbox == .workspaceWrite {
+                // Seatbelt matches physical paths, including /private/var.
+                let writable = [FileManager.default.temporaryDirectory, URL(fileURLWithPath: "/tmp"), workspaceURL]
+                    .compactMap(WorkspacePath.physicalPath)
+                let subpaths = writable.map { "    (subpath \(schemeString($0)))" }.joined(separator: "\n")
+                rules.append("(allow file-write*\n\(subpaths)\n)")
+            }
+            rules.append(#"(allow file-write* (literal "/dev/null") (literal "/dev/stdout") (literal "/dev/stderr"))"#)
         }
-        let subpaths = writable
-            .map { "    (subpath \(schemeString($0)))" }
-            .joined(separator: "\n")
-        rules.append("(allow file-write*\n\(subpaths)\n)")
-        rules.append("(allow file-write* (literal \"/dev/null\") (literal \"/dev/stdout\") (literal \"/dev/stderr\"))")
         if !context.network {
             rules.append("(deny network*)")
         }
@@ -1144,14 +1629,19 @@ struct ToolRunner: Sendable {
             : text
     }
 
-    private func postKey(_ code: CGKeyCode, flags: CGEventFlags) {
+    private func postKey(_ code: CGKeyCode, flags: CGEventFlags, to processID: pid_t? = nil) {
         let source = CGEventSource(stateID: .hidSystemState)
         let down = CGEvent(keyboardEventSource: source, virtualKey: code, keyDown: true)
         down?.flags = flags
-        down?.post(tap: .cghidEventTap)
         let up = CGEvent(keyboardEventSource: source, virtualKey: code, keyDown: false)
         up?.flags = flags
-        up?.post(tap: .cghidEventTap)
+        if let processID {
+            down?.postToPid(processID)
+            up?.postToPid(processID)
+        } else {
+            down?.post(tap: .cghidEventTap)
+            up?.post(tap: .cghidEventTap)
+        }
     }
 
     private func parseKey(_ raw: String) -> (code: CGKeyCode, flags: CGEventFlags)? {
@@ -1160,20 +1650,16 @@ struct ToolRunner: Sendable {
             .split(separator: "+")
             .map(String.init)
         guard let key = parts.last else { return nil }
-        var flags: CGEventFlags = []
-        for modifier in parts.dropLast() {
-            switch modifier {
-            case "cmd", "command": flags.insert(.maskCommand)
-            case "shift": flags.insert(.maskShift)
-            case "option", "alt": flags.insert(.maskAlternate)
-            case "control", "ctrl": flags.insert(.maskControl)
-            default: return nil
-            }
-        }
+        guard let flags = modifierFlags(parts.dropLast()) else { return nil }
         let codes: [String: CGKeyCode] = [
             "return": 36, "enter": 36, "tab": 48, "space": 49, "escape": 53, "esc": 53,
             "delete": 51, "backspace": 51, "left": 123, "right": 124, "down": 125, "up": 126,
             "home": 115, "end": 119, "pageup": 116, "pagedown": 121,
+            "numpad0": 82, "numpad1": 83, "numpad2": 84, "numpad3": 85, "numpad4": 86,
+            "numpad5": 87, "numpad6": 88, "numpad7": 89, "numpad8": 91, "numpad9": 92,
+            "numpaddecimal": 65, "numpadenter": 76, "numpadplus": 69, "numpadminus": 78,
+            "f1": 122, "f2": 120, "f3": 99, "f4": 118, "f5": 96, "f6": 97, "f7": 98,
+            "f8": 100, "f9": 101, "f10": 109, "f11": 103, "f12": 111,
             "a": 0, "s": 1, "d": 2, "f": 3, "h": 4, "g": 5, "z": 6, "x": 7, "c": 8, "v": 9,
             "b": 11, "q": 12, "w": 13, "e": 14, "r": 15, "y": 16, "t": 17,
             "1": 18, "2": 19, "3": 20, "4": 21, "6": 22, "5": 23, "=": 24, "9": 25,
@@ -1183,6 +1669,58 @@ struct ToolRunner: Sendable {
         ]
         guard let code = codes[key] else { return nil }
         return (code, flags)
+    }
+
+    private func modifierFlags(_ modifiers: some Sequence<String>) -> CGEventFlags? {
+        var flags: CGEventFlags = []
+        for modifier in modifiers {
+            switch modifier.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+            case "cmd", "command": flags.insert(.maskCommand)
+            case "shift": flags.insert(.maskShift)
+            case "option", "alt": flags.insert(.maskAlternate)
+            case "control", "ctrl": flags.insert(.maskControl)
+            default: return nil
+            }
+        }
+        return flags
+    }
+
+}
+
+extension NSRunningApplication {
+    @MainActor
+    func activateAndConfirmForeground(
+        reopenIfNeeded: Bool = false, onlyFrom sourceProcessID: pid_t? = nil
+    ) async throws -> Bool {
+        try Task.checkCancellation()
+        let workspace = NSWorkspace.shared
+        let foreground = workspace.frontmostApplication?.processIdentifier
+        if foreground == processIdentifier { return true }
+        if let sourceProcessID, foreground != sourceProcessID { return false }
+
+        NSApp?.yieldActivation(to: self)
+        _ = activate()
+        for _ in 0..<10 {
+            try await Task.sleep(for: .milliseconds(50))
+            let current = workspace.frontmostApplication?.processIdentifier
+            if current == processIdentifier { return true }
+            if let sourceProcessID, let current, current != sourceProcessID { return false }
+        }
+        guard reopenIfNeeded, !isTerminated, let bundleURL else { return false }
+        if let sourceProcessID, workspace.frontmostApplication?.processIdentifier != sourceProcessID { return false }
+        let configuration = NSWorkspace.OpenConfiguration()
+        configuration.activates = true
+        configuration.createsNewApplicationInstance = false
+        guard let reopened = try? await workspace.openApplication(at: bundleURL, configuration: configuration),
+              reopened.processIdentifier == processIdentifier else { return false }
+        for _ in 0..<10 {
+            try Task.checkCancellation()
+            let current = workspace.frontmostApplication?.processIdentifier
+            if current == processIdentifier { return true }
+            if let sourceProcessID, let current, current != sourceProcessID { return false }
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        return false
     }
 }
 
@@ -1203,12 +1741,21 @@ private final class TimeoutFlag: @unchecked Sendable {
     }
 }
 
-enum ToolError: LocalizedError {
-    case message(String)
 
-    var errorDescription: String? {
-        switch self {
-        case .message(let value): return value
-        }
+/// The pipe callback and process worker share only this bounded buffer.
+private final class ProcessCapture: @unchecked Sendable {
+    private let lock = NSLock()
+    private var data = Data()
+    private var truncated = false
+    func append(_ chunk: Data) {
+        lock.lock(); defer { lock.unlock() }
+        let remaining = max(0, 120_000 - data.count)
+        data.append(chunk.prefix(remaining))
+        truncated = truncated || chunk.count > remaining
+    }
+    var text: String {
+        lock.lock(); defer { lock.unlock() }
+        let value = String(decoding: data, as: UTF8.self)
+        return String(value.prefix(30_000)) + (truncated || value.count > 30_000 ? "\n… output truncated …" : "")
     }
 }

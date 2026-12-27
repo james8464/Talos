@@ -61,11 +61,15 @@ final class PluginStore: ObservableObject {
     private var localCatalogs: [PluginCatalog] = []
     private var remoteCatalogs: [PluginCatalog] = []
 
-    private let defaults = UserDefaults.standard
+    private let defaults: UserDefaults
+    private let session: URLSession
     private let baseDirectory: URL
     private let catalogFileOverride: URL?
 
-    init(baseDirectory: URL = PluginStore.defaultBaseDirectory(), catalogFile: URL? = nil) {
+    init(baseDirectory: URL = PluginStore.defaultBaseDirectory(), catalogFile: URL? = nil,
+         defaults: UserDefaults = .standard, session: URLSession = .shared) {
+        self.defaults = defaults
+        self.session = session
         self.baseDirectory = baseDirectory
         self.catalogFileOverride = catalogFile
         if let values = defaults.stringArray(forKey: "disabledPlugins") {
@@ -102,6 +106,7 @@ final class PluginStore: ObservableObject {
             let root = URL(fileURLWithPath: plugin.path, isDirectory: true)
             let declared = plugin.skills.isEmpty ? ["skills"] : plugin.skills
             return declared.map { root.appendingPathComponent($0, isDirectory: true) }
+                .filter { WorkspacePath.contains($0, in: root) }
         }
     }
 
@@ -234,7 +239,7 @@ final class PluginStore: ObservableObject {
             request.timeoutInterval = 15
             request.cachePolicy = .reloadIgnoringLocalCacheData
             request.setValue("application/json", forHTTPHeaderField: "Accept")
-            let (data, response) = try await URLSession.shared.data(for: request)
+            let (data, response) = try await session.data(for: request)
             guard let http = response as? HTTPURLResponse, http.statusCode == 200 else {
                 throw PluginError.message("Catalog server answered \((response as? HTTPURLResponse)?.statusCode ?? -1).")
             }
@@ -427,7 +432,7 @@ final class PluginStore: ObservableObject {
             var request = URLRequest(url: url)
             request.timeoutInterval = 30
             request.cachePolicy = .reloadIgnoringLocalCacheData
-            let (data, response) = try await URLSession.shared.data(for: request)
+            let (data, response) = try await session.data(for: request)
             guard let http = response as? HTTPURLResponse, http.statusCode == 200 else {
                 throw PluginError.message("Plugin download failed with \((response as? HTTPURLResponse)?.statusCode ?? -1).")
             }
