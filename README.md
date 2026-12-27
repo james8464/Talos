@@ -1,6 +1,6 @@
 # Talos
 
-Talos is a Mac client for Ollama, OpenAI, Anthropic, Gemini and OpenCode Go. Each answer shows which model wrote it. Talos adds no persona or system prompt of its own.
+Talos is a Mac client for Ollama, OpenAI, Anthropic, Gemini and OpenCode Go. Each answer shows which model wrote it. Talos adds no persona. It supplies tool instructions, any applicable project guidance and enabled memories.
 
 [Build on macOS](#build) · [Projects and tools](#projects-and-tools) · [Privacy](#privacy)
 
@@ -122,11 +122,18 @@ make run
 
 The Xcode project is checked in, so `open apps/macos/Talos.xcodeproj` also works.
 After changing `apps/macos/project.yml`, run `make project`.
+Set `XCODE_JOBS=3` on a busy Mac to limit simultaneous compilation jobs.
 
 Run `make check` for the build, localization checks, XCTest suite, agent smoke
 test and held-out search evaluation. `make agent-smoke` runs the built Debug
 app’s chat model against a scripted loopback server in a temporary home. It
 requires Python 3 and Xcode’s Debug dylib. No provider account is needed.
+
+On a Mac with Accessibility access, `make localization-surfaces` checks
+the French main window and seven dialogs in isolated Debug app instances.
+It runs in the background without keyboard or mouse input. The broader
+`make localization-eval` also navigates menus and Settings, and requires
+the fixture to have keyboard focus.
 
 `make agent-stress` runs 200 scripted turns in overlapping pairs of chats,
 then verifies recovery in a new process. `make agent-live` uses an existing
@@ -161,6 +168,38 @@ entry remains available for replacement or removal. In Settings → Providers,
 replace the key or use a refreshed OpenCode login. A model list alone
 does not establish that inference works.
 
+## Choose how the model works
+
+The composer saves a mode for each chat. You can change it from the menu
+or start a request with a command. Finish the current run and empty its queue
+before switching.
+
+| Command | What the model can do |
+| --- | --- |
+| `/plan` | Inspect workspace files, search code, ask questions and propose steps. A batch containing any disallowed call stops before its first action. |
+| `/agent` | Use enabled tools under the current approvals and sandbox. |
+| `/chat` | Answer with text. Talos treats model tool blocks as text. |
+| `/goal` or `/goal-run` | Start an Agent task with a larger step budget and completion checks. |
+| `/resume [search]` | Search unarchived chats by title, project path or conversation text and reopen one. No model call is made. |
+
+For example, use `/plan Find how retries work and suggest tests`. Review
+the proposal. To proceed, send `/agent Implement the approved plan and run the tests`.
+The mode restricts model actions. Your own explicit app commands and enabled
+lifecycle hooks are separate. Hooks can run commands.
+
+The model can pause with `ask_user`. Choose an option, type a custom answer
+or select **Skip and pause**. The answer goes into the transcript and back to
+the model. Never enter credentials. Answering does not approve another tool.
+
+Ollama models that report tool support and the built-in OpenAI, Anthropic
+and Gemini endpoints can receive native file functions. Other tools and
+compatible custom endpoints can use fenced JSON. Both formats share the
+same approval and execution checks. During a run, Talos pairs recent file
+calls with their results on supported Ollama, OpenAI Chat and Anthropic
+requests. It falls back to text for older calls, large arguments, limited
+context and unsupported formats, including Anthropic extended thinking.
+Hosted provider tests use fixtures. Check compatibility with your model.
+
 ## Local model reliability
 
 Agent mode shows a dismissible warning when you choose an Ollama model.
@@ -182,11 +221,13 @@ Start an Agent run in one project, then switch to another project or Git
 worktree and send a request. Each run retains its starting model, generation
 settings, workspace and skills. The sidebar shows active chats. Stop affects
 the selected chat. Approval prompts appear one at a time and show the
-requesting chat and project path. Overlapping workspace roots cannot run
+requesting chat and project path. When a connected MCP server reloads,
+Talos drops remembered approvals for its tools and checks pending calls
+against the connection that advertised them. Overlapping workspace roots cannot run
 simultaneous Agent tasks. Chat-only conversations can run alongside them.
 
-Use `/undo-turn` to preview the latest tracked set of native writes and text
-patches. Review the paths before typing `/undo-turn confirm`. This restores
+Use `/undo-turn` to preview the latest tracked set of native writes, text
+patches and supported language-server edits. Review the paths before typing `/undo-turn confirm`. This restores
 prior contents and permissions and removes unchanged files created by that
 turn. It preserves the conversation. Use `/rewind` to remove the latest
 conversation turn instead. Rewinding, editing or retrying older messages
@@ -196,7 +237,7 @@ Undo history is saved locally with the chat, including copies of earlier file
 contents. It covers up to 10 turns and 4 MiB of snapshots per chat, 32 paths
 and 1 MiB per turn, and 256 KiB per file. Unsupported native edits invalidate
 the stack. The app checks every tracked path for conflicts before restoring.
-Shell, language server, document, external service and worktree edits need
+Shell, document, external service and worktree edits need
 separate review. Use Git to protect work outside these limits.
 
 ## Project instructions and attachments
@@ -211,12 +252,25 @@ commands do not automatically discover nested guides.
 **Attaching a text file shares its contents with the selected provider.**
 Talos saves up to 32 KiB of UTF-8 text per message in local chat history at
 send or queue time. A retry or fork keeps that snapshot. Remove secrets before
-attaching files. Images and PDFs still use their separate path-based loaders.
+attaching files. Talos records content fingerprints for images and PDFs
+at submission. The original files must remain available. Changed files,
+symbolic links and media from older messages without fingerprints are
+omitted from provider replay. Reattach the current file to share it again.
+Limits are 10 MB per media file and up to 16 media files totaling 32 MB
+per user message. A PDF can contribute up to eight rendered pages.
 Queued messages wait for manual sending when their original model, endpoint or
 workspace cannot be confirmed. Configure provider URLs at the final endpoint
 because inference requests reject HTTP redirects.
 
 ## Projects and tools
+
+For small edits, `write_file` accepts `old_text` and replacement `content`.
+The existing text must match exactly once in a workspace file up to 256 KiB.
+Without `old_text`, the tool writes the entire file. The approval window
+shows the target and the proposed contents. For a targeted replacement,
+it also shows the exact text to match. A parallel implementation
+task reports success only after a successful edit and a Git change on the
+prepared worktree branch. Review the diff and run the relevant tests.
 
 Open a folder from the folder menu in the toolbar. The project folder becomes
 the workspace for shell commands, file edits, search, documents, and the file
@@ -266,7 +320,10 @@ a background job for completion is exempt.
 Enable it in Settings → Remote and scan the QR code from a phone on the same
 network. The page can send prompts, stop the current turn, compact history, and
 show project/model/context/queue state. The token in the URL is required for
-every API call.
+every API call. Open `/remote` to see the link in Settings. The connection
+uses HTTP. Use it only on a trusted network and rotate previously shared
+tokens. Opening older chats removes Talos-generated control links from
+their command messages. This cannot retract past exports or provider requests.
 
 ## Privacy
 

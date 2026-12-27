@@ -4,6 +4,63 @@ This report separates exercised behavior from capability claims. Talos has not
 been certified equivalent to Codex, tested for uninterrupted multi-day model
 execution, or shown to control arbitrary applications perfectly.
 
+## 27 December 2026 — agent workflows and regression checks
+
+The review covered the macOS client, tool parser, provider adapters,
+workspace and Git operations, permission dialogs, MCP, session recovery,
+attachments, indexing and the accompanying test tools. These results apply
+to the cases below. They cannot establish complete feature parity or rule
+out defects in untested interactions.
+
+### Automated coverage
+
+- The Debug build and all 224 XCTest cases passed without skips. The
+  tests used real temporary Git repositories, PTYs, Swift and Clang
+  language servers, loopback HTTP and two local MCP subprocesses.
+- The AppModel smoke run checked Plan restrictions, answer, skip and
+  cancellation, file previews and denial, recovery, queued messages,
+  simultaneous workspaces and native Ollama result handling. The stress
+  run completed 200 concurrent and queued turns and a fresh-process
+  recovery check.
+- Localization checks covered 1,009 catalog keys, 766 UI literals,
+  eight validator tests and 64 plural format cases.
+- The background French accessibility run (`make localization-surfaces`)
+  confirmed the required labels on the main window, approval, hook trust,
+  provider editor, recent documents, MCP sampling, MCP elicitation and
+  MCP app. It found no unlabeled controls or untranslated catalog strings
+  on those screens. The interactive traversal stopped at its focus guard
+  before keyboard input, so menus and Settings were not verified live.
+- After two first-place regressions, workspace search now scores matching
+  words within each declaration. The unchanged benchmarks passed with
+  20/20 first-place matches on the standard set and 15/15 acceptable
+  first-place matches on the held-out set, including 12 preferred files.
+- All five Node tests for the offline worksheet passed. The browser
+  extension scripts and native host installer passed syntax checks.
+
+### Live local model
+
+All three tasks passed with `qwen3.5:4b-q4_K_M` on local Ollama. Each ran
+in a separate process and temporary home with a fresh workspace. The model
+read a random six-digit value, corrected a Swift function, then solved a
+separate task where the increment came from a specification file. Both
+edit tasks required an approved write, preservation of a random identifier,
+a read-back, Swift type-checking and restoration of the original via undo.
+The harness did not execute generated code.
+
+An earlier trial stopped at approval when macOS used two spellings of the
+same temporary path. The harness now checks the physical target, filename
+and absence of a final symlink. To repeat with that model installed, run
+`make agent-capable LIVE_MODEL=qwen3.5:4b-q4_K_M`. Model behavior can vary.
+
+### Scope of the checks
+
+Provider fixtures exercised streaming, rejected credentials, function
+schemas, call and result pairing, and malformed or interrupted responses.
+Hosted inference, real OAuth logins, arbitrary third-party MCP servers,
+speech input and multi-day tasks were outside this run. The Chrome scripts
+had syntax and simulated DOM checks. A live browser session was not tested.
+The phone remote still uses HTTP and belongs on a trusted private network.
+
 ## 23 December 2026 — provider and coding trials
 
 The saved OpenCode Go credential and the local OpenCode login both returned

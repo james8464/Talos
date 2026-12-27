@@ -23,18 +23,18 @@ work.
 | Local models | 🟡 | ❌ | 🟡 | ✅ | Ollama discovery, capabilities, vision, provider token counts |
 | OpenAI / Anthropic / Gemini | ✅ | ✅ | ✅ | ✅ | Native clients, streaming usage, images, PDF |
 | Subscription routing | ✅ | ✅ | ✅ | ✅ | OpenCode Go chat/Responses/Messages transports |
-| Streaming output and cancel | ✅ | ✅ | ✅ | ✅ | SSE/NDJSON clients, Stop, app-server cancel |
+| Streaming output and cancel | ✅ | ✅ | ✅ | ✅ | SSE/NDJSON clients and per-chat Stop |
 | Reasoning controls | ✅ | 🟡 | ✅ | ✅ | Capability-driven options; no fake levels |
 | Exact token accounting | ✅ | ✅ | ✅ | ✅ | cl100k/o200k BPE plus Anthropic/Gemini/Ollama counters |
 | Context meter and compaction | ✅ | ✅ | ✅ | ✅ | Live meter, auto/manual compaction |
-| Session persistence and resume | ✅ | ✅ | ✅ | ✅ | JSON sessions, archive, fork, rename |
+| Session persistence and resume | ✅ | ✅ | ✅ | ✅ | JSON sessions, archive, fork, rename and searchable `/resume` |
 | Retry/edit/fork individual messages | 🟡 | 🟡 | ✅ | ✅ | Persisted lineage, selected-message actions |
-| Image and PDF input | ✅ | ✅ | ✅ | ✅ | Native images and selectable PDF text extraction; scanned pages are not OCR’d or rendered by the PDF tool |
+| Image and PDF input | ✅ | ✅ | ✅ | ✅ | Fingerprint-checked media replay and selectable PDF text extraction, plus rendered pages on vision models |
 | Uncatalogued vision models | 🟡 | 🟡 | 🟡 | ✅ | Per-model vision override |
 | **Editing and repo workflow** | | | | | |
 | Shell and PTY-like commands | ✅ | ✅ | ✅ | ✅ | Sandboxed `shell` for one-shot commands plus a persistent PTY-backed `terminal` tool (`run`, `send`, `read`, `interrupt`, `close`) that keeps working directory, environment, and shell state across calls, reports exit codes, and returns partial output on timeout |
-| File read/write/search/patch | ✅ | ✅ | ✅ | ✅ | Native tools plus unified-diff apply |
-| Approvals and sandbox | ✅ | ✅ | ✅ | ✅ | Approval policies, sandbox-exec, network gate |
+| File read/write/search/patch | ✅ | ✅ | ✅ | ✅ | Native tools, exact single-match text replacements and unified-diff apply |
+| Approvals and sandbox | ✅ | ✅ | ✅ | ✅ | Approval policies, write previews, MCP connection checks, sandbox-exec, network gate |
 | Git diff/stage/commit | ✅ | ✅ | ✅ | ✅ | Changes panel and Git service |
 | Worktrees and branch lifecycle | ✅ | 🟡 | 🟡 | ✅ | Create, list, switch, merge, cleanup |
 | PR creation and review comments | ✅ | 🟡 | ✅ | ✅ | GitHub service reads `origin`, uses the `gh` CLI token or `GITHUB_TOKEN`, and supports draft PR creation, open-PR lookup, inline review comments, and review submit from the Changes panel; verified against live GitHub and a mock API |

@@ -97,8 +97,9 @@ XCTest, and the held-out semantic search evaluation.
 `shell`, `read_file`, `write_file`, `list_files`, `search_files`,
 `apply_patch`, `create_document`, `view_image`, `computer`, `web_fetch`,
 `web_search`, `browser`, `update_plan`, `read_skill`, and MCP tools. The model
-calls them through a fenced `tool` block, so even models without native
-function calling can use them.
+can request tools through a fenced `tool` block. Supported providers also
+receive native file-function schemas in Agent and Plan modes. See
+[conversation modes and approvals](../../README.md#choose-how-the-model-works).
 
 Approval and sandbox behavior is configured in Settings → Tools. The shell tool
 uses `/usr/bin/sandbox-exec`; read-only and workspace-write modes deny writes

@@ -42,15 +42,15 @@ Several differences still affect a daily switch.
 | Browser extension | Packaged Manifest V3 extension plus a native messaging host; saves page or selection context and opens Talos; installer pins the extension ID and registers the host. Verified loaded in Chrome for Testing with popup ping, native page save, and the “Save page context for Talos” context menu |
 | Browser | Safari/Chrome accessibility page reading, indexed click/type, navigation, back/forward/reload, screenshot OCR; verified live against Safari and example.com |
 | Web | Fetch and search, gated by network setting |
-| Plan | `update_plan` with inspector progress |
+| Plan | Read-only `/plan`, editable Agent mode, `ask_user` clarification and `update_plan` with inspector progress |
 | Image viewing | `view_image` and automatic tool-result previews |
-| Approvals | On-request or never, Allow Once, Always Allow for This Task |
+| Approvals | On-request or never, Allow Once, Always Allow for This Task. File writes show the proposed contents. Reconnecting MCP invalidates earlier MCP approvals. |
 | Sandbox | Read-only, workspace-write, full access via `sandbox-exec` |
 | Network | Denied by default in sandbox; explicit toggle |
 | Context | Capability/model/override window, live usage meter, exact tokenizer counts for supported families |
 | Compaction | Automatic threshold + `/compact`, same-model summarization |
 | Usage | Reported provider tokens, exact cl100k/o200k BPE fallback for supported OpenAI/OpenCode GPT families, character estimate elsewhere, 12-week heatmap, per-model totals |
-| Slash commands | `/new`, `/clear`, `/compact`, `/stop`, `/retry`, `/rewind`, `/undo-turn`, `/undo-edit`, `/undo-patch`, `/fork`, `/archive`, `/rename`, `/model`, `/queue`, `/context`, `/status`, `/usage`, `/cost`, `/diff`, `/review`, `/security-review`, `/export`, `/doctor`, `/init`, `/instructions`, `/memory`, `/resume`, `/permissions`, `/config`, `/providers`, `/models`, `/skills`, `/plugins`, `/profiles`, `/policy`, `/hooks`, `/mcp`, `/remote`, `/browser`, `/worktree`, `/worktrees`, `/merge`, `/agents`, `/subagent`, `/fanout`, `/implement-parallel`, `/todos`, `/help` |
+| Slash commands | `/plan`, `/agent`, `/chat`, `/goal`, `/goal-run`, `/new`, `/clear`, `/compact`, `/stop`, `/retry`, `/rewind`, `/undo-turn`, `/undo-edit`, `/undo-patch`, `/fork`, `/archive`, `/rename`, `/model`, `/queue`, `/context`, `/status`, `/usage`, `/cost`, `/diff`, `/review`, `/security-review`, `/export`, `/doctor`, `/init`, `/instructions`, `/memory`, `/resume`, `/permissions`, `/config`, `/providers`, `/models`, `/skills`, `/plugins`, `/profiles`, `/policy`, `/hooks`, `/mcp`, `/remote`, `/browser`, `/worktree`, `/worktrees`, `/merge`, `/agents`, `/subagent`, `/fanout`, `/implement-parallel`, `/todos`, `/help` |
 | Subagents | `subagent` tool and `/subagent` run a read-only child task in a fresh context and return a report with tool trace; read-only enforcement blocks writes and shell |
 | Nested subagents | Children can delegate again while under an explicit depth limit of 2 (parent → child → grandchild); deeper calls are blocked, every level keeps its own read-only context, and nested delegation is only advertised while allowed |
 | Fan-out | `fanout` tool and `/fanout` run multiple isolated read-only tasks concurrently with a configurable cap, up to 32 tasks, independent failures, and one bounded report per task |
@@ -78,10 +78,11 @@ Several differences still affect a daily switch.
 
 | Area | Current scope |
 | --- | --- |
+| Function calling | Native file schemas on supported endpoints. Recent file results can be paired with calls on Ollama, OpenAI Chat and Anthropic. Text fallback for unsupported formats and older history. Other actions use fenced JSON. |
 | MCP | stdio and Streamable HTTP; elicitation, OAuth, sampling, standalone resource browsing, and tool-linked MCP apps are implemented; app launch remains tool-linked |
-| Plugins | local skill bundles and declared stdio MCP servers; plugin MCP is experimental, and there is no remote marketplace or installation UI |
+| Plugins | Local skill bundles and signed remote catalogs with installation UI. Plugin MCP is experimental. |
 | OpenCode Go | all advertised models with a chat-completions, Responses, or Anthropic Messages endpoint are routed; other transports are filtered out |
-| Computer use | native CGEvent/AppKit actions; browser control offers accessibility/OCR and optional Chrome CDP rather than a packaged browser extension |
+| Computer use | Native CGEvent/AppKit actions, accessibility/OCR, optional Chrome CDP and a context-saving extension. Desktop control depends on macOS grants. |
 | Images | attachments and tool screenshots are sent as native image blocks to models identified as vision-capable |
 | Vision override | Per-model Automatic / Send images and PDF pages / Text only override persisted by provider and model; drives native image payloads even when metadata reports no vision. Verified with an uncatalogued local model receiving one image plus one rendered PDF page, and no images when disabled |
 | Provider token counting | Exact Anthropic `count_tokens`, Gemini `countTokens`, and Ollama `prompt_eval` context counts when no attachments are present; cached by a context fingerprint and preferred over local estimates. Anthropic and Ollama verified against live provider results; Gemini verified against its countTokens protocol fixture |
@@ -95,7 +96,7 @@ Several differences still affect a daily switch.
 | Memory and goals | Persistent local memories and active goals injected into every system prompt; enabled/disabled state, goal status, add/edit/delete UI, `/memory`, and model-facing `remember` and `update_goal` tools |
 | Message lineage | Persisted `parentID`, `revisionOf`, and `retryOf` links; edit-and-resend, retry any selected assistant message, and fork from any message into a new session with `forkedFromSessionID` and `forkedFromMessageID`; context-menu actions |
 | Chronicle | Opt-in local activity history and rule-based ambient suggestions for repeated failures, completed runs, and working-tree changes; dedupe/cooldown, three-active cap, persisted dismiss/act state, composer banner, and Settings history/suggestion UI |
-| Sessions | persist, archive, fork, rename, retry; no resume picker yet |
+| Sessions | persist, archive, fork, rename, retry; `/resume` searches unarchived chats by title, project path and transcript |
 
 ## Not yet
 
