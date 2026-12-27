@@ -533,8 +533,7 @@ actor MCPOAuthClient {
             redirectURI: redirectURI,
             clientID: clientID,
             tokenEndpoint: metadata.tokenEndpoint,
-            resource: resource,
-            previous: nil
+            resource: resource
         )
         tokens.resource = resource.absoluteString
         cache[key] = tokens
@@ -663,8 +662,7 @@ actor MCPOAuthClient {
         redirectURI: String,
         clientID: String,
         tokenEndpoint: URL,
-        resource: URL,
-        previous: MCPOAuthTokens?
+        resource: URL
     ) async throws -> MCPOAuthTokens {
         var request = URLRequest(url: tokenEndpoint)
         request.httpMethod = "POST"

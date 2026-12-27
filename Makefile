@@ -1,4 +1,4 @@
-.PHONY: build release-local agent-workflows agent-transports agent-live agent-edit agent-guided agent-capable agent-stress agent-smoke test test-xcode run project clean check ax-audit semantic-eval semantic-heldout localization-check localization-coverage localization-eval localization-surfaces localization-test localization-format-eval
+.PHONY: build release-local agent-all agent-workflows agent-transports agent-live agent-edit agent-guided agent-capable agent-stress agent-smoke test test-xcode run project clean check ax-audit semantic-eval semantic-heldout localization-check localization-coverage localization-eval localization-surfaces localization-test localization-format-eval
 
 QA_DIR := $(CURDIR)/apps/macos/.build/qa
 TEST_DERIVED_DATA := $(QA_DIR)/xctest
@@ -38,7 +38,7 @@ agent-edit agent-guided: build
 	python3 -B apps/macos/Tools/LiveAgent/run.py $(@:agent-%=%)
 
 LIVE_MODEL ?= gemma4:12b
-agent-workflows agent-transports: build
+agent-workflows agent-transports agent-all: build
 	python3 -B apps/macos/Tools/LiveAgent/run.py $(@:agent-%=%) "$(LIVE_MODEL)"
 
 agent-capable: build

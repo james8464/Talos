@@ -1291,8 +1291,18 @@ struct LocalResponseStream {
             }
             guard let name = function["name"] as? String,
                   !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-                  let arguments = function["arguments"] as? [String: Any],
-                  tools == .disabled || tools.accepts(name, arguments: arguments) else { throw invalid }
+                  var arguments = function["arguments"] as? [String: Any] else { throw invalid }
+            // Some local models put the question's JSON in a single extra
+            // "arguments" string. Accept one layer for advertised interactions
+            // only. Never reinterpret an edit or merge conflicting fields.
+            if tools != .disabled, name == "ask_user" || name == "update_plan",
+               arguments.count == 1, let wrapped = arguments["arguments"] as? String {
+                guard wrapped.utf8.count <= 64 * 1024,
+                      let object = try? JSONSerialization.jsonObject(with: Data(wrapped.utf8)) as? [String: Any]
+                else { throw invalid }
+                arguments = object
+            }
+            guard tools == .disabled || tools.accepts(name, arguments: arguments) else { throw invalid }
             try nativeCalls.append(name, arguments: arguments, invalid: invalid)
         }
     }

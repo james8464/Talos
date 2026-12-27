@@ -45,7 +45,7 @@ struct MessageRow: View {
                     .padding(.vertical, 10)
                     .background(Color.primary.opacity(0.055),
                                 in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-                attachments(alignment: .trailing)
+                attachments
             }
         }
     }
@@ -66,7 +66,7 @@ struct MessageRow: View {
                 messageText
                     .help(message.model ?? String(localized: "Assistant"))
             }
-            attachments(alignment: .leading)
+            attachments
             if !message.text.isEmpty && !message.isStreaming {
                 HStack(spacing: 12) {
                     Button(action: copy) {
@@ -102,7 +102,7 @@ struct MessageRow: View {
     }
 
     @ViewBuilder
-    private func attachments(alignment: HorizontalAlignment) -> some View {
+    private var attachments: some View {
         if !message.attachments.isEmpty {
             HStack(spacing: 6) {
                 ForEach(message.attachments, id: \.self) { path in

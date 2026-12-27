@@ -128,10 +128,31 @@ struct AgentSmoke {
             throw Failure("Cannot submit native read")
         }
         try await wait("native tool round trip") { !model.hasActiveRuns }
-        guard model.selected?.messages.last?.text == "native result verified" else {
+        guard model.selected?.messages.last?.text == "native result verified",
+              model.selected?.messages.contains(where: { $0.text.contains("If this satisfies the request") }) == false else {
             throw Failure("Lost the native call or result")
         }
         print("PASS native Ollama read and follow-up tool result")
+        // A read result includes a file attachment and deliberately uses the
+        // local estimate. Use the same text-only turn for all three modes.
+        model.newSession()
+        guard let meterID = model.selectedID,
+              await model.submitWithHooks("counter sample", sessionID: meterID) else {
+            throw Failure("Cannot start text-only counter fixture")
+        }
+        try await wait("counter sample") { !model.hasActiveRuns }
+        model.settings.exactProviderTokenCounting = true
+        for (mode, count) in [(ConversationMode.chat, 500), (.plan, 505), (.agent, 507)] {
+            guard model.setMode(mode) else { throw Failure("Cannot change context mode") }
+            try await wait("provider count for \(mode)") {
+                model.tokenizerLabel == "Ollama prompt_eval" && model.contextUsage.used == count
+            }
+        }
+        model.settings.exactProviderTokenCounting = false
+        model.scheduleProviderContextCount()
+        guard model.tokenizerLabel != "Ollama prompt_eval" else { throw Failure("Stale provider count") }
+        model.settings.exactProviderTokenCounting = true
+        print("PASS native schema counts change across chat, plan and agent")
         model.newSession()
         guard let previewID = model.selectedID,
               await model.submitWithHooks("targeted preview", sessionID: previewID) else {

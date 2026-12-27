@@ -158,6 +158,8 @@ a question and answer, mid-run steering and goal verification. `make agent-trans
 streams the same kind of randomized task through the Chat Completions, Responses
 and Messages interfaces exposed by local Ollama. Both use `LIVE_MODEL` and run
 in isolated temporary homes. They do not authenticate to hosted model services.
+Run `make agent-all LIVE_MODEL=gemma4:12b` to exercise all 12 cases serially.
+The driver pins the compiled app library for the duration of the run.
 
 The live checks depend on model behavior and run separately from `make check`.
 See the [validation report](apps/macos/Validation.md) for observed failures.
@@ -198,9 +200,11 @@ or select **Skip and pause**. The answer goes into the transcript and back to
 the model. Never enter credentials. Answering does not approve another tool.
 
 Ollama models that report tool support and the built-in OpenAI, Anthropic
-and Gemini endpoints can receive native file functions. Other tools and
+and Gemini endpoints can receive native file, question and plan functions.
+Plan updates require the plan tool to be enabled. Talos rejects a malformed
+step list as a whole to preserve the existing plan. Other tools and
 compatible custom endpoints can use fenced JSON. Both formats share the
-same approval and execution checks. During a run, Talos pairs recent file
+same approval and execution checks. During a run, Talos pairs recent native
 calls with their results on supported Ollama, OpenAI Chat and Anthropic
 requests. It falls back to text for older calls, large arguments, limited
 context and unsupported formats, including Anthropic extended thinking.
@@ -299,7 +303,11 @@ prepared worktree branch. Review the diff and run the relevant tests.
 
 Open a folder from the folder menu in the toolbar. The project folder becomes
 the workspace for shell commands, file edits, search, documents, and the file
-browser. Tools are provided by Talos, not by the model.
+browser. In a Git worktree, `list_files`, `search_files` and semantic search
+exclude ignored untracked paths. Ignore rules affect discovery. A direct read
+can still open an ignored file, subject to the workspace permissions. If a
+long UTF-8 line exceeds the output budget, `read_file` returns a continuation
+using `start_line` and a one-based `start_byte` within that line.
 
 One-shot commands, background shells and interactive terminals share the same
 filesystem and network policy. In read-only and workspace-write modes,

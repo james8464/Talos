@@ -867,6 +867,21 @@ final class AppModel: ObservableObject {
         }
     }
 
+    private func nativeTools(for session: Session?, choice: ModelChoice) -> NativeFileTools {
+        guard let session, !session.chatOnly, choice.provider != .openCode else { return .disabled }
+        if choice.provider == .local {
+            let advertised = runs[session.id]?.advertisesLocalTools ??
+                (localMetadata?.choice == choice && localMetadata?.endpoint == settings.localURL &&
+                 localMetadata?.info.capabilities.contains("tools") == true)
+            guard advertised else { return .disabled }
+        } else if providerEndpoint(for: choice) != choice.provider.defaultBaseURL {
+            return .disabled
+        }
+        let files: NativeFileTools = !settings.enableFileEdits ? .disabled
+            : (session.mode == .plan || settings.sandboxMode == .readOnly ? .readOnly : .readWrite)
+        return files.interactive(enablePlan: settings.enablePlan)
+    }
+
     private func currentContextMessages() -> [ChatMessage] {
         guard let session = selected else { return [] }
         let system = ChatMessage(role: .system, text: activeInstructions[session.id] ?? systemPrompt())
@@ -884,6 +899,7 @@ final class AppModel: ObservableObject {
         add(choice.provider.rawValue)
         add(choice.id)
         add(providerEndpoint(for: choice))
+        add(nativeTools(for: selected, choice: choice).cacheKey)
         for message in messages {
             add(message.role.rawValue)
             add(message.contextText)
@@ -947,7 +963,8 @@ final class AppModel: ObservableObject {
                 provider: provider,
                 model: model,
                 baseURL: baseURL,
-                apiKey: apiKey
+                apiKey: apiKey,
+                tools: self.nativeTools(for: self.selected, choice: targetChoice)
             )
             guard current() else { return }
             self.providerContextKey = key
@@ -3276,10 +3293,18 @@ final class AppModel: ObservableObject {
                     if let path = message.attachmentPath, !attachments.contains(path) {
                         attachments.append(path)
                     }
+                    var result = "Tool result (\(message.toolName ?? "tool")): \(message.toolStatus?.rawValue ?? "recorded")\n\(message.text)"
+                    // Small local models sometimes call ask_user to confirm a
+                    // completed task. Keep this hint out of history and file data.
+                    if choice.provider == .local, message.id == history.last?.id,
+                       message.toolStatus == .succeeded, let receipt = receipts[message.id],
+                       receipt.name != "write_file", receipt.name != "apply_patch" {
+                        result += "\n\n[Tool completed. If this satisfies the request, return the final answer as plain text in the requested format. Do not ask for confirmation.]"
+                    }
                     return ChatMessage(
                         id: message.id,
                         role: .tool,
-                        text: "Tool result (\(message.toolName ?? "tool")): \(message.toolStatus?.rawValue ?? "recorded")\n\(message.text)",
+                        text: result,
                         toolName: message.toolName,
                         toolStatus: message.toolStatus,
                         attachmentPath: message.attachmentPath,
@@ -3304,15 +3329,7 @@ final class AppModel: ObservableObject {
             }
         guard var generation = runs[sessionID]?.generation else { throw CancellationError() }
         generation.maxTokens = budget.output
-        if let session = sessions.first(where: { $0.id == sessionID }), !session.chatOnly {
-            let native = choice.provider == .local ? runs[sessionID]?.advertisesLocalTools == true :
-                choice.provider != .openCode && providerEndpoint(for: choice) == choice.provider.defaultBaseURL
-            if native {
-                let files: NativeFileTools = !settings.enableFileEdits ? .disabled
-                    : (session.mode == .plan || settings.sandboxMode == .readOnly ? .readOnly : .readWrite)
-                generation.fileTools = files.interactive(enablePlan: settings.enablePlan)
-            }
-        }
+        generation.fileTools = nativeTools(for: sessions.first { $0.id == sessionID }, choice: choice)
         let turns = try budget.request([system] + normalized,
                                        receipts: generation.fileTools == .disabled ? [:] : receipts)
 

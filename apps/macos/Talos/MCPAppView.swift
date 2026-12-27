@@ -211,7 +211,7 @@ private struct MCPWebView: NSViewRepresentable {
         }
 
         func userContentController(
-            _ userContentController: WKUserContentController,
+            _: WKUserContentController,
             didReceive message: WKScriptMessage
         ) {
             let frameURL = message.frameInfo.request.url?.absoluteString
@@ -248,7 +248,7 @@ private struct MCPWebView: NSViewRepresentable {
         }
 
         func webView(
-            _ webView: WKWebView,
+            _: WKWebView,
             decidePolicyFor navigationAction: WKNavigationAction,
             decisionHandler: @escaping (WKNavigationActionPolicy) -> Void
         ) {
@@ -277,7 +277,7 @@ private struct MCPWebView: NSViewRepresentable {
         }
 
         func webView(
-            _ webView: WKWebView,
+            _: WKWebView,
             decidePolicyFor navigationResponse: WKNavigationResponse,
             decisionHandler: @escaping (WKNavigationResponsePolicy) -> Void
         ) {
@@ -285,10 +285,10 @@ private struct MCPWebView: NSViewRepresentable {
         }
 
         func webView(
-            _ webView: WKWebView,
-            createWebViewWith configuration: WKWebViewConfiguration,
+            _: WKWebView,
+            createWebViewWith _: WKWebViewConfiguration,
             for navigationAction: WKNavigationAction,
-            windowFeatures: WKWindowFeatures
+            windowFeatures _: WKWindowFeatures
         ) -> WKWebView? {
             if let url = navigationAction.request.url {
                 openExternally(url)
@@ -296,34 +296,34 @@ private struct MCPWebView: NSViewRepresentable {
             return nil
         }
 
-        func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
+        func webView(_: WKWebView, didStartProvisionalNavigation _: WKNavigation!) {
             onStateChange(true)
         }
 
-        func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        func webView(_: WKWebView, didFinish _: WKNavigation!) {
             onStateChange(false)
         }
 
         func webView(
-            _ webView: WKWebView,
-            didFail navigation: WKNavigation!,
+            _: WKWebView,
+            didFail _: WKNavigation!,
             withError error: Error
         ) {
             onFailure(error.localizedDescription)
         }
 
         func webView(
-            _ webView: WKWebView,
-            didFailProvisionalNavigation navigation: WKNavigation!,
+            _: WKWebView,
+            didFailProvisionalNavigation _: WKNavigation!,
             withError error: Error
         ) {
             onFailure(error.localizedDescription)
         }
 
         func webView(
-            _ webView: WKWebView,
+            _: WKWebView,
             runJavaScriptAlertPanelWithMessage message: String,
-            initiatedByFrame frame: WKFrameInfo,
+            initiatedByFrame _: WKFrameInfo,
             completionHandler: @escaping () -> Void
         ) {
             let alert = NSAlert()
@@ -335,9 +335,9 @@ private struct MCPWebView: NSViewRepresentable {
         }
 
         func webView(
-            _ webView: WKWebView,
+            _: WKWebView,
             runJavaScriptConfirmPanelWithMessage message: String,
-            initiatedByFrame frame: WKFrameInfo,
+            initiatedByFrame _: WKFrameInfo,
             completionHandler: @escaping (Bool) -> Void
         ) {
             let alert = NSAlert()
@@ -349,10 +349,10 @@ private struct MCPWebView: NSViewRepresentable {
         }
 
         func webView(
-            _ webView: WKWebView,
+            _: WKWebView,
             runJavaScriptTextInputPanelWithPrompt prompt: String,
             defaultText: String?,
-            initiatedByFrame frame: WKFrameInfo,
+            initiatedByFrame _: WKFrameInfo,
             completionHandler: @escaping (String?) -> Void
         ) {
             let alert = NSAlert()
@@ -367,9 +367,9 @@ private struct MCPWebView: NSViewRepresentable {
         }
 
         func webView(
-            _ webView: WKWebView,
-            runOpenPanelWith parameters: WKOpenPanelParameters,
-            initiatedByFrame frame: WKFrameInfo,
+            _: WKWebView,
+            runOpenPanelWith _: WKOpenPanelParameters,
+            initiatedByFrame _: WKFrameInfo,
             completionHandler: @escaping ([URL]?) -> Void
         ) {
             completionHandler(nil)

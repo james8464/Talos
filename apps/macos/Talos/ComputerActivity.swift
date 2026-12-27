@@ -227,7 +227,7 @@ private final class ComputerActivityOverlay: NSView {
         CATransaction.commit()
     }
 
-    required init?(coder: NSCoder) { nil }
+    required init?(coder _: NSCoder) { nil }
     private func updateAppearance() {
         let workspace = NSWorkspace.shared
         let mint = NSColor(srgbRed: 0.64, green: 0.96, blue: 0.81, alpha: 1)

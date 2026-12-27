@@ -132,9 +132,9 @@ final class ProviderTransport: NSObject, URLSessionTaskDelegate {
         return URLSession(configuration: configuration, delegate: ProviderTransport(), delegateQueue: nil)
     }()
 
-    func urlSession(_ session: URLSession, task: URLSessionTask,
-                    willPerformHTTPRedirection response: HTTPURLResponse,
-                    newRequest request: URLRequest,
+    func urlSession(_: URLSession, task _: URLSessionTask,
+                    willPerformHTTPRedirection _: HTTPURLResponse,
+                    newRequest _: URLRequest,
                     completionHandler: @escaping (URLRequest?) -> Void) {
         completionHandler(nil)
     }
@@ -153,7 +153,7 @@ struct ChatTurn {
 }
 
 enum GeminiCountRequest {
-    static func payload(messages: [ChatMessage], model: String) -> [String: Any]? {
+    static func payload(messages: [ChatMessage], model: String, tools: NativeFileTools = .disabled) -> [String: Any]? {
         let system = messages.filter { $0.role == .system && !$0.text.isEmpty }.map(\.text).joined(separator: "\n\n")
         var turns: [(role: String, parts: [[String: String]])] = []
         for message in messages where message.role != .system && !message.text.isEmpty {
@@ -163,14 +163,11 @@ enum GeminiCountRequest {
         }
         guard !turns.isEmpty else { return nil }
         let contents: [[String: Any]] = turns.map { ["role": $0.role, "parts": $0.parts] }
-        guard !system.isEmpty else { return ["contents": contents] }
-        // The native countTokens API accepts either contents or a complete
-        // generateContentRequest. Only the latter supports system instructions.
-        let request: [String: Any] = [
-            "model": "models/" + model,
-            "contents": contents,
-            "systemInstruction": ["parts": [["text": system]]],
-        ]
+        guard !system.isEmpty || tools != .disabled else { return ["contents": contents] }
+        // System instructions and tool schemas both belong inside the request.
+        var request: [String: Any] = ["model": "models/" + model, "contents": contents]
+        if !system.isEmpty { request["systemInstruction"] = ["parts": [["text": system]]] }
+        tools.attachGeminiDeclarations(to: &request)
         return ["generateContentRequest": request]
     }
 }
@@ -209,7 +206,7 @@ struct NativeFileTools: Equatable, Sendable {
         let fields: [String: String]
         let required: [String]
 
-        func schema(_ format: HostedResponseStream.Format) -> [String: Any] {
+        var parameters: [String: Any] {
             let properties: [String: Any] = fields.mapValues { field -> [String: Any] in
                 switch field {
                 case "options":
@@ -224,10 +221,10 @@ struct NativeFileTools: Equatable, Sendable {
                 default: return ["type": field]
                 }
             }
-            let parameters: [String: Any] = [
-                "type": "object", "properties": properties,
-                "required": required, "additionalProperties": false,
-            ]
+            return ["type": "object", "properties": properties, "required": required, "additionalProperties": false]
+        }
+
+        func schema(_ format: HostedResponseStream.Format) -> [String: Any] {
             switch format {
             case .chat:
                 return ["type": "function", "function": [
@@ -271,6 +268,18 @@ struct NativeFileTools: Equatable, Sendable {
                                       fields: ["steps": "steps"], required: ["steps"]))
         }
         return functions
+    }
+
+    var cacheKey: String {
+        [reads, writes, asks, plans].map { $0 ? "1" : "0" }.joined()
+    }
+
+    func attachGeminiDeclarations(to request: inout [String: Any]) {
+        guard self != .disabled else { return }
+        let declarations = functions.map { function -> [String: Any] in
+            ["name": function.name, "description": function.description, "parametersJsonSchema": function.parameters]
+        }
+        request["tools"] = [["functionDeclarations": declarations]]
     }
 
     func attach(to payload: inout [String: Any], format: HostedResponseStream.Format) {

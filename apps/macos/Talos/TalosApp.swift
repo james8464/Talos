@@ -60,7 +60,7 @@ struct NewWindowCommands: Commands {
 final class TalosAppDelegate: NSObject, NSApplicationDelegate {
     weak var mcp: MCPManager?
 
-    func applicationDidFinishLaunching(_ notification: Notification) {
+    func applicationDidFinishLaunching(_: Notification) {
         if let icon = Brand.bundledIcon { NSApp.applicationIconImage = icon }
     }
 

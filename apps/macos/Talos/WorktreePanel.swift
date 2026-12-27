@@ -12,10 +12,6 @@ struct WorktreePanel: View {
     @State private var pendingRemoval: GitWorktreeInfo?
     @State private var forceRemoval = false
 
-    private var others: [GitWorktreeInfo] {
-        model.worktrees.filter { !$0.isCurrent }
-    }
-
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             HStack {

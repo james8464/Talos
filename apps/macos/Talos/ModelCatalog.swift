@@ -8,7 +8,7 @@ enum ModelCatalog {
     ) -> ModelCapabilities {
         switch choice.provider {
         case .local:
-            return local(choice: choice, info: ollama)
+            return local(info: ollama)
         case .openCode:
             let options = (openCode?.reasoningEfforts ?? []).map { effort in
                 ReasoningOption(
@@ -46,7 +46,7 @@ enum ModelCatalog {
         }
     }
 
-    private static func local(choice: ModelChoice, info: OllamaModelInfo?) -> ModelCapabilities {
+    private static func local(info: OllamaModelInfo?) -> ModelCapabilities {
         guard let info else {
             return ModelCapabilities(
                 reasoningOptions: [],

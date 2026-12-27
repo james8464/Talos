@@ -4,6 +4,66 @@ This report separates exercised behavior from capability claims. Talos has not
 been certified equivalent to Codex, tested for uninterrupted multi-day model
 execution, or shown to control arbitrary applications perfectly.
 
+## 27 December 2026 — follow-up review
+
+### Checks and boundaries
+
+The integrated suite passed 247 XCTest cases without skips, eight
+localization tests and 64 plural format checks. Semantic search returned an
+accepted top result for all 15 held-out queries, with the designated primary
+file first for 12. The authored set scored 20 of 20 at rank one.
+The universal local Release build includes arm64 and x86_64. Its ad hoc
+signature passed `codesign --verify --deep --strict`. This check excludes
+notarization and execution on a physical Intel Mac.
+
+The macOS checks exercise provider streams, file operations, search, review,
+steering, project instructions, imported skills, plan changes, approvals and
+interruption recovery. The app uses a single selected workspace. Project
+Markdown imports support a limited set of fields. Shell effects and external
+systems are outside native file undo.
+
+The targeted SwiftFormat scan checks duplicate imports, unused arguments
+and unused private declarations across all 109 Swift files. The five
+comparison tests, browser extension syntax checks and host installer shell
+syntax check also run locally.
+
+The integration driver verifies that a correction can suppress an earlier
+pending write in the same run. It checks a three-turn restore, mismatched
+confirmation, native question replay, tool-aware token counts across
+Chat, Plan and Agent modes, and disabled skills. The separate
+stress run uses a loopback fixture for 200 overlapping and queued turns.
+The isolated accessibility run examines eight French UI surfaces.
+
+Real-model trials run in disposable homes with randomized values and no
+hosted credentials. The Swift edit checks require an approved change, a
+subsequent read, type checking of the validated fixture and restoration of
+the original file. The three protocol cases use local Ollama compatibility
+endpoints. They do not validate a hosted provider's authentication, billing,
+rate limits or model quality.
+
+### Live local models
+
+Use `make agent-all LIVE_MODEL=gemma4:12b` or substitute another installed
+model. The 12 cases cover exact file retrieval, two Swift edits, three
+streaming interfaces, staged review, a pending plan step, a manual skill,
+a clarification, mid-run steering and a verified goal. Acceptance requires
+the requested result and the expected recorded actions.
+
+- `gemma4:12b` passed all 12 cases in one run.
+- `qwen3.5:4b-q4_K_M` passed all 12 on the repeat run. Earlier trials asked
+  unnecessary follow-up questions after a successful action or wrapped
+  question arguments in an extra JSON string. Talos now checks a single
+  bounded wrapper for questions and plans and gives local models a completion
+  reminder. The test still rejects unexpected questions and extra answer text.
+- `qwen3.5:2b-q4_K_M` passed 8 of 12. The basic file read, skill and
+  clarification cases recorded successful tools but missed the exact
+  six-digit final answer. The goal paused without a verified conclusion.
+  Both Swift corrections passed, including read-back, type checking and undo.
+  The three streams, staged review, plan and steering also passed.
+
+These are individual runs on randomized fixtures. They do not measure the
+likelihood of success on arbitrary repositories.
+
 ## 27 December 2026 — agent workflows and regression checks
 
 The review covered the macOS client, tool parser, provider adapters,

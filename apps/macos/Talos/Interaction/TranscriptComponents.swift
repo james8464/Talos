@@ -6,12 +6,12 @@ import SwiftUI
 struct TranscriptScrollObserver: NSViewRepresentable {
     var onScroll: (Bool) -> Void
 
-    func makeNSView(context: Context) -> ObserverView {
+    func makeNSView(context _: Context) -> ObserverView {
         let view = ObserverView()
         view.onScroll = onScroll
         return view
     }
-    func updateNSView(_ nsView: ObserverView, context: Context) {
+    func updateNSView(_ nsView: ObserverView, context _: Context) {
         nsView.onScroll = onScroll
     }
 

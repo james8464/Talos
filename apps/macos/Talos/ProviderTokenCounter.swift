@@ -26,6 +26,7 @@ enum ProviderTokenCounter {
         model: String,
         baseURL: String,
         apiKey: String,
+        tools: NativeFileTools = .disabled,
         isOpenCode: Bool = false,
         openCodeSession: String? = nil
     ) async -> ProviderTokenCount? {
@@ -39,6 +40,7 @@ enum ProviderTokenCounter {
         case .anthropic:
             return await anthropicCount(
                 messages: messages,
+                tools: tools,
                 model: model,
                 baseURL: baseURL,
                 apiKey: apiKey,
@@ -48,17 +50,19 @@ enum ProviderTokenCounter {
         case .gemini:
             return await geminiCount(
                 messages: messages,
+                tools: tools,
                 model: model,
                 baseURL: baseURL,
                 apiKey: apiKey
             )
         case .ollama:
-            return await ollamaCount(messages: messages, model: model, baseURL: baseURL)
+            return await ollamaCount(messages: messages, tools: tools, model: model, baseURL: baseURL)
         }
     }
 
     private static func anthropicCount(
         messages: [ChatMessage],
+        tools: NativeFileTools,
         model: String,
         baseURL: String,
         apiKey: String,
@@ -78,6 +82,7 @@ enum ProviderTokenCounter {
             "messages": client.payloadMessages(turns, allowImages: false),
         ]
         if !system.isEmpty { payload["system"] = system }
+        tools.attach(to: &payload, format: .anthropic)
 
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
@@ -106,6 +111,7 @@ enum ProviderTokenCounter {
 
     private static func geminiCount(
         messages: [ChatMessage],
+        tools: NativeFileTools,
         model: String,
         baseURL: String,
         apiKey: String
@@ -120,7 +126,7 @@ enum ProviderTokenCounter {
         guard !cleanModel.isEmpty,
               cleanModel.rangeOfCharacter(from: CharacterSet(charactersIn: "/\\?#%")) == nil,
               let url = URL(string: root + "/models/" + cleanModel + ":countTokens"),
-              let payload = GeminiCountRequest.payload(messages: messages, model: cleanModel)
+              let payload = GeminiCountRequest.payload(messages: messages, model: cleanModel, tools: tools)
         else { return nil }
 
         var request = URLRequest(url: url)
@@ -143,6 +149,7 @@ enum ProviderTokenCounter {
 
     private static func ollamaCount(
         messages: [ChatMessage],
+        tools: NativeFileTools,
         model: String,
         baseURL: String
     ) async -> ProviderTokenCount? {
@@ -154,12 +161,13 @@ enum ProviderTokenCounter {
                 "content": message.text,
             ]
         }
-        let payload: [String: Any] = [
+        var payload: [String: Any] = [
             "model": model,
             "stream": false,
             "messages": payloadMessages,
             "options": ["num_predict": 1],
         ]
+        tools.attach(to: &payload, format: .chat)
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
         request.timeoutInterval = 120

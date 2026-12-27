@@ -350,7 +350,7 @@ struct GitHubService: Sendable {
 }
 
 private final class GitHubRedirectGuard: NSObject, URLSessionTaskDelegate {
-    func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
+    func urlSession(_: URLSession, task: URLSessionTask, willPerformHTTPRedirection _: HTTPURLResponse,
                     newRequest request: URLRequest, completionHandler: @escaping @Sendable (URLRequest?) -> Void) {
         guard let origin = task.originalRequest?.url, let target = request.url,
               target.scheme?.lowercased() == "https", origin.host?.lowercased() == target.host?.lowercased(),

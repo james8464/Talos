@@ -205,6 +205,24 @@ final class ProviderIntegrationTests: XCTestCase {
         XCTAssertThrowsError(try budget.request([answer, answer]))
     }
 
+    func testOllamaWrappedQuestionIsBoundedAndCannotReinterpretAWritingTool() throws {
+        func parse(_ name: String, _ fields: [String: String]) throws -> [ToolCall] {
+            var stream = LocalResponseStream(tools: .readWrite.interactive(enablePlan: true))
+            let function: [String: Any] = ["name": name, "arguments": fields]
+            let event: [String: Any] = ["message": ["tool_calls": [["function": function]]], "done": true]
+            let data = try JSONSerialization.data(withJSONObject: event)
+            return ToolParser.extractAll(from: try stream.receive(data)).calls
+        }
+        let question = #"{"question":"Which?","options":["One","Two"]}"#
+        let calls = try parse("ask_user", ["arguments": question])
+        XCTAssertEqual(calls.first?.string("question"), "Which?")
+        XCTAssertEqual(calls.first?.array("options")?.count, 2)
+        XCTAssertThrowsError(try parse("ask_user", ["arguments": question, "question": "Conflict"]))
+        XCTAssertThrowsError(try parse("ask_user", ["arguments": #"{"question":1}"#]))
+        XCTAssertThrowsError(try parse("ask_user", ["arguments": String(repeating: " ", count: 65_537) + question]))
+        XCTAssertThrowsError(try parse("write_file", ["arguments": #"{"path":"a","content":"b"}"#]))
+    }
+
     func testInteractiveSchemasAndOllamaPlanRoundTrip() throws {
         let plan = NativeFileTools.readOnly.interactive(enablePlan: true)
         let questions = NativeFileTools.disabled.interactive(enablePlan: false)
@@ -504,6 +522,16 @@ final class ProviderIntegrationTests: XCTestCase {
         XCTAssertNil(GeminiCountRequest.payload(messages: [system], model: "fixture"))
         let plain = try XCTUnwrap(GeminiCountRequest.payload(messages: turns, model: "fixture"))
         XCTAssertEqual(Set(plain.keys), ["contents"])
+        let configured = NativeFileTools.readOnly.interactive(enablePlan: true)
+        XCTAssertNotEqual(configured.cacheKey, NativeFileTools.readOnly.cacheKey)
+        let counted = try XCTUnwrap(GeminiCountRequest.payload(messages: turns, model: "fixture", tools: configured))
+        let countedRequest = try XCTUnwrap(counted["generateContentRequest"] as? [String: Any])
+        let schemas = try XCTUnwrap(countedRequest["tools"] as? [[String: Any]])
+        let declarations = try XCTUnwrap(schemas.first?["functionDeclarations"] as? [[String: Any]])
+        XCTAssertEqual(declarations.compactMap { $0["name"] as? String },
+                       ["read_file", "list_files", "search_files", "ask_user", "update_plan"])
+        XCTAssertTrue(declarations.allSatisfy { $0["parametersJsonSchema"] is [String: Any] })
+        XCTAssertNil(countedRequest["systemInstruction"])
         let body = try XCTUnwrap(GeminiCountRequest.payload(messages: [system] + turns, model: "fixture"))
         XCTAssertEqual(Set(body.keys), ["generateContentRequest"])
         let request = try XCTUnwrap(body["generateContentRequest"] as? [String: Any])

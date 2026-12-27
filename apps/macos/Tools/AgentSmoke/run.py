@@ -38,11 +38,17 @@ class Fixture(BaseHTTPRequestHandler):
         if self.path != "/api/chat":
             return self.send_error(404)
         if request.get("stream") is False and request.get("options", {}).get("num_predict") == 1:
-            return self.respond({"message": {"content": ""}, "done": True, "prompt_eval_count": 500})
+            names = {item["function"]["name"] for item in request.get("tools", [])}
+            count = 507 if "write_file" in names else (505 if "read_file" in names else 500)
+            if names:
+                assert "ask_user" in names
+            return self.respond({"message": {"content": ""}, "done": True, "prompt_eval_count": count})
         messages = request["messages"]
         contents = [message["content"] for message in messages]
         assert "fixture-guide" in contents[0]
         last = contents[-1]
+        if last == "counter sample":
+            return self.respond({"message": {"content": "text only"}, "done": True})
         if contents[1].startswith("Use the Manual Check skill"):
             instructions = contents[0]
             assert instructions.index("personal-marker") < instructions.index("fixture-guide")
@@ -83,7 +89,7 @@ class Fixture(BaseHTTPRequestHandler):
             assert messages[-2]["tool_calls"][0]["function"] == {
                 "name": "read_file", "arguments": {"path": "source.swift"}}
             assert messages[-1]["role"] == "tool" and messages[-1]["tool_name"] == "read_file"
-            assert "let smokeValue = 42" in last
+            assert "let smokeValue = 42" in last and "If this satisfies the request" in last
             return self.respond({"message": {"content": "native result verified"}, "done": True})
         if contents[1] in ("plan check", "skip question", "stop question"):
             names = {item["function"]["name"] for item in request["tools"]}
