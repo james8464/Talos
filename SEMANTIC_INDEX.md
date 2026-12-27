@@ -23,12 +23,13 @@ performance, fallback behavior, and limitations.
    characters of the chunk, so filenames can contribute to relevance. A
    stemmed lexical token set is stored alongside the vector.
 5. **Caching.** Vectors live in an actor-isolated, in-memory index keyed by the
-   resolved workspace path. They are also persisted per file in a binary plist
+   resolved workspace path. Talos also stores them per file in a binary plist
    at `~/Library/Application Support/Talos/semantic-index/<sha256>.plist`, where
    the hash is derived from the workspace path. File size and modification time
-   validate each entry on the next launch. Only files with chunks are cached.
-6. **Query.** The query is embedded with the same model, then every chunk is
-   scored:
+   validate each entry on the next launch. Empty and binary files can have
+   zero-chunk entries so they do not force repeated indexing.
+6. **Query.** Talos embeds the query with the same model and ranks each
+   matching chunk using the following signals.
 
    ```text
    lexical = 0.75 × token coverage + 0.25 × IDF-weighted coverage
@@ -37,23 +38,34 @@ performance, fallback behavior, and limitations.
            + 0.08 × file-level IDF coverage
            + 0.05 × path coverage
            + 0.12 × basename coverage
-           + 0.10 × declaration-name coverage
-   score   = base × 0.80 for markdown/text docs
+           + 0.10 × declaration score
+           + explicit component bonus
+   score   = base × source weight
    ```
 
    Lexical overlap uses lowercased, camel-case-split, stopped, stemmed tokens
    with prefix matching. IDF is computed per file, so rare identifiers such as
    `Ed25519` or `ensureWriteAllowed` outweigh words that appear everywhere.
    File-level coverage rewards a file whose terms are spread across several
-   chunks. Declaration coverage extracts `func`, `struct`, `class`, `enum`,
-   `actor`, `protocol`, `extension`, and `init` names. The document penalty
-   keeps READMEs and audits from outranking implementation files, and the
-   basename term rewards component names such as `Keychain` or
-   `SessionPersistence`.
+   chunks. Short plurals and verb forms such as `logs` and `adds` also
+   contribute the three-letter stems `log` and `add`.
 
-   Results are collapsed to one entry per file, using that file’s best-scoring
-   chunk, so the top N are N distinct files rather than N overlapping windows
-   of the same file. The tool returns paths, line ranges, scores, and text.
+   The index extracts declaration names once per chunk. For each name it
+   counts exact matches against normalized query terms and keeps the best
+   fraction `f`. A single match scores `f`. Two or more matches score
+   `f + f²`. For example, a search for “dispatch events” gives more weight
+   to `dispatchEvent` than to a chunk containing separate declarations for
+   `dispatchMessage` and `EventObserver`. The same extraction runs when
+   loading cached chunks. It does not require re-embedding the file.
+
+   An explicit component reference such as “in Keychain” adds 0.30 for the
+   matching filename. A standalone matching basename of at least five
+   characters adds 0.10 instead. Markdown and text files receive weight 0.80.
+   Test files receive weight 0.65 unless the query asks about tests.
+   Other source files receive weight 1.
+
+   Talos keeps each file’s best-scoring chunk. The tool returns distinct
+   paths, line ranges, scores, and text.
 7. **Invalidation.** Each search/status call re-enumerates candidates and
    compares file count, sizes, and modification times. Unchanged files are
    loaded from the disk cache and only changed/new files are re-embedded. The
@@ -79,8 +91,8 @@ performance, fallback behavior, and limitations.
 
 ## Performance
 
-Measured with an optimized standalone build of `SemanticIndex.swift` on this
-Mac (`/usr/bin/time -l`):
+Historical measurements used an optimized standalone build of
+`SemanticIndex.swift` on this Mac (`/usr/bin/time -l`).
 
 | Workspace / state | Files | Chunks | Startup | Warm query | Cached files | Peak RSS |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -106,10 +118,10 @@ Mac (`/usr/bin/time -l`):
 
 `make semantic-eval` runs a fixed 20-query regression set over the Talos
 workspace (`apps/macos/Tools/SemanticEval`). `make semantic-heldout` runs 15
-queries written afterwards, without using them to choose weights. The fixture
-directory is skipped by the index so it cannot rank itself.
+queries written afterwards. Both sets now serve as regression tests. The
+fixture directory is skipped by the index so it cannot rank itself.
 
-Current results on the 97-file / 1,006-chunk Talos workspace:
+The December 2026 run on the Talos workspace produced these results.
 
 ```text
 authored 20-query set     TOP1 20/20 · TOP3 20/20 · MRR 1.000
@@ -160,9 +172,8 @@ specific file separately.
   updates only.
 - The cache is local per workspace, not shared across workspaces, and grows
   with the indexed text. It is not compressed.
-- Stale detection compares file count/size/mtime. A same-size edit within the
-  timestamp tolerance (0.5 s) may not reuse or rebuild the expected entry until
-  a later change.
+- Stale detection compares file count, size and modification time. A
+  same-size edit that preserves the original timestamp can go undetected.
 - Cache format changes require a version bump; older caches are discarded.
 - Scores are relative ranking values, not calibrated confidence. A “no match”
   threshold is not applied; the top hits are always returned.

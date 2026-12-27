@@ -11,7 +11,7 @@ struct SemanticChunk: Sendable {
     let tokens: Set<String>
     let pathTokens: Set<String>
     let basenameTokens: Set<String>
-    let declarationTokens: Set<String>
+    let declarations: [Set<String>]
 }
 
 struct SemanticHit: Sendable {
@@ -243,7 +243,7 @@ actor SemanticIndex {
             let cosine = Self.cosine(queryFloats, chunk.vector)
             let coverageSignals = coverage(chunk.tokens)
             let lexical = (1 - idfBlend) * coverageSignals.fraction + idfBlend * coverageSignals.weighted
-            let declarationBoost = coverage(chunk.declarationTokens).fraction
+            let declarationBoost = Self.declarationScore(chunk.declarations, query: queryTokens)
             let score = (
                 Self.cosineWeight * cosine
                 + Self.lexicalWeight * lexical
@@ -340,7 +340,7 @@ actor SemanticIndex {
                         tokens: Self.tokens(relative + "\n" + chunk.text),
                         pathTokens: pathTokens,
                         basenameTokens: basenameTokens,
-                        declarationTokens: Self.declarationTokens(chunk.text)
+                        declarations: Self.declarations(chunk.text)
                     )
                 }
                 chunks.append(contentsOf: loaded)
@@ -507,7 +507,7 @@ actor SemanticIndex {
                         tokens: Self.tokens(path + "\n" + meaningful),
                         pathTokens: pathTokens,
                         basenameTokens: basenameTokens,
-                        declarationTokens: Self.declarationTokens(meaningful)
+                        declarations: Self.declarations(meaningful)
                     ))
                 }
             }
@@ -590,17 +590,33 @@ actor SemanticIndex {
         "not", "all", "out", "one", "two", "more", "most", "other", "also",
     ]
 
-    static func declarationTokens(_ text: String) -> Set<String> {
-        var output = Set<String>()
-        let pattern = #"^\s*(?:@\w+(?:\([^)]*\))?\s+)*(?:(?:public|private|internal|fileprivate|open|static|final|override|mutating|nonisolated|convenience|required)\s+)*(?:func|struct|class|enum|actor|protocol|extension|init)\s+([A-Za-z_][A-Za-z0-9_]*)"#
-        guard let regex = try? NSRegularExpression(pattern: pattern) else { return output }
-        for line in text.components(separatedBy: "\n") {
-            let range = NSRange(line.startIndex..<line.endIndex, in: line)
-            guard let match = regex.firstMatch(in: line, range: range),
-                  let nameRange = Range(match.range(at: 1), in: line) else { continue }
-            output.formUnion(tokens(String(line[nameRange])))
+    private static let declarationPattern = try? NSRegularExpression(
+        pattern: #"^\s*(?:@\w+(?:\([^)]*\))?\s+)*(?:(?:public|private|internal|fileprivate|open|static|final|override|mutating|nonisolated|convenience|required)\s+)*(?:func|struct|class|enum|actor|protocol|extension|init)\s+([A-Za-z_][A-Za-z0-9_]*)"#,
+        options: [.anchorsMatchLines]
+    )
+
+    static func declarations(_ text: String) -> [Set<String>] {
+        guard let regex = declarationPattern else { return [] }
+        let range = NSRange(text.startIndex..<text.endIndex, in: text)
+        return regex.matches(in: text, range: range).compactMap { match in
+            guard let name = Range(match.range(at: 1), in: text) else { return nil }
+            return tokens(String(text[name]))
         }
-        return output
+    }
+
+    /// A single symbol with several matching words is stronger evidence
+    /// than unrelated declarations sharing a source window.
+    static func declarationScore(_ declarations: [Set<String>], query: Set<String>) -> Double {
+        guard !query.isEmpty else { return 0 }
+        var strongest = 0
+        for name in declarations {
+            var matches = 0
+            for token in query where name.contains(token) { matches += 1 }
+            strongest = max(strongest, matches)
+            if strongest == query.count { break }
+        }
+        let fraction = Double(strongest) / Double(query.count)
+        return strongest >= 2 ? fraction + fraction * fraction : fraction
     }
 
     static func stem(_ token: String) -> String {
@@ -652,6 +668,12 @@ actor SemanticIndex {
         func add(_ raw: String) {
             let lowered = raw.lowercased()
             guard lowered.count >= 3, !stopWords.contains(lowered) else { return }
+            // Preserve short identifiers while matching plurals and third-person
+            // verbs whose three-letter stems fall below the general stemmer limit.
+            if lowered.count == 4, lowered.hasSuffix("s"), !lowered.hasSuffix("ss") {
+                let singular = String(lowered.dropLast())
+                if !stopWords.contains(singular) { output.insert(singular) }
+            }
             let stemmed = stem(lowered)
             if stemmed.count >= 3, !stopWords.contains(stemmed) {
                 output.insert(stemmed)

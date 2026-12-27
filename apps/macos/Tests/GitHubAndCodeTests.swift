@@ -215,6 +215,30 @@ final class GitHubAndCodeTests: XCTestCase {
         XCTAssertTrue(SemanticIndex.explicitComponentNames(in: "browser debugging over a local socket").isEmpty)
     }
 
+    func testSemanticRankingRewardsTermsOnOneSymbolWithoutCombiningUnrelatedNames() {
+        let query = SemanticIndex.tokens("dispatch events")
+        let implementation = SemanticIndex.declarations("""
+        // UI callback
+        @MainActor private static func dispatchEvent(_ event: Event) {}
+        """)
+        let unrelated = SemanticIndex.declarations("""
+        func dispatchMessage() {}
+        struct EventObserver {}
+        """)
+        XCTAssertEqual(implementation.count, 1)
+        XCTAssertEqual(unrelated.count, 2)
+        XCTAssertGreaterThan(SemanticIndex.declarationScore(implementation, query: query),
+                             SemanticIndex.declarationScore(unrelated, query: query))
+        XCTAssertEqual(SemanticIndex.declarationScore([], query: query), 0)
+        XCTAssertEqual(SemanticIndex.declarationScore(implementation, query: []), 0)
+    }
+
+    func testSemanticIndexFindsThreeLetterWordsInTheirPluralForms() {
+        XCTAssertTrue(SemanticIndex.tokens("adds").contains("add"))
+        XCTAssertTrue(SemanticIndex.tokens("log").isSubset(of: SemanticIndex.tokens("logs")))
+        XCTAssertFalse(SemanticIndex.tokens("pass").contains("pas"))
+    }
+
     func testSemanticIndexDoesNotRebuildForUnindexableFiles() async throws {
         let fixture = try TestWorkspace()
         defer { fixture.remove() }
