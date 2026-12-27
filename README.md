@@ -6,9 +6,13 @@ Talos is a Mac client for Ollama, OpenAI, Anthropic, Gemini and OpenCode Go. Eac
 
 ## Compare two models
 
-Download the [comparison worksheet](comparison.html) and open it locally. It includes a financial question, the arithmetic behind the answer and two sample responses. You can score the samples offline without an API key.
+[Download the comparison worksheet](https://github.com/james8464/Talos/raw/refs/heads/main/comparison.html) and open it on your Mac. Try **Revenue growth**, **Debugging Python** or **Project planning**. Each question has two sample replies, a worked answer and three checks. No key or installation needed.
 
-To run your own comparison, start one task with Ollama and a second with a hosted model. Give both the same question with tools off. Copy each response and model label into the worksheet, then score the arithmetic separately from the explanation. Hosted requests go to your provider and may incur charges.
+1. Start with **Try sample answers**. For your own comparison, paste the same prompt into two fresh Talos tasks with tools off. Copy each reply and its model label into the worksheet. Hosted requests go to your provider and may cost money.
+2. Choose **Hide labels and shuffle**. Mark each check before revealing which model wrote which answer. In the growth example, a model can get the percentage right and still miss why the original figure was wrong.
+3. **Save results** downloads a JSON file for that question. It includes the model labels and scores. Replies and notes are optional. Changing questions keeps your progress until you reload.
+
+The [worksheet](comparison.html) runs offline. To check its scoring and export behaviour, run `node --test tools/comparison.test.mjs`. One question tells you how two answers held up on that task. Try more than one before choosing a model.
 
 <details>
 <summary>Full list of models, tools and integrations</summary>
