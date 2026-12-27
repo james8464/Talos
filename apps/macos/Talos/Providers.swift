@@ -137,6 +137,7 @@ struct ChatTurn {
     let text: String
     var attachments: [String] = []
     var mediaFingerprints: [String: Data]? = nil
+    var fileReceipt: NativeFileReceipt? = nil
 
     static func instructions(_ messages: [ChatTurn]) -> String {
         messages.filter { $0.role == .system && !$0.text.isEmpty }.map(\.text).joined(separator: "\n\n")
@@ -274,7 +275,8 @@ struct OpenAICompatibleClient {
                     var payload: [String: Any] = [
                         "model": model,
                         "stream": true,
-                        "messages": payloadMessages(messages, allowImages: settings.allowImages),
+                        "messages": chatMessages(messages, allowImages: settings.allowImages,
+                                                 tools: usesCompletionTokens && !isOpenCode ? settings.fileTools : .disabled),
                     ]
                     let reasoningModel = supportsReasoning(model)
                     let tokenKey = usesCompletionTokens && reasoningModel ? "max_completion_tokens" : "max_tokens"
@@ -321,7 +323,11 @@ struct OpenAICompatibleClient {
     }
 
     func payloadMessages(_ messages: [ChatTurn], allowImages: Bool) -> [[String: Any]] {
-        messages.map { message in
+        chatMessages(messages, allowImages: allowImages, tools: .disabled)
+    }
+
+    private func chatMessages(_ messages: [ChatTurn], allowImages: Bool, tools: NativeFileTools) -> [[String: Any]] {
+        messages.flatMap { message -> [[String: Any]] in
             let role = message.role.chatRole
             if allowImages, sendsImages,
                message.role == .user || message.role == .tool,
@@ -337,10 +343,21 @@ struct OpenAICompatibleClient {
                             "image_url": ["url": "data:\(image.mediaType);base64,\(image.base64)"],
                         ])
                     }
-                    return ["role": role, "content": parts]
+                    return [["role": role, "content": parts]]
                 }
             }
-            return ["role": role, "content": message.text]
+            if message.role == .tool, tools != .disabled, let receipt = message.fileReceipt,
+               tools.accepts(receipt.name, arguments: receipt.arguments) {
+                let call: [String: Any] = [
+                    "type": "function", "id": receipt.id,
+                    "function": ["name": receipt.name, "arguments": receipt.argumentsJSON],
+                ]
+                return [
+                    ["role": "assistant", "tool_calls": [call]],
+                    ["role": "tool", "tool_call_id": receipt.id, "content": message.text],
+                ]
+            }
+            return [["role": role, "content": message.text]]
         }
     }
 
@@ -498,13 +515,10 @@ struct AnthropicClient {
                     }
 
                     let system = ChatTurn.instructions(messages)
-                    let turns = payloadMessages(messages, allowImages: settings.allowImages)
-
                     var payload: [String: Any] = [
                         "model": model,
                         "max_tokens": settings.maxTokens,
                         "stream": true,
-                        "messages": turns,
                     ]
                     if !system.isEmpty {
                         payload["system"] = system
@@ -521,6 +535,10 @@ struct AnthropicClient {
                     } else {
                         payload["temperature"] = settings.temperature
                     }
+                    // Extended thinking needs the original signed thinking blocks.
+                    // Keep textual feedback if the call cannot be replayed faithfully.
+                    let tools: NativeFileTools = isOpenCode || payload["thinking"] != nil ? .disabled : settings.fileTools
+                    payload["messages"] = anthropicMessages(messages, allowImages: settings.allowImages, tools: tools)
                     settings.fileTools.attach(to: &payload, format: .anthropic)
                     request.httpBody = try JSONSerialization.data(withJSONObject: payload)
 
@@ -542,7 +560,11 @@ struct AnthropicClient {
     }
 
     func payloadMessages(_ messages: [ChatTurn], allowImages: Bool) -> [[String: Any]] {
-        messages.filter { $0.role != .system }.map { message in
+        anthropicMessages(messages, allowImages: allowImages, tools: .disabled)
+    }
+
+    private func anthropicMessages(_ messages: [ChatTurn], allowImages: Bool, tools: NativeFileTools) -> [[String: Any]] {
+        messages.filter { $0.role != .system }.flatMap { message -> [[String: Any]] in
             let role = message.role == .assistant ? "assistant" : "user"
             if allowImages, sendsImages, message.role != .assistant, !message.attachments.isEmpty {
                 let images = ImageLoader.load(paths: message.attachments, fingerprints: message.mediaFingerprints)
@@ -560,10 +582,22 @@ struct AnthropicClient {
                             ],
                         ])
                     }
-                    return ["role": role, "content": blocks]
+                    return [["role": role, "content": blocks]]
                 }
             }
-            return ["role": role, "content": message.text]
+            if message.role == .tool, tools != .disabled, let receipt = message.fileReceipt {
+                let arguments = receipt.arguments
+                if tools.accepts(receipt.name, arguments: arguments) {
+                    let call: [String: Any] = [
+                        "type": "tool_use", "id": receipt.id, "name": receipt.name, "input": arguments,
+                    ]
+                    let result: [String: Any] = [
+                        "type": "tool_result", "tool_use_id": receipt.id, "content": message.text, "is_error": receipt.failed,
+                    ]
+                    return [["role": "assistant", "content": [call]], ["role": "user", "content": [result]]]
+                }
+            }
+            return [["role": role, "content": message.text]]
         }
     }
 

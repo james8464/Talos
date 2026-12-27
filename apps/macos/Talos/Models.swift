@@ -70,6 +70,33 @@ struct PlanStep: Identifiable, Codable, Equatable {
     }
 }
 
+/// Ephemeral call metadata for a provider follow-up. Never store a second
+/// copy of proposed file contents in the session or replay it across runs.
+struct NativeFileReceipt: Equatable, Sendable {
+    let id: String
+    let name: String
+    let argumentsJSON: String
+    let failed: Bool
+    let cost: Int
+
+    var arguments: [String: Any] {
+        (try? JSONSerialization.jsonObject(with: Data(argumentsJSON.utf8)) as? [String: Any]) ?? [:]
+    }
+
+    init?(id: UUID, call: ToolCall, failed: Bool) {
+        guard ["read_file", "list_files", "search_files", "write_file", "apply_patch"].contains(call.name),
+              let data = try? JSONSerialization.data(withJSONObject: call.arguments.mapValues(\.anyValue),
+                                                      options: [.sortedKeys, .withoutEscapingSlashes]),
+              data.count <= 64 * 1024 else { return nil }
+        self.id = "call_" + id.uuidString.replacingOccurrences(of: "-", with: "")
+        name = call.name
+        argumentsJSON = String(decoding: data, as: UTF8.self)
+        self.failed = failed
+        cost = 32 + (data.count + 2) / 3
+        guard NativeFileTools.readWrite.accepts(name, arguments: arguments) else { return nil }
+    }
+}
+
 struct ChatMessage: Identifiable, Codable, Equatable {
     var id = UUID()
     let role: Role
@@ -87,6 +114,8 @@ struct ChatMessage: Identifiable, Codable, Equatable {
     var parentID: UUID? = nil
     var revisionOf: UUID? = nil
     var retryOf: UUID? = nil
+    // Only populated on the outgoing copy, excluded from CodingKeys.
+    var fileReceipt: NativeFileReceipt?
 
     private enum CodingKeys: String, CodingKey {
         case id, role, text, isStreaming, model, toolName, toolActivity, toolStatus
@@ -331,7 +360,7 @@ struct ConversationBudget {
 
     /// Keep exact instructions. Only shorten results in the outgoing request,
     /// retaining both the beginning and final diagnostics of large outputs.
-    func request(_ messages: [ChatMessage]) throws -> [ChatMessage] {
+    func request(_ messages: [ChatMessage], receipts: [UUID: NativeFileReceipt] = [:]) throws -> [ChatMessage] {
         var remaining = input - 4 * messages.count
         var results = 0
         for message in messages {
@@ -351,6 +380,15 @@ struct ConversationBudget {
             }
             remaining -= TokenEstimator.estimate(turns[i].text)
             results -= 1
+        }
+        // Keep the textual results even when prior calls no longer fit.
+        if !receipts.isEmpty {
+            for i in turns.indices.reversed() where turns[i].role == .tool {
+                guard let receipt = receipts[turns[i].id], receipt.name == turns[i].toolName,
+                      receipt.cost <= remaining else { continue }
+                turns[i].fileReceipt = receipt
+                remaining -= receipt.cost
+            }
         }
         return turns
     }
@@ -598,7 +636,7 @@ enum TokenEstimator {
 
     static func estimate(_ messages: [ChatMessage]) -> Int {
         messages.reduce(0) { total, message in
-            total + estimate(message.contextText) + 4
+            total + estimate(message.contextText) + 4 + (message.fileReceipt?.cost ?? 0)
         }
     }
 
@@ -851,9 +889,14 @@ private struct HostedCalls {
         }
     }
 
-    mutating func close(_ index: Int?) throws {
+    mutating func close(_ index: Int?, allowEmptyInput: Bool = false) throws {
         guard let index, fragments[index] != nil else { return }
         guard fragments[index]?.closed == false else { throw invalid }
+        // Anthropic begins tool_use with {} and can omit all argument deltas
+        // for a no-argument call. Required fields are still checked in suffix.
+        if allowEmptyInput, fragments[index]?.arguments.isEmpty == true {
+            fragments[index]?.arguments = "{}"
+        }
         fragments[index]?.closed = true
     }
 
@@ -1018,7 +1061,7 @@ struct HostedResponseStream {
                     try calls.add(delta["partial_json"], at: event["index"] as? Int)
                 }
             case "content_block_stop":
-                try calls.close(event["index"] as? Int)
+                try calls.close(event["index"] as? Int, allowEmptyInput: true)
             case "message_delta":
                 let delta = event["delta"] as? [String: Any]
                 if let reason = delta?["stop_reason"] as? String {

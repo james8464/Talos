@@ -163,7 +163,7 @@ struct ContentView: View {
                 .environment(\.layoutDirection, resolvedLayoutDirection)
                 .interactiveDismissDisabled()
         }
-        .sheet(item: $model.pendingApproval) { request in
+        .sheet(item: Binding(get: { model.pendingApproval }, set: { _ in })) { request in
             ApprovalSheet(request: request) { decision in
                 guard model.pendingApproval?.id == request.id else { return }
                 model.resolveApproval(decision)
@@ -171,6 +171,7 @@ struct ContentView: View {
             .environmentObject(model)
             .environmentObject(model.settings)
             .environment(\.layoutDirection, resolvedLayoutDirection)
+            .interactiveDismissDisabled()
         }
         .sheet(isPresented: $model.showRecentDocuments) {
             RecentDocumentsView()
@@ -238,9 +239,10 @@ struct ContentView: View {
             MCPElicitationView(request: request)
                 .environmentObject(model)
         }
-        .sheet(item: $model.pendingHookTrust) { request in
+        .sheet(item: Binding(get: { model.pendingHookTrust }, set: { _ in })) { request in
             HookTrustView(request: request)
                 .environmentObject(model)
+                .interactiveDismissDisabled()
         }
         .sheet(item: $model.pendingSampling) { request in
             MCPSamplingView(request: request)
@@ -1043,10 +1045,12 @@ private struct ApprovalSheet: View {
                 Text(verbatim: session.title + " · " + session.projectPath)
                     .font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
             }
-            Text(request.summary)
-                .font(.system(.callout, design: .monospaced))
-                .textSelection(.enabled)
-                .fixedSize(horizontal: false, vertical: true)
+            // Keep the decision buttons reachable even for a long command or file.
+            ViewThatFits(in: .vertical) {
+                actionDetails.fixedSize(horizontal: false, vertical: true)
+                ScrollView { actionDetails }
+            }
+            .frame(maxHeight: request.patchPreview == nil ? 290 : 70, alignment: .topLeading)
 
             if let preview = request.patchPreview {
                 patchPreviewSection(preview)
@@ -1068,8 +1072,37 @@ private struct ApprovalSheet: View {
             }
         }
         .padding(20)
-        .frame(width: request.patchPreview == nil ? 540 : 760)
+        .frame(width: request.patchPreview == nil && request.proposedWrite == nil ? 540 : 760)
         .interactiveDismissDisabled()
+    }
+
+    private var actionDetails: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            if let write = request.proposedWrite {
+                Text(verbatim: write.path).fontWeight(.medium)
+                if let oldText = write.oldText {
+                    Text("Replace this exact text").font(.caption.bold())
+                    Text(verbatim: oldText)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(Color.red.opacity(0.12))
+                    Text("Replacement text").font(.caption.bold())
+                } else {
+                    Text("Write entire file").font(.caption.bold())
+                }
+                if write.content.isEmpty {
+                    Text("Empty content").italic()
+                } else {
+                    Text(verbatim: write.content)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(Color.green.opacity(0.12))
+                }
+            } else {
+                Text(verbatim: request.summary)
+            }
+        }
+        .font(.system(.callout, design: .monospaced))
+        .textSelection(.enabled)
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 
     @ViewBuilder

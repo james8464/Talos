@@ -384,25 +384,18 @@ struct ComposerView: View {
             dictation.onTranscript = nil
             dictation.cancel()
         }
-        let text = draft
-        let paths = attachments.map(\.path)
+        let submitted = ComposerDraft(text: draft, attachments: attachments)
         guard let id = model.selectedID else { return }
-        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        if trimmed.hasPrefix("/") || model.isStreaming {
-            guard model.submit(text, attachments: paths) else { return }
+        if !draft.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("/"), !model.isStreaming {
+            unavailable = !WorkspacePath.isAvailable(model.projectURL)
+            guard !unavailable || model.selected?.chatOnly == true else { return }
+        }
+        Task {
+            let accepted = await model.submitFromComposer(submitted.text, attachments: submitted.attachments.map(\.path),
+                                                          sessionID: id)
+            guard submitted.shouldClear(accepted: accepted, currentText: draft, currentAttachments: attachments) else { return }
             draft = ""
             attachments = []
-            return
-        }
-        unavailable = !WorkspacePath.isAvailable(model.projectURL)
-        guard !unavailable || model.selected?.chatOnly == true else { return }
-        Task {
-            guard await model.submitWithHooks(text.trimmingCharacters(in: .whitespacesAndNewlines),
-                                              attachments: paths, sessionID: id) else { return }
-            if draft == text && attachments.map(\.path) == paths {
-                draft = ""
-                attachments = []
-            }
         }
     }
 }

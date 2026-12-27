@@ -70,6 +70,12 @@ struct AgentSmoke {
             return
         }
         try await wait("metadata") { model.localAgentNotice == .unadvertised }
+        model.presentDebugSurface("hooktrust")
+        guard let trust = model.pendingHookTrust else { throw Failure("No trust request") }
+        model.resolveHookTrust(.skip, for: UUID())
+        guard model.pendingHookTrust?.id == trust.id else { throw Failure("Stale trust decision accepted") }
+        model.resolveHookTrust(.skip, for: trust.id)
+        guard model.pendingHookTrust == nil else { throw Failure("Trust decision ignored") }
         let local = model.choice
         let gemma = ModelChoice(provider: .local, id: "gemma4:12b")
         let other = ModelChoice(provider: .local, id: "fixture-specialist")
@@ -117,6 +123,16 @@ struct AgentSmoke {
         print("PASS loopback inference 401, rejected credential removal and stale response isolation")
         model.choose(other)
         await model.refreshCapabilities()
+        guard let nativeID = model.selectedID,
+              await model.submitWithHooks("native read", sessionID: nativeID) else {
+            throw Failure("Cannot submit native read")
+        }
+        try await wait("native tool round trip") { !model.hasActiveRuns }
+        guard model.selected?.messages.last?.text == "native result verified" else {
+            throw Failure("Lost the native call or result")
+        }
+        print("PASS native Ollama read and follow-up tool result")
+        model.newSession()
         guard model.submit("/plan plan check"), model.selected?.mode == .plan else {
             throw Failure("Cannot start planning")
         }
@@ -131,6 +147,10 @@ struct AgentSmoke {
         guard model.selected?.runCheckpoint?.pauseReason == .planRestriction, model.pendingApproval == nil,
               model.selected?.messages.contains(where: { $0.toolName == "read_file" }) == false,
               !FileManager.default.fileExists(atPath: output.path) else { throw Failure("Plan mode executed a forbidden batch") }
+        guard let planID = model.selectedID,
+              !(await model.submitFromComposer("/goal reject", attachments: [], sessionID: planID)) else {
+            throw Failure("Accepted a goal in Plan mode")
+        }
         model.newSession()
         guard model.submit("/plan skip question") else { throw Failure("Cannot ask to skip") }
         try await wait("skip request") { model.pendingQuestion != nil }
@@ -197,7 +217,9 @@ struct AgentSmoke {
               await model.submitWithHooks("first", attachments: [source.path], sessionID: id)
         else { throw Failure("Could not submit fixture") }
         try await wait("approval") { model.pendingApproval?.toolName == "write_file" }
-        guard !FileManager.default.fileExists(atPath: output.path), model.enqueue("next") else {
+        guard model.pendingApproval?.proposedWrite?.path == "result.txt",
+              model.pendingApproval?.proposedWrite?.content == "42",
+              !FileManager.default.fileExists(atPath: output.path), model.enqueue("next") else {
             throw Failure("Write ran without approval or enqueue failed")
         }
         try "changed".write(to: source, atomically: true, encoding: .utf8)

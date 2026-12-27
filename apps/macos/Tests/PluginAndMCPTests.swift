@@ -284,20 +284,38 @@ for line in sys.stdin:
         result={'protocolVersion':'2025-11-25','capabilities':{'resources':{}}}
     elif method=='resources/list': result={'resources':[{'uri':'fixture://shared'}]}
     elif method=='resources/read': result={'contents':[{'uri':'fixture://shared','text':sys.argv[1]}]}
-    elif method=='tools/list': result={'tools':[]}
+    elif method=='tools/list': result={'tools':[{'name':'identity'}]}
+    elif method=='tools/call': result={'content':[{'type':'text','text':sys.argv[1]}]}
     else: result={'resourceTemplates':[]}
     print(json.dumps({'jsonrpc':'2.0','id':request['id'],'result':result}),flush=True)
 """#)
         let configs = ["one", "two"].map { MCPServerConfig(name: $0, command: "/usr/bin/python3",
                                                             args: [fixture.root.appendingPathComponent("stdio.py").path, $0]) }
         let manager = MCPManager()
-        let discovery = await manager.connect(configs)
+        let revision = UUID()
+        let discovery = await manager.connect(configs, revision: revision)
         XCTAssertTrue(discovery.errors.isEmpty, discovery.errors.joined(separator: ", "))
         XCTAssertEqual(discovery.resources.count, 2)
         let ambiguous = await manager.readResource(uri: "fixture://shared")
         XCTAssertThrowsError(try ambiguous.get())
         let chosen = await manager.readResource(uri: "fixture://shared", serverID: configs[1].id)
         XCTAssertEqual(try chosen.get().text, "two")
+
+        let name = "mcp__one__identity"
+        let target = try XCTUnwrap(MCPCallTarget(name, in: discovery.tools, revision: revision))
+        XCTAssertNil(MCPCallTarget(name, in: discovery.tools + [target.tool], revision: revision))
+        let initial = await manager.call(target, arguments: [:])
+        XCTAssertEqual(try initial.get(), "one")
+        // A server can change its command while keeping its UUID and tool names.
+        var replacement = configs[0]
+        replacement.args[1] = "replacement"
+        let updated = UUID()
+        let reloaded = await manager.connect([replacement], revision: updated)
+        let stale = await manager.call(target, arguments: [:])
+        XCTAssertThrowsError(try stale.get())
+        let fresh = try XCTUnwrap(MCPCallTarget(name, in: reloaded.tools, revision: updated))
+        let current = await manager.call(fresh, arguments: [:])
+        XCTAssertEqual(try current.get(), "replacement")
         await manager.stopAll()
     }
 

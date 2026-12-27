@@ -44,6 +44,21 @@ struct MCPTool: Identifiable, Hashable, Sendable {
     }
 }
 
+/// Names are normalized for the model and may be reused after a reconnect.
+/// Bind the call to the exact tool and connection that advertised it.
+struct MCPCallTarget: Sendable {
+    let tool: MCPTool
+    let revision: UUID
+
+    init?(_ name: String, in tools: [MCPTool], revision: UUID) {
+        guard name.hasPrefix("mcp__") else { return nil }
+        let matches = tools.filter { $0.toolName == name }
+        guard matches.count == 1, let tool = matches.first else { return nil }
+        self.tool = tool
+        self.revision = revision
+    }
+}
+
 private extension String {
     var normalizedToolComponent: String {
         let allowed = CharacterSet.alphanumerics
@@ -1489,13 +1504,12 @@ actor MCPManager {
         await sampling.set(handler)
     }
 
-    func connect(_ configs: [MCPServerConfig]) async -> (
+    func connect(_ configs: [MCPServerConfig], revision request: UUID = UUID()) async -> (
         tools: [MCPTool],
         resources: [MCPResource],
         templates: [MCPResourceTemplate],
         errors: [String]
     ) {
-        let request = UUID()
         await reset(to: request)
         guard generation == request else { return (tools, resources, resourceTemplates, []) }
         var discovered: [MCPTool] = []
@@ -1586,14 +1600,11 @@ actor MCPManager {
         }
     }
 
-    func call(toolName: String, arguments: [String: Any]) async -> Result<String, Error> {
-        let matches = tools.filter { $0.toolName == toolName }
-        guard matches.count <= 1 else {
-            return .failure(MCPError.message("Multiple tools share this name. Rename the conflicting connection before retrying."))
-        }
-        guard let tool = matches.first,
-              let client = clients[tool.serverID] else {
-            return .failure(MCPError.message("No MCP client is connected for \(toolName)."))
+    func call(_ target: MCPCallTarget, arguments: [String: Any]) async -> Result<String, Error> {
+        let tool = target.tool
+        guard !Task.isCancelled else { return .failure(CancellationError()) }
+        guard target.revision == generation, tools.contains(tool), let client = clients[tool.serverID] else {
+            return .failure(MCPError.message("The MCP connection changed. Request this tool again."))
         }
         do {
             return .success(try await client.callTool(name: tool.name, arguments: arguments))

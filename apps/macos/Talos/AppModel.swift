@@ -13,12 +13,28 @@ struct MessageEditTarget: Identifiable {
     let attachments: [String]
 }
 
+struct ProposedWrite {
+    let path: String
+    let oldText: String?
+    let content: String
+
+    init?(_ call: ToolCall) {
+        guard call.name == "write_file", let path = call.string("path"),
+              let content = call.string("content"),
+              call.arguments["old_text"] == nil || call.string("old_text") != nil else { return nil }
+        self.path = path
+        self.content = content
+        oldText = call.string("old_text")
+    }
+}
+
 struct ApprovalRequest: Identifiable {
     let id = UUID()
     let toolName: String
     let summary: String
     let sessionID: UUID?
     var guardedKeyboardInput = false
+    var proposedWrite: ProposedWrite?
     var patchPreview: PatchPreview? = nil
 }
 
@@ -136,7 +152,7 @@ final class AppModel: ObservableObject {
                                         info: matching ? localMetadata?.info : nil)
     }
     private var undoPreview: (session: UUID, history: EditHistory)?
-    @Published var pendingApproval: ApprovalRequest?
+    @Published private(set) var pendingApproval: ApprovalRequest?
     @Published private(set) var pendingQuestion: AgentQuestion?
     private var questionContinuation: CheckedContinuation<String?, Never>?
     @Published var resumeQuery: String?
@@ -154,7 +170,7 @@ final class AppModel: ObservableObject {
     @Published var pendingSampling: MCPSamplingRequest?
     @Published private(set) var samplingApprovedServers: Set<String> = []
     private var samplingContinuation: CheckedContinuation<MCPSamplingApproval, Never>?
-    @Published var pendingHookTrust: HookTrustRequest?
+    @Published private(set) var pendingHookTrust: HookTrustRequest?
     private var hookTrustContinuation: CheckedContinuation<HookTrustDecision, Never>?
     @Published var approvalReview: ApprovalReview?
     @Published var approvalReviewing = false
@@ -369,6 +385,13 @@ final class AppModel: ObservableObject {
     func reloadMCP() async {
         let revision = UUID()
         mcpRevision = revision
+        if pendingApproval?.toolName.hasPrefix("mcp__") == true { resolveApproval(.deny) }
+        var revoked = false
+        for index in sessions.indices where sessions[index].approvedTools.contains(where: { $0.hasPrefix("mcp__") }) {
+            sessions[index].approvedTools.removeAll { $0.hasPrefix("mcp__") }
+            revoked = true
+        }
+        if revoked { saveSessions() }
         activeMCPApp = nil
         samplingApprovedServers.removeAll()
         resolveSamplingApproval(.deny)
@@ -395,7 +418,7 @@ final class AppModel: ObservableObject {
             return
         }
         mcpStatus = String(localized: "Connecting…")
-        let result = await mcp.connect(configured)
+        let result = await mcp.connect(configured, revision: revision)
         guard revision == mcpRevision else { return }
         mcpTools = result.tools
         mcpResources = result.resources
@@ -492,10 +515,10 @@ final class AppModel: ObservableObject {
         guard let tool = mcpTools.first(where: {
             activeMCPApp?.serverID == $0.serverID && $0.serverName == serverName &&
                 ($0.name == name || $0.toolName == name)
-        }) else {
+        }), let target = MCPCallTarget(tool.toolName, in: mcpTools, revision: mcpRevision) else {
             return .failure(MCPError.message("No MCP tool named \(name) on \(serverName)."))
         }
-        return await mcp.call(toolName: tool.toolName, arguments: arguments)
+        return await mcp.call(target, arguments: arguments)
     }
 
     func answerElicitation(_ response: MCPElicitationResponse) {
@@ -1437,10 +1460,12 @@ final class AppModel: ObservableObject {
         }
     }
 
-    func resolveHookTrust(_ decision: HookTrustDecision) {
+    func resolveHookTrust(_ decision: HookTrustDecision, for id: UUID) {
+        guard pendingHookTrust?.id == id else { return }
         pendingHookTrust = nil
-        hookTrustContinuation?.resume(returning: decision)
+        let continuation = hookTrustContinuation
         hookTrustContinuation = nil
+        continuation?.resume(returning: decision)
     }
 
     @Published private var submissions: Set<UUID> = []
@@ -1739,35 +1764,58 @@ final class AppModel: ObservableObject {
 
     @discardableResult
     func submit(_ text: String, attachments: [String] = []) -> Bool {
+        switch prepareSubmission(text, attachments: attachments) {
+        case .handled(let accepted): return accepted
+        case let .prompt(body, id, goal):
+            Task { await submitWithHooks(body, attachments: attachments, sessionID: id, goalMode: goal) }
+            return true
+        }
+    }
+
+    /// Composer drafts must survive rejected prompts, including slash prompts.
+    func submitFromComposer(_ text: String, attachments: [String], sessionID: UUID) async -> Bool {
+        guard selectedID == sessionID else { return false }
+        switch prepareSubmission(text, attachments: attachments) {
+        case .handled(let accepted): return accepted
+        case let .prompt(body, id, goal):
+            return await submitWithHooks(body, attachments: attachments, sessionID: id, goalMode: goal)
+        }
+    }
+
+    private enum Submission {
+        case handled(Bool)
+        case prompt(String, UUID, Bool)
+    }
+
+    private func prepareSubmission(_ text: String, attachments: [String]) -> Submission {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return false }
+        guard !trimmed.isEmpty else { return .handled(false) }
         if trimmed.hasPrefix("/") {
             let parts = trimmed.split(maxSplits: 1, whereSeparator: { $0.isWhitespace })
             let command = parts[0].lowercased()
             let body = parts.count > 1 ? String(parts[1]).trimmingCharacters(in: .whitespacesAndNewlines) : ""
-            if command == "/queue", !body.isEmpty { return enqueue(body, attachments: attachments) }
+            if command == "/queue", !body.isEmpty { return .handled(enqueue(body, attachments: attachments)) }
             let modes: [String: ConversationMode] = ["/plan": .plan, "/agent": .agent, "/chat": .chat]
             let goal = command == "/goal" || command == "/goal-run"
             if let mode = modes[command] {
-                guard setMode(mode) else { return false }
-                if body.isEmpty { return true }
+                guard setMode(mode) else { return .handled(false) }
+                if body.isEmpty { return .handled(true) }
             }
             if goal || modes[command] != nil {
                 guard !body.isEmpty, let id = selectedID, available(id) else {
                     error = String(localized: "Enter a request and finish the current run first.")
-                    return false
+                    return .handled(false)
                 }
-                Task { await submitWithHooks(body, attachments: attachments, sessionID: id, goalMode: goal) }
-                return true
+                return .prompt(body, id, goal)
             }
             handleCommand(trimmed)
+            return .handled(true)
         } else if isStreaming {
-            return enqueue(trimmed, attachments: attachments)
+            return .handled(enqueue(trimmed, attachments: attachments))
         } else {
-            guard let sessionID = selectedID else { return false }
-            Task { await submitWithHooks(trimmed, attachments: attachments, sessionID: sessionID) }
+            guard let sessionID = selectedID else { return .handled(false) }
+            return .prompt(trimmed, sessionID, false)
         }
-        return true
     }
 
     @discardableResult
@@ -2462,7 +2510,7 @@ final class AppModel: ObservableObject {
         if pendingApproval?.sessionID == id { resolveApproval(.deny) }
         if let request = pendingQuestion, request.sessionID == id { answerQuestion(request.id, answer: nil) }
         if interactionGate.owner == run.id {
-            resolveHookTrust(.skip)
+            if let request = pendingHookTrust { resolveHookTrust(.skip, for: request.id) }
             resolveSamplingApproval(.deny)
             answerElicitation(.cancel)
         }
@@ -2644,6 +2692,8 @@ final class AppModel: ObservableObject {
         var retriedEmptyReply = false
         var requestedFileRead = false
         var requestedCorrection = false
+        var receipts = [UUID: NativeFileReceipt]()
+        var receiptOrder = [UUID]()
         var failures = ToolFailureTracker()
         var reads = UnchangedReadTracker()
         func destinationIsCurrent() -> Bool {
@@ -2680,6 +2730,8 @@ final class AppModel: ObservableObject {
                 sessions[index].runCheckpoint?.goalRounds = (sessions[index].runCheckpoint?.goalRounds ?? 0) + 1
                 guard checkpointRun(sessionID, status: .running) else { return }
             }
+            let catalog = mcpTools
+            let catalogRevision = mcpRevision
             let history = sessions[index].messages
             let assistantID = UUID()
             sessions[index].messages.append(
@@ -2700,6 +2752,7 @@ final class AppModel: ObservableObject {
                 let raw = try await streamModel(
                     choice: runChoice,
                     history: history,
+                    receipts: receipts,
                     budget: budget,
                     assistantID: assistantID,
                     sessionID: sessionID
@@ -2800,6 +2853,7 @@ final class AppModel: ObservableObject {
                 }
                 for (offset, call) in parsed.calls.enumerated() {
                     guard !Task.isCancelled, destinationIsCurrent() else { return }
+                    let mcpTarget = MCPCallTarget(call.name, in: catalog, revision: catalogRevision)
                     var pre = HookSummary()
                     if !hooks.matching(event: .preToolUse, toolName: call.name).isEmpty {
                         guard checkpointRun(sessionID, status: .executingTool, tool: "pre-tool hook for " + call.name) else { return }
@@ -2827,15 +2881,19 @@ final class AppModel: ObservableObject {
                             checkpointRun(sessionID, status: .paused, pauseReason: .questionSkipped)
                             return
                         }
+                    } else if call.name.hasPrefix("mcp__"), mcpTarget?.revision != mcpRevision {
+                        result = .fail("The MCP tool is missing, ambiguous or has changed. Check the connected servers and request it again.")
                     } else if call.requiresKeyboardTarget && desktopFocus == nil {
                         result = .fail("The requested app is not frontmost. No input was sent. Check frontmost_app and activate the intended app before retrying with expected_app.")
                     } else {
                         if settings.approvalPolicy == .onRequest, ToolRunner.requiresApproval(call) {
                             guard checkpointRun(sessionID, status: .waitingForApproval, tool: call.name) else { return }
                             let allowed = await requestApproval(for: call, sessionID: sessionID, desktopFocus: desktopFocus)
-                            if Task.isCancelled { return }
+                            guard !Task.isCancelled, destinationIsCurrent() else { return }
                             guard allowed else {
-                                appendToolMessage(sessionID, call: call, result: .denied("Denied by the user."))
+                                let changed = mcpTarget != nil && catalogRevision != mcpRevision
+                                appendToolMessage(sessionID, call: call, result: .denied(
+                                    changed ? "The MCP connection changed during approval." : "Denied by the user."))
                                 checkpointRun(sessionID, status: .paused, pauseReason: .approvalDenied)
                                 return
                             }
@@ -2843,10 +2901,17 @@ final class AppModel: ObservableObject {
 
                         guard destinationIsCurrent(),
                               checkpointRun(sessionID, status: .executingTool, tool: call.name) else { return }
-                        result = await executeTool(call, sessionID: sessionID, desktopApprovalFocus: desktopFocus)
+                        result = await executeTool(call, sessionID: sessionID, desktopApprovalFocus: desktopFocus,
+                                                   mcpTarget: mcpTarget)
                     }
                     guard runs[sessionID]?.id == runID, !Task.isCancelled else { return }
                     let resultID = appendToolMessage(sessionID, call: call, result: result, parentID: assistantID)
+                    if let resultID, [.local, .openAI, .anthropic].contains(runChoice.provider),
+                       let receipt = NativeFileReceipt(id: resultID, call: call, failed: result.status != .succeeded) {
+                        receipts[resultID] = receipt
+                        receiptOrder.append(resultID)
+                        if receiptOrder.count > 32 { receipts[receiptOrder.removeFirst()] = nil }
+                    }
                     if Task.isCancelled {
                         saveSessions()
                         return
@@ -2893,7 +2958,7 @@ final class AppModel: ObservableObject {
                         guard checkpointRun(sessionID, status: .running) else { return }
                         break
                     }
-                    if call.name.hasPrefix("mcp__"), result.status == .succeeded {
+                    if mcpTarget?.revision == mcpRevision, result.status == .succeeded {
                         await presentMCPApp(for: call.name)
                     }
                 }
@@ -2984,6 +3049,7 @@ final class AppModel: ObservableObject {
     private func streamModel(
         choice: ModelChoice,
         history: [ChatMessage],
+        receipts: [UUID: NativeFileReceipt],
         budget: ConversationBudget,
         assistantID: UUID,
         sessionID: UUID
@@ -3005,6 +3071,7 @@ final class AppModel: ObservableObject {
                         attachments.append(path)
                     }
                     return ChatMessage(
+                        id: message.id,
                         role: .tool,
                         text: "Tool result (\(message.toolName ?? "tool")): \(message.toolStatus?.rawValue ?? "recorded")\n\(message.text)",
                         toolName: message.toolName,
@@ -3029,7 +3096,6 @@ final class AppModel: ObservableObject {
                 }
                 return message
             }
-        let turns = try budget.request([system] + normalized)
         guard var generation = runs[sessionID]?.generation else { throw CancellationError() }
         generation.maxTokens = budget.output
         if let session = sessions.first(where: { $0.id == sessionID }), !session.chatOnly, settings.enableFileEdits {
@@ -3041,6 +3107,8 @@ final class AppModel: ObservableObject {
                 generation.fileTools = session.mode == .plan || settings.sandboxMode == .readOnly ? .readOnly : .readWrite
             }
         }
+        let turns = try budget.request([system] + normalized,
+                                       receipts: generation.fileTools == .disabled ? [:] : receipts)
 
         var pendingText = ""
         var nextPublication = ContinuousClock.now
@@ -3132,6 +3200,10 @@ final class AppModel: ObservableObject {
         generation: GenerationSettings,
         onChunk: ((String) -> Void)? = nil
     ) async throws -> (String, TokenUsage) {
+        func hostedTurn(_ message: ChatMessage) -> ChatTurn {
+            ChatTurn(role: message.role, text: message.text, attachments: message.attachments,
+                     mediaFingerprints: message.mediaFingerprints, fileReceipt: message.fileReceipt)
+        }
         let stream: AsyncThrowingStream<ModelStreamEvent, Error>
         let endpoint = providerEndpoint(for: choice)
         switch choice.provider {
@@ -3140,7 +3212,7 @@ final class AppModel: ObservableObject {
                 .stream(model: choice.id, messages: messages, settings: generation)
         case .openCode:
             let metadata = openCodeModels.first { $0.id == choice.id }
-            let chatTurns = messages.map { ChatTurn(role: $0.role, text: $0.text, attachments: $0.attachments, mediaFingerprints: $0.mediaFingerprints) }
+            let chatTurns = messages.map(hostedTurn)
             switch metadata?.recommendedAPI {
             case "responses":
                 stream = OpenAIResponsesClient(
@@ -3178,7 +3250,7 @@ final class AppModel: ObservableObject {
                 sendsImages: generation.allowImages
             ).stream(
                 model: choice.id,
-                messages: messages.map { ChatTurn(role: $0.role, text: $0.text, attachments: $0.attachments, mediaFingerprints: $0.mediaFingerprints) },
+                messages: messages.map(hostedTurn),
                 settings: generation
             )
         case .gemini:
@@ -3191,7 +3263,7 @@ final class AppModel: ObservableObject {
                 sendsImages: generation.allowImages
             ).stream(
                 model: choice.id,
-                messages: messages.map { ChatTurn(role: $0.role, text: $0.text, attachments: $0.attachments, mediaFingerprints: $0.mediaFingerprints) },
+                messages: messages.map(hostedTurn),
                 settings: generation
             )
         case .anthropic:
@@ -3201,7 +3273,7 @@ final class AppModel: ObservableObject {
                 sendsImages: generation.allowImages
             ).stream(
                 model: choice.id,
-                messages: messages.map { ChatTurn(role: $0.role, text: $0.text, attachments: $0.attachments, mediaFingerprints: $0.mediaFingerprints) },
+                messages: messages.map(hostedTurn),
                 settings: generation
             )
         }
@@ -3400,12 +3472,17 @@ final class AppModel: ObservableObject {
            sessions[index].approvedTools.contains(call.name) {
             return true
         }
+        let revision = mcpRevision
         guard let run = runs[sessionID], let expected = destination(for: sessionID, choice: run.choice),
               await interactionGate.acquire(run.id) else { return false }
         let runID = run.id
         defer { interactionGate.release(runID) }
-        guard !Task.isCancelled, runs[sessionID]?.id == runID,
-              destination(for: sessionID, choice: run.choice) == expected else { return false }
+        func stillCurrent() -> Bool {
+            !Task.isCancelled && runs[sessionID]?.id == runID &&
+                destination(for: sessionID, choice: run.choice) == expected &&
+                (!call.name.hasPrefix("mcp__") || revision == mcpRevision)
+        }
+        guard stillCurrent() else { return false }
         approvalReview = nil
         approvalReviewError = nil
         approvalReviewTask?.cancel()
@@ -3429,6 +3506,7 @@ final class AppModel: ObservableObject {
                 summary: call.summary,
                 sessionID: sessionID,
                 guardedKeyboardInput: desktopFocus != nil,
+                proposedWrite: ProposedWrite(call),
                 patchPreview: call.name == "apply_patch"
                     ? call.string("patch").map(PatchPreview.parse)
                     : nil
@@ -3437,7 +3515,7 @@ final class AppModel: ObservableObject {
         approvalReviewTask?.cancel()
         approvalReviewTask = nil
         approvalReviewing = false
-        guard !Task.isCancelled, runs[sessionID]?.id == runID else { return false }
+        guard stillCurrent() else { return false }
         switch decision {
         case .deny:
             return false
@@ -3454,7 +3532,7 @@ final class AppModel: ObservableObject {
     }
 
     private func executeTool(
-        _ call: ToolCall, sessionID: UUID, desktopApprovalFocus: DesktopApprovalFocus?
+        _ call: ToolCall, sessionID: UUID, desktopApprovalFocus: DesktopApprovalFocus?, mcpTarget: MCPCallTarget?
     ) async -> ToolResult {
         if call.name == "update_plan" {
             return updatePlan(call, sessionID: sessionID)
@@ -3472,11 +3550,16 @@ final class AppModel: ObservableObject {
             return await runFanout(call, sessionID: sessionID)
         }
         if call.name.hasPrefix("mcp__") {
-            guard let runID = runs[sessionID]?.id, await interactionGate.acquire(runID) else { return .fail("Cancelled") }
-            defer { interactionGate.release(runID) }
-            guard !Task.isCancelled, runs[sessionID]?.id == runID else { return .fail("Cancelled") }
+            guard let run = runs[sessionID], let expected = destination(for: sessionID, choice: run.choice),
+                  await interactionGate.acquire(run.id) else { return .fail("Cancelled") }
+            defer { interactionGate.release(run.id) }
+            guard !Task.isCancelled, runs[sessionID]?.id == run.id,
+                  destination(for: sessionID, choice: run.choice) == expected else { return .fail("Cancelled") }
+            guard let mcpTarget, mcpTarget.revision == mcpRevision else {
+                return .fail("The MCP connection changed after approval. Request this tool again.")
+            }
             let arguments = call.arguments.mapValues(\.anyValue)
-            switch await mcp.call(toolName: call.name, arguments: arguments) {
+            switch await mcp.call(mcpTarget, arguments: arguments) {
             case .success(let output):
                 return .ok(output)
             case .failure(let error):

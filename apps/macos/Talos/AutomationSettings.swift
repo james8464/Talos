@@ -408,10 +408,10 @@ struct HookTrustView: View {
 
             HStack {
                 Spacer()
-                Button("Skip") { model.resolveHookTrust(.skip) }
+                Button("Skip") { model.resolveHookTrust(.skip, for: request.id) }
                     .keyboardShortcut(.cancelAction)
-                Button("Run Once") { model.resolveHookTrust(.runOnce) }
-                Button("Always Trust") { model.resolveHookTrust(.alwaysTrust) }
+                Button("Run Once") { model.resolveHookTrust(.runOnce, for: request.id) }
+                Button("Always Trust") { model.resolveHookTrust(.alwaysTrust, for: request.id) }
             }
         }
         .padding(20)

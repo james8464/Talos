@@ -43,6 +43,17 @@ class Fixture(BaseHTTPRequestHandler):
         contents = [message["content"] for message in messages]
         assert "fixture-guide" in contents[0]
         last = contents[-1]
+        if contents[1] == "native read":
+            if last == "native read":
+                call = {"name": "read_file", "arguments": {"path": "source.swift"}}
+                return self.respond({"message": {"content": "", "tool_calls": [{"function": call}]},
+                                     "done": True, "done_reason": "stop"})
+            assert messages[-2]["role"] == "assistant"
+            assert messages[-2]["tool_calls"][0]["function"] == {
+                "name": "read_file", "arguments": {"path": "source.swift"}}
+            assert messages[-1]["role"] == "tool" and messages[-1]["tool_name"] == "read_file"
+            assert "let smokeValue = 42" in last
+            return self.respond({"message": {"content": "native result verified"}, "done": True})
         if contents[1] in ("plan check", "skip question", "stop question"):
             names = {item["function"]["name"] for item in request["tools"]}
             assert "read_file" in names
@@ -144,4 +155,6 @@ if __name__ == "__main__":
         cycles = max(1, int(os.environ.get("TALOS_SMOKE_CYCLES", "3")))
         for flags in ([], ["--recover"]):
             subprocess.run([binary, home, str(server.server_port), *flags], cwd=home, timeout=45 + 4 * cycles,
-                           check=True, env={**os.environ, "CFFIXED_USER_HOME": home, "HOME": home})
+                           check=True, env={"CFFIXED_USER_HOME": home, "HOME": home,
+                                            "PATH": "/usr/bin:/bin:/usr/sbin:/sbin",
+                                            "TALOS_SMOKE_CYCLES": str(cycles)})

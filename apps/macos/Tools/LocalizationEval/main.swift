@@ -67,10 +67,17 @@ func isLocalized(_ text: String) -> Bool {
 }
 
 func key(_ code: CGKeyCode, flags: CGEventFlags) {
+    // NSRunningApplication caches activation state until the main run loop
+    // processes updates. A sleeping command-line harness can miss launch.
+    let deadline = Date().addingTimeInterval(2)
+    repeat {
+        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+    } while fixture?.isActive != true && Date() < deadline
     guard let fixture, fixture.isActive, !fixture.isTerminated,
+          NSWorkspace.shared.frontmostApplication?.processIdentifier == fixture.processIdentifier,
           let down = CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: true),
           let up = CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: false) else {
-        print("The test app lost focus or could not receive a keyboard event.")
+        print("The test app lost focus or could not receive key \(code).")
         finish(1)
     }
     down.flags = flags

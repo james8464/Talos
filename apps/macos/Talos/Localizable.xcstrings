@@ -1,6 +1,46 @@
 {
   "sourceLanguage" : "en",
   "strings" : {
+    "Empty content" : {
+      "localizations" : {
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Contenu vide"
+          }
+        }
+      }
+    },
+    "Write entire file" : {
+      "localizations" : {
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Écrire le fichier entier"
+          }
+        }
+      }
+    },
+    "Replacement text" : {
+      "localizations" : {
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Texte de remplacement"
+          }
+        }
+      }
+    },
+    "Replace this exact text" : {
+      "localizations" : {
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Remplacer ce texte exact"
+          }
+        }
+      }
+    },
     "Close all quotes and finish any escape sequence in Arguments." : {
       "localizations" : {
         "fr" : {

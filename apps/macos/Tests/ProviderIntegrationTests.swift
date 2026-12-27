@@ -11,14 +11,17 @@ private final class ProviderFixture {
     private let response: Data
     private let disconnected: XCTestExpectation?
     private let path: String
+    private let expectedModel: String
     private let checkPayload: (([String: Any]) -> Void)?
 
     init(_ path: String, body: String, status: Int = 200, headers: String = "",
+         expectedModel: String = "fixture-model",
          disconnected: XCTestExpectation? = nil, checkPayload: (([String: Any]) -> Void)? = nil) throws {
         let parameters = NWParameters.tcp
         parameters.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: .any)
         listener = try NWListener(using: parameters)
         self.path = path
+        self.expectedModel = expectedModel
         self.disconnected = disconnected
         self.checkPayload = checkPayload
         let type = path == "/api/chat" ? "application/x-ndjson" : "text/event-stream"
@@ -75,7 +78,7 @@ private final class ProviderFixture {
                 XCTAssertTrue(head.contains(self.path == "/v1/messages" ? "x-api-key: fixture" : "authorization: bearer fixture"))
             }
             let payload = try? JSONSerialization.jsonObject(with: body) as? [String: Any]
-            XCTAssertEqual(payload?["model"] as? String, "fixture-model")
+            XCTAssertEqual(payload?["model"] as? String, self.expectedModel)
             XCTAssertEqual(payload?["stream"] as? Bool, true)
             XCTAssertNotNil(payload?[self.path == "/responses" ? "input" : "messages"])
             if let payload { self.checkPayload?(payload) }
@@ -210,6 +213,83 @@ final class ProviderIntegrationTests: XCTestCase {
             XCTAssertEqual(call.string("old_text"), "tree")
             XCTAssertTrue(ToolParser.extractAll(from: reply, toolsEnabled: false).calls.isEmpty)
         }
+    }
+
+    func testHostedFileFeedbackPairsCallsAndResultsAndPreservesFallbacks() async throws {
+        let read = ToolCall(name: "read_file", arguments: ["path": .string("A.swift")])
+        let receipt = try XCTUnwrap(NativeFileReceipt(id: UUID(), call: read, failed: true))
+        let turns = [
+            ChatTurn(role: .user, text: "Inspect A.swift"),
+            ChatTurn(role: .tool, text: "File missing", fileReceipt: receipt),
+            ChatTurn(role: .tool, text: "Other feedback"),
+        ]
+        for api in [API.chat, .anthropic] {
+            for paired in [true, false] {
+                let model = api == .anthropic ? "claude-sonnet-4" : "fixture-model"
+                let fixture = try ProviderFixture(api.rawValue, body: api.delta + api.end, expectedModel: model) { payload in
+                    guard let messages = payload["messages"] as? [[String: Any]] else { return XCTFail("Missing messages") }
+                    XCTAssertEqual(messages.last?["content"] as? String, "Other feedback")
+                    guard paired else {
+                        XCTAssertEqual(messages.compactMap { $0["role"] as? String }, ["user", "user", "user"])
+                        XCTAssertEqual(messages.dropFirst().first?["content"] as? String, "File missing")
+                        if api == .anthropic { XCTAssertNotNil(payload["thinking"]) }
+                        return
+                    }
+                    guard messages.count == 4 else { return XCTFail("Missing paired result") }
+                    XCTAssertEqual(messages[1]["role"] as? String, "assistant")
+                    if api == .chat {
+                        let call = (messages[1]["tool_calls"] as? [[String: Any]])?.first
+                        let function = call?["function"] as? [String: String]
+                        XCTAssertEqual(call?["type"] as? String, "function")
+                        XCTAssertEqual(call?["id"] as? String, receipt.id)
+                        XCTAssertEqual(function?["name"], "read_file")
+                        XCTAssertEqual(function?["arguments"], receipt.argumentsJSON)
+                        XCTAssertEqual(messages[2]["role"] as? String, "tool")
+                        XCTAssertEqual(messages[2]["tool_call_id"] as? String, receipt.id)
+                        XCTAssertEqual(messages[2]["content"] as? String, "File missing")
+                    } else {
+                        let call = (messages[1]["content"] as? [[String: Any]])?.first
+                        let result = (messages[2]["content"] as? [[String: Any]])?.first
+                        XCTAssertEqual(call?["type"] as? String, "tool_use")
+                        XCTAssertEqual(call?["id"] as? String, receipt.id)
+                        XCTAssertEqual(call?["name"] as? String, "read_file")
+                        XCTAssertEqual(call?["input"] as? [String: String], ["path": "A.swift"])
+                        XCTAssertEqual(messages[2]["role"] as? String, "user")
+                        XCTAssertEqual(result?["type"] as? String, "tool_result")
+                        XCTAssertEqual(result?["tool_use_id"] as? String, receipt.id)
+                        XCTAssertEqual(result?["content"] as? String, "File missing")
+                        XCTAssertEqual(result?["is_error"] as? Bool, true)
+                    }
+                }
+                defer { fixture.stop() }
+                let endpoint = try await fixture.start().absoluteString
+                let settings = GenerationSettings(temperature: 0, maxTokens: 2048,
+                    reasoning: api == .anthropic && !paired ? "1024" : nil, keepAlive: "1m", fileTools: .readOnly)
+                let stream: AsyncThrowingStream<ModelStreamEvent, Error>
+                if api == .chat {
+                    stream = OpenAICompatibleClient(baseURL: endpoint, apiKey: "fixture", usesCompletionTokens: paired)
+                        .stream(model: model, messages: turns, settings: settings)
+                } else {
+                    stream = AnthropicClient(baseURL: endpoint, apiKey: "fixture")
+                        .stream(model: model, messages: turns, settings: settings)
+                }
+                for try await _ in stream {}
+            }
+        }
+    }
+
+    func testAnthropicNoArgumentCallStillChecksRequiredFields() throws {
+        func finish(_ name: String) throws -> String? {
+            var stream = HostedResponseStream(.anthropic, tools: .readOnly)
+            _ = try stream.receive(#"data: {"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"a","name":"\#(name)","input":{}}}"#)
+            _ = try stream.receive(#"data: {"type":"content_block_stop","index":0}"#)
+            _ = try stream.receive(#"data: {"type":"message_delta","delta":{"stop_reason":"tool_use"}}"#)
+            return try stream.receive(#"data: {"type":"message_stop"}"#)
+        }
+        let parsed = ToolParser.extractAll(from: try XCTUnwrap(finish("list_files")))
+        XCTAssertEqual(parsed.calls.map(\.name), ["list_files"])
+        XCTAssertTrue(try XCTUnwrap(parsed.calls.first).arguments.isEmpty)
+        XCTAssertThrowsError(try finish("read_file"))
     }
 
     func testHostedToolsWaitForCompletionAndRejectUnadvertisedOrAmbiguousCalls() throws {

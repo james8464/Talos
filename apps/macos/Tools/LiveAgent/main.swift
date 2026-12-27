@@ -65,10 +65,13 @@ struct LiveAgent {
         func wait(until ready: () -> Bool) async throws {
             while !ready() {
                 if let request = model.pendingApproval {
-                    guard editing, request.toolName == "write_file",
-                          [source.lastPathComponent, source.path].contains(request.summary) else {
+                    guard editing, request.toolName == "write_file", let write = request.proposedWrite else {
                         model.resolveApproval(.deny)
-                        throw Failure("Unexpected approval request")
+                        throw Failure("Unexpected or malformed approval for \(request.toolName)")
+                    }
+                    guard ToolRunner.resolve(write.path, in: workspace).path == source.path else {
+                        model.resolveApproval(.deny)
+                        throw Failure("Write targeted a different file: \(String(write.path.prefix(120)).debugDescription)")
                     }
                     approvedWrite = true
                     model.resolveApproval(.allowOnce)

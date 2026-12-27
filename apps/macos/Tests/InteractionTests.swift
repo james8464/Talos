@@ -48,6 +48,16 @@ final class InteractionTests: XCTestCase {
         XCTAssertEqual(drafts[a]?.attachments.first?.lastPathComponent, "a.swift")
         XCTAssertTrue(drafts[b]?.attachments.isEmpty == true)
     }
+
+    func testRejectedAndSupersededSlashPromptsKeepTheirDrafts() {
+        let paths = [URL(fileURLWithPath: "/tmp/source.swift")]
+        let draft = ComposerDraft(text: "/goal test", attachments: paths)
+        XCTAssertFalse(draft.shouldClear(accepted: false, currentText: draft.text, currentAttachments: paths))
+        XCTAssertFalse(draft.shouldClear(accepted: true, currentText: "/goal test more", currentAttachments: paths))
+        XCTAssertFalse(draft.shouldClear(accepted: true, currentText: draft.text, currentAttachments: []))
+        XCTAssertTrue(draft.shouldClear(accepted: true, currentText: draft.text, currentAttachments: paths))
+    }
+
     func testContextCountIsReusedDuringUnrelatedUIUpdates() {
         var cache = ContextTokenCache()
         var calculations = 0

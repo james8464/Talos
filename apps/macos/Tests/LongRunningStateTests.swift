@@ -92,6 +92,32 @@ final class LongRunningStateTests: XCTestCase {
         XCTAssertEqual(ConversationBudget(window: nil, requestedOutput: 1024).window, 16_384)
     }
 
+    func testFileCallMetadataIsBudgetedAndNeverSaved() throws {
+        let result = ChatMessage(role: .tool, text: "Saved", toolName: "write_file")
+        let write = ToolCall(name: "write_file", arguments: [
+            "path": .string("sample.txt"), "old_text": .string("previous"), "content": .string("next")
+        ])
+        let proposal = try XCTUnwrap(ProposedWrite(write))
+        XCTAssertEqual(proposal.path, "sample.txt")
+        XCTAssertEqual(proposal.oldText, "previous")
+        XCTAssertEqual(proposal.content, "next")
+        let receipt = try XCTUnwrap(NativeFileReceipt(id: result.id, call: write, failed: false))
+        let budget = ConversationBudget(window: 2048, requestedOutput: 256)
+        let request = try budget.request([result], receipts: [result.id: receipt])
+        XCTAssertEqual(request[0].fileReceipt, receipt)
+        XCTAssertNil(result.fileReceipt)
+        let data = try JSONEncoder().encode(request)
+        XCTAssertFalse(String(decoding: data, as: UTF8.self).contains("previous"))
+        XCTAssertNil(try JSONDecoder().decode([ChatMessage].self, from: data)[0].fileReceipt)
+        let tight = ConversationBudget(window: 160, requestedOutput: 16)
+        XCTAssertEqual(try tight.request([result], receipts: [result.id: receipt]), [result])
+        let unknown = ToolCall(name: "shell", arguments: ["command": .string("ls")])
+        XCTAssertNil(NativeFileReceipt(id: result.id, call: unknown, failed: false))
+        let invalid = ToolCall(name: "write_file", arguments: ["content": .string("partial")])
+        XCTAssertNil(NativeFileReceipt(id: result.id, call: invalid, failed: true))
+        XCTAssertNil(ProposedWrite(invalid))
+    }
+
     func testRepeatedCompactionRetainsRecentTurnsAndStaysBounded() throws {
         var chat = Session(title: "Long project", projectPath: "/fixture/project")
         for cycle in 0..<250 {

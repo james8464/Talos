@@ -130,18 +130,30 @@ struct OllamaClient {
                     request.timeoutInterval = 600
                     request.setValue("application/json", forHTTPHeaderField: "Content-Type")
 
-                    let messagePayload = messages.map { message -> [String: Any] in
+                    var messagePayload = [[String: Any]]()
+                    messagePayload.reserveCapacity(messages.count)
+                    for message in messages {
                         var value: [String: Any] = [
                             "role": message.role.chatRole,
                             "content": message.text,
                         ]
+                        if message.role == .tool, let receipt = message.fileReceipt {
+                            let args = receipt.arguments
+                            if settings.fileTools.accepts(receipt.name, arguments: args) {
+                                let function: [String: Any] = ["name": receipt.name, "arguments": args]
+                                messagePayload.append(["role": "assistant", "content": "",
+                                                       "tool_calls": [["function": function]]])
+                                value["role"] = "tool"
+                                value["tool_name"] = receipt.name
+                            }
+                        }
                         if settings.allowImages, message.role == .user || message.role == .tool {
                             let images = ImageLoader.ollamaBase64(paths: message.attachments, fingerprints: message.mediaFingerprints)
                             if !images.isEmpty {
                                 value["images"] = images
                             }
                         }
-                        return value
+                        messagePayload.append(value)
                     }
                     var payload: [String: Any] = [
                         "model": model,

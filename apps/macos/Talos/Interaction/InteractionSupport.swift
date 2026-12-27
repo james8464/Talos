@@ -3,6 +3,10 @@ import Foundation
 struct ComposerDraft {
     var text = ""
     var attachments: [URL] = []
+
+    func shouldClear(accepted: Bool, currentText: String, currentAttachments: [URL]) -> Bool {
+        accepted && text == currentText && attachments == currentAttachments
+    }
 }
 
 enum ResultSelection {
