@@ -1,4 +1,4 @@
-.PHONY: build release-local agent-live agent-edit agent-guided agent-capable agent-stress agent-smoke test test-xcode run project clean check ax-audit semantic-eval semantic-heldout localization-check localization-coverage localization-eval localization-test localization-format-eval
+.PHONY: build release-local agent-live agent-edit agent-guided agent-capable agent-stress agent-smoke test test-xcode run project clean check ax-audit semantic-eval semantic-heldout localization-check localization-coverage localization-eval localization-surfaces localization-test localization-format-eval
 
 QA_DIR := $(CURDIR)/apps/macos/.build/qa
 TEST_DERIVED_DATA := $(QA_DIR)/xctest
@@ -77,10 +77,10 @@ localization-format-eval:
 	$(SWIFT_QA) apps/macos/Tools/LocalizationFormatEval/main.swift -o "$(QA_DIR)/localization-format-eval"
 	"$(QA_DIR)/localization-format-eval" "$(QA_DIR)/localization-format.bundle"
 
-localization-eval:
+localization-eval localization-surfaces:
 	mkdir -p "$(QA_DIR)"
 	$(SWIFT_QA) apps/macos/Tools/LocalizationEval/main.swift -o "$(QA_DIR)/localization-eval"
-	"$(QA_DIR)/localization-eval" $(if $(APP), "$(APP)")
+	"$(QA_DIR)/localization-eval" $(if $(APP), "$(APP)") $(if $(filter localization-surfaces,$@),--surfaces-only)
 
 semantic-eval:
 	mkdir -p "$(QA_DIR)"

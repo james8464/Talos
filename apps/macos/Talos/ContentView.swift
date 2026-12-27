@@ -200,9 +200,6 @@ struct ContentView: View {
                 model.showGitPanel = true
             }
             #if DEBUG
-            if let surface = ProcessInfo.processInfo.environment["TALOS_TEST_SURFACE"] {
-                model.presentDebugSurface(surface)
-            }
             // Same-process presentation seam for visual inspection; never
             // compiled into Release and never executes the depicted tool.
             for await note in NotificationCenter.default.notifications(named: Notification.Name("Talos.DebugSurface")) {

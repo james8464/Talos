@@ -6,6 +6,7 @@ import Foundation
 //
 // Usage (from the repository root):
 //   make localization-eval
+//   make localization-surfaces   (background, no keyboard or clicks)
 //
 // Requires Accessibility permission for the terminal. Launches the built app
 // with AppleLanguages=fr, then visits the main window, menu bar, dialogs,
@@ -130,8 +131,9 @@ func french(_ key: String) -> String {
 
 let pageTitles = pageTitleKeys.map(french)
 
+let surfacesOnly = CommandLine.arguments.contains("--surfaces-only")
 let defaultApp = "apps/macos/.build/Build/Products/Debug/Talos.app"
-let appURL = URL(fileURLWithPath: CommandLine.arguments.dropFirst().first ?? defaultApp)
+let appURL = URL(fileURLWithPath: CommandLine.arguments.dropFirst().first(where: { $0 != "--surfaces-only" }) ?? defaultApp)
     .resolvingSymlinksInPath().standardizedFileURL
 guard Bundle(url: appURL)?.bundleIdentifier == bundleID else {
     print("APP_NOT_FOUND: \(appURL.path)")
@@ -145,7 +147,8 @@ var fixture: NSRunningApplication?
 let fixtureHome = FileManager.default.temporaryDirectory
     .appendingPathComponent("TalosLocalization-\(UUID().uuidString)", isDirectory: true)
     .resolvingSymlinksInPath()
-let workspace = fixtureHome.appendingPathComponent("Project", isDirectory: true)
+// Project names are user data. A catalog key here would look like untranslated UI.
+let workspace = fixtureHome.appendingPathComponent("TalosFixture", isDirectory: true)
 do {
     try FileManager.default.createDirectory(at: workspace, withIntermediateDirectories: true)
     let git = Process()
@@ -181,6 +184,7 @@ func launchApp(surface: String? = nil) -> NSRunningApplication? {
     launch.executableURL = URL(fileURLWithPath: "/usr/bin/open")
     var arguments = ["-n", "-a", appURL.path,
                      "--env", "HOME=\(fixtureHome.path)", "--env", "CFFIXED_USER_HOME=\(fixtureHome.path)"]
+    if surfacesOnly { arguments.insert("-g", at: 0) }
     if let surface { arguments += ["--env", "TALOS_TEST_SURFACE=\(surface)"] }
     arguments += ["--args", "-AppleLanguages", "(fr)", "-AppleLocale", "fr_FR",
                   "-workspacePath", workspace.path, "-localURL", "http://127.0.0.1:1",
@@ -212,11 +216,11 @@ guard let running = launchApp() else {
     print("APP_LAUNCH_FAILED")
     finish(1)
 }
-activate(running.processIdentifier)
+if !surfacesOnly { activate(running.processIdentifier) }
 var appElement: AXUIElement! = AXUIElementCreateApplication(running.processIdentifier)
 usleep(1_000_000)
 let fixtureHistory = fixtureHome.appendingPathComponent("Library/Application Support/Talos/sessions.json")
-for _ in 0..<40 where !FileManager.default.fileExists(atPath: fixtureHistory.path) { usleep(100_000) }
+for _ in 0..<200 where !FileManager.default.fileExists(atPath: fixtureHistory.path) { usleep(100_000) }
 guard FileManager.default.fileExists(atPath: fixtureHistory.path) else {
     print("Could not verify isolated chat storage. Stopping before UI interaction.")
     finish(1)
@@ -274,6 +278,46 @@ func collect(_ root: AXUIElement, page: String) -> (localized: Int, english: Int
     }
     walk(root, 0)
     return (localized, english, unlabeled, labels)
+}
+
+func reportResults() -> Never {
+    if violations.isEmpty {
+        print("FAILURES: 0")
+        finish(0)
+    }
+    print("FAILURES: \(violations.count)")
+    for violation in violations {
+        print("  [\(violation.page)] \(violation.message)")
+    }
+    finish(1)
+}
+
+func checkDialogs() {
+    checkHookedSurface("approval", name: "Approval Sheet", required: [
+        french("Allow Once"), french("Deny"),
+    ])
+    checkHookedSurface("elicitation", name: "MCP Elicitation", required: [
+        french("Decline"), french("Continue"),
+    ])
+    checkHookedSurface("sampling", name: "MCP Sampling", required: [
+        french("Decline"), french("Allow for This Session"),
+    ])
+    checkHookedSurface("recent", name: "Recent Documents", required: [french("Recent Documents")])
+    checkHookedSurface("provider", name: "Provider Editor", required: [french("Credential")])
+    checkHookedSurface("hooktrust", name: "Hook Trust", required: [
+        french("Trust this hook?"), french("Skip"),
+    ])
+    checkHookedSurface("mcpapp", name: "MCP App", required: [
+        french("Reload"), french("Close"),
+    ])
+}
+
+if surfacesOnly {
+    checkLabels(in: appElement, name: "Main", required: [
+        french("What should we work on?"), french("Send message"), french("Attach files"),
+    ])
+    checkDialogs()
+    reportResults()
 }
 
 // New task so the welcome screen is visible.
@@ -523,25 +567,35 @@ func checkHookedSurface(_ key: String, name: String, required: [String]) {
         violations.append(Violation(page: name, message: "App launch failed"))
         return
     }
-    activateIfNeeded(app)
+    if !surfacesOnly { activateIfNeeded(app) }
     let element = AXUIElementCreateApplication(app.processIdentifier)
-    usleep(1_200_000)
-    guard let window = windows(element).first else {
-        violations.append(Violation(page: name, message: "No window"))
-        terminateApp()
+    checkLabels(in: element, name: name, required: required)
+    if !surfacesOnly { dismissElement(element) }
+    terminateApp()
+}
+
+func checkLabels(in element: AXUIElement, name: String, required: [String]) {
+    // Sheets arrive asynchronously. Only record violations on the settled
+    // accessibility tree. Restrict the walk to this isolated app instance.
+    let deadline = Date().addingTimeInterval(20)
+    let previous = violations.count
+    while true {
+        violations.removeLast(violations.count - previous)
+        let result = collect(element, page: name)
+        let missing = required.filter { value in !result.labels.contains { $0.contains(value) } }
+        if !missing.isEmpty && Date() < deadline {
+            RunLoop.main.run(until: Date().addingTimeInterval(0.4))
+            continue
+        }
+        if !missing.isEmpty {
+            violations.append(Violation(page: name, message: "Missing French labels: \(missing.joined(separator: ", "))"))
+        }
+        if result.localized < 2 {
+            violations.append(Violation(page: name, message: "Too few French labels: \(result.localized)"))
+        }
+        print("SURFACE \(name) french=\(result.localized) english=\(result.english) unlabeled=\(result.unlabeled)")
         return
     }
-    let result = collect(window, page: name)
-    let missing = required.filter { value in !result.labels.contains { $0.contains(value) } }
-    if !missing.isEmpty {
-        violations.append(Violation(page: name, message: "Missing French labels: \(missing.joined(separator: ", "))"))
-    }
-    if result.localized < 2 {
-        violations.append(Violation(page: name, message: "Too few French labels: \(result.localized)"))
-    }
-    print("SURFACE \(name) french=\(result.localized) english=\(result.english) unlabeled=\(result.unlabeled)")
-    dismissElement(element)
-    terminateApp()
 }
 
 func activateIfNeeded(_ app: NSRunningApplication) {
@@ -549,23 +603,7 @@ func activateIfNeeded(_ app: NSRunningApplication) {
         .activate(options: [.activateAllWindows])
 }
 
-checkHookedSurface("approval", name: "Approval Sheet", required: [
-        french("Allow Once"), french("Deny"),
-    ])
-checkHookedSurface("elicitation", name: "MCP Elicitation", required: [
-        french("Decline"), french("Continue"),
-    ])
-checkHookedSurface("sampling", name: "MCP Sampling", required: [
-        french("Decline"), french("Allow for This Session"),
-    ])
-checkHookedSurface("recent", name: "Recent Documents", required: [french("Recent Documents")])
-checkHookedSurface("provider", name: "Provider Editor", required: [french("Credential")])
-checkHookedSurface("hooktrust", name: "Hook Trust", required: [
-        french("Trust this hook?"), french("Skip"),
-    ])
-checkHookedSurface("mcpapp", name: "MCP App", required: [
-        french("Reload"), french("Close"),
-    ])
+checkDialogs()
 
 // Restore the normal app for the Settings traversal.
 guard let relaunched = launchApp() else {
@@ -656,12 +694,4 @@ for page in pageTitles {
 }
 
 print("SETTINGS_START_PAGE: \(settingsTitle)")
-if violations.isEmpty {
-    print("FAILURES: 0")
-    finish(0)
-}
-print("FAILURES: \(violations.count)")
-for violation in violations {
-    print("  [\(violation.page)] \(violation.message)")
-}
-finish(1)
+reportResults()

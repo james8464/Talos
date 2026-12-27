@@ -340,6 +340,13 @@ final class AppModel: ObservableObject {
         Task {
             await refreshChoices()
             await reloadMCP()
+            #if DEBUG
+            // Initial discovery dismisses stale connector dialogs. Present the
+            // isolated UI fixture only after that cleanup has finished.
+            if let surface = ProcessInfo.processInfo.environment["TALOS_TEST_SURFACE"] {
+                presentDebugSurface(surface)
+            }
+            #endif
             await refreshGit()
             await refreshPluginCatalogs()
             resumeGoalAfterRelaunch()
