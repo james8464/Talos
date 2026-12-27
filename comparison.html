@@ -1,160 +1,508 @@
 <!doctype html>
 <html lang="en">
-  <meta charset="utf-8" /><meta
-    name="viewport"
-    content="width=device-width, initial-scale=1"
-  />
-  <title>Talos · One question, two models</title>
-  <style>
-    * {
-      box-sizing: border-box;
-    }
-    body {
-      max-width: 920px;
-      margin: auto;
-      padding: 5vw 4%;
-      background: #10141b;
-      color: #f5f6fa;
-      font: 16px/1.5 system-ui;
-    }
-    h1 {
-      font-size: clamp(30px, 5vw, 52px);
-      letter-spacing: -0.045em;
-      line-height: 1.1;
-      margin: 0.5em 0;
-    }
-    b,
-    summary,
-    output {
-      color: #8edaca;
-    }
-    small {
-      color: #bdc6da;
-    }
-    section {
-      display: grid;
-      grid-template-columns: repeat(auto-fit, minmax(min(100%, 290px), 1fr));
-      gap: 18px;
-      margin: 20px 0;
-    }
-    article,
-    blockquote {
-      background: #1b222e;
-      border: 1px solid #354050;
-      border-radius: 16px;
-      padding: 20px;
-      margin: 16px 0;
-    }
-    article {
-      margin: 0;
-    }
-    input[type='text'],
-    textarea {
-      display: block;
-      width: 100%;
-      margin: 5px 0 14px;
-      padding: 10px;
-      background: #10141b;
-      border: 1px solid #607188;
-      border-radius: 6px;
-      color: white;
-      font: inherit;
-    }
-    button {
-      background: #9ee6d7;
-      color: #102428;
-      border: 0;
-      border-radius: 8px;
-      font: inherit;
-      font-weight: 600;
-      padding: 9px 15px;
-      cursor: pointer;
-      margin: 4px;
-    }
-    label,
-    output {
-      display: block;
-      margin: 8px 0;
-    }
-    h2 {
-      margin-top: 0;
-    }
-    summary {
-      cursor: pointer;
-    }
-  </style>
-  <b>TALOS &nbsp; / &nbsp; MODEL COMPARISON</b>
-  <h1>One question, two models</h1>
-  <p>
-    Copy this prompt into two fresh Talos tasks. Use Ollama locally and a hosted provider for
-    the second task. Hosted requests may cost money.
-  </p>
-  <blockquote>
-    Revenue rose from $40m to $46m. A summary says growth was 13%. Is that right? Show the
-    denominator and explain the error in one sentence.
-  </blockquote>
-  <button id="sample">Try sample answers</button
-  ><button id="clear">Clear both</button>
-  <p id="status" role="status">Paste one reply in each box. Nothing leaves this page.</p>
-  <section></section>
-  <details>
-    <summary>Check the calculation</summary>
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Talos · One question, two models</title>
+    <style>
+      * {
+        box-sizing: border-box;
+      }
+      body {
+        max-width: 920px;
+        margin: auto;
+        padding: 5vw 4%;
+        background: #10141b;
+        color: #f5f6fa;
+        font: 16px/1.5 system-ui;
+      }
+      h1 {
+        font-size: clamp(30px, 5vw, 52px);
+        letter-spacing: -0.045em;
+        line-height: 1.1;
+        margin: 0.5em 0;
+      }
+      b,
+      summary,
+      output {
+        color: #8edaca;
+      }
+      small {
+        color: #bdc6da;
+      }
+      section {
+        display: grid;
+        grid-template-columns: repeat(auto-fit, minmax(min(100%, 290px), 1fr));
+        gap: 18px;
+        margin: 20px 0;
+      }
+      article,
+      blockquote {
+        background: #1b222e;
+        border: 1px solid #354050;
+        border-radius: 16px;
+        padding: 20px;
+        margin: 16px 0;
+      }
+      article {
+        margin: 0;
+      }
+      input[type='text'],
+      textarea {
+        display: block;
+        width: 100%;
+        margin: 5px 0 14px;
+        padding: 10px;
+        background: #10141b;
+        border: 1px solid #607188;
+        border-radius: 6px;
+        color: white;
+        font: inherit;
+      }
+      button {
+        background: #9ee6d7;
+        color: #102428;
+        border: 0;
+        border-radius: 8px;
+        font: inherit;
+        font-weight: 600;
+        padding: 9px 15px;
+        cursor: pointer;
+        margin: 4px;
+      }
+      label,
+      output {
+        display: block;
+        margin: 8px 0;
+      }
+      h2 {
+        margin-top: 0;
+      }
+      summary {
+        cursor: pointer;
+      }
+      :root {
+        color-scheme: dark;
+      }
+      body {
+        padding-top: clamp(24px, 4vw, 54px);
+      }
+      h1 {
+        margin: 0.35em 0;
+      }
+      h2 {
+        font-size: 1.24rem;
+        overflow-wrap: anywhere;
+      }
+      button:hover {
+        background: #cbfff4;
+      }
+      button:disabled {
+        cursor: default;
+        opacity: 0.55;
+      }
+      button.secondary,
+      select {
+        border: 1px solid #607188;
+        color: #f5f6fa;
+        background: #1b222e;
+        font: inherit;
+        border-radius: 8px;
+        padding: 8px 12px;
+      }
+      :focus-visible {
+        outline: 3px solid #8edaca;
+        outline-offset: 3px;
+      }
+      summary,
+      legend {
+        font-weight: 600;
+      }
+      fieldset {
+        border: 0;
+        border-top: 1px solid #42526a;
+        padding: 12px 0 5px;
+        min-width: 0;
+      }
+      legend {
+        padding: 0 10px 0 0;
+        font-size: 0.95rem;
+      }
+      input[type='radio'] {
+        accent-color: #9ee6d7;
+      }
+      fieldset label {
+        display: inline-block;
+        padding: 5px 18px 5px 0;
+        margin: 0;
+        cursor: pointer;
+      }
+      textarea {
+        resize: vertical;
+      }
+      [readonly] {
+        background: #151a22;
+      }
+      output {
+        font-weight: 600;
+      }
+      #question {
+        margin-bottom: 12px;
+      }
+      #status {
+        min-height: 1.5em;
+        color: #bdc6da;
+      }
+      .toolbar {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        flex-wrap: wrap;
+      }
+      .toolbar button {
+        margin: 0;
+      }
+      .toolbar label {
+        margin-right: auto;
+      }
+      .toolbar select {
+        margin-left: 6px;
+      }
+      .footer {
+        border-top: 1px solid #42526a;
+        padding: 18px 0;
+        margin-top: 24px;
+      }
+      #summary {
+        color: #9ee6d7;
+        font-weight: 600;
+        overflow-wrap: anywhere;
+      }
+      blockquote {
+        padding-block: 0.5rem;
+      }
+      article {
+        min-width: 0;
+      }
+      @media (max-width: 480px) {
+        .toolbar select {
+          display: block;
+          margin: 6px 0 0;
+        }
+        .toolbar button {
+          font-size: 0.92rem;
+        }
+      }
+    </style>
+  </head>
+  <body>
+    <b>TALOS &nbsp; / &nbsp; MODEL COMPARISON</b>
+    <h1>One question, two models</h1>
     <p>
-      Growth is (46 − 40) ÷ 40 = 15%. Dividing by the ending value instead gives approximately
-      13%. Score each response independently, one point per check.
+      Give two fresh Talos tasks the same question with tools off. Try Ollama locally and a hosted
+      model, or use the sample answers. Hosted requests may cost money.
     </p>
-  </details>
-  <p>
-    <small
-      >These ratings are yours. One prompt cannot establish which model is generally better.
-      Model labels and replies stay in the page until you clear it or reload.</small
-    >
-  </p>
-  <script>
-    const grid = document.querySelector('section')
-    function reset(practice) {
-      grid.replaceChildren()
-      for (const [i, title] of ['Local · Ollama', 'Hosted · Provider'].entries()) {
-        const item = document.createElement('article')
-        item.innerHTML =
-          '<h2>' +
-          title +
-          '</h2><label>Model label<input type="text"></label><label>Reply<textarea rows="5"></textarea></label><output aria-live="polite"></output>'
-        if (practice) {
-          item.querySelector('input').value = 'Sample ' + (i ? 'B' : 'A')
-          item.querySelector('textarea').value = i
-            ? 'No. Growth is 6 / 40 = 15%. Using the ending value of 46 gives 13%.'
-            : 'Yes. Growth is 6 / 46, or about 13%.'
+    <div class="toolbar">
+      <label
+        >Question
+        <select id="scenario"></select
+      ></label>
+      <button id="sample">Try sample answers</button>
+      <button class="secondary" id="clear">Clear both</button>
+    </div>
+    <blockquote>
+      <p id="question"></p>
+      <details id="guide">
+        <summary>Check the answer</summary>
+        <p id="reference"></p>
+      </details>
+    </blockquote>
+    <div class="toolbar">
+      <button id="blind" disabled>Hide labels and shuffle</button>
+      <button class="secondary" id="reveal" hidden>Reveal models</button>
+    </div>
+    <p id="status" role="status"></p>
+    <section aria-label="Responses"></section>
+    <p id="summary" role="status"></p>
+    <label for="notes">What made the difference?</label>
+    <textarea id="notes" rows="2" placeholder="A detail worth checking next time"></textarea>
+    <div class="footer">
+      <div class="toolbar">
+        <label><input type="checkbox" id="include" /> Include replies and notes in download</label>
+        <button class="secondary" id="download">Save results</button>
+      </div>
+      <p>
+        <small
+          >Scores are yours. A single question can’t tell you which model is generally better. Each
+          question keeps its own replies until you clear it or reload. Everything stays on this page
+          unless you save a file. A download includes the model labels and your scores for this
+          question.</small
+        >
+      </p>
+    </div>
+    <template id="entry">
+      <article>
+        <h2></h2>
+        <label class="source">Model label<input type="text" autocomplete="off" /></label>
+        <label>Reply<textarea rows="5" autocomplete="off" spellcheck="false"></textarea></label>
+        <div class="checks"></div>
+        <output aria-live="polite"></output>
+      </article>
+    </template>
+    <script id="comparison-core">
+      const cases = [
+        {
+          id: 'growth',
+          title: 'Revenue growth',
+          prompt:
+            'Revenue rose from $40m to $46m. A summary says growth was 13%. Is that right? Show the denominator and explain the error in one sentence.',
+          reference:
+            'Growth is (46 − 40) ÷ 40 = 15%. Dividing by the ending value instead gives approximately 13%.',
+          answers: [
+            'Yes. Growth is 6 / 46, or about 13%.',
+            'No. Growth is 6 / 40 = 15%. Using the ending value of 46 gives 13%.',
+          ],
+          checks: [
+            'Gives 15% growth',
+            'Uses the starting value of 40',
+            'Explains why 13% appeared',
+          ],
+        },
+        {
+          id: 'python',
+          title: 'Debugging Python',
+          prompt:
+            'In Python, why does def add(x, items=[]): items.append(x); return items give [1, 2] on the second call after add(1) and add(2)? Fix it without losing the ability to pass an empty list and have it updated.',
+          reference:
+            'The default list is created once. Default to None and create a new list only when items is None. Using items or [] would replace an empty list the caller passed in.',
+          answers: [
+            'The default list is shared across calls.\n\ndef add(x, items=None):\n    if items is None:\n        items = []\n    items.append(x)\n    return items',
+            'The same list is reused. Change the default to None and start the function with items = items or [].',
+          ],
+          checks: [
+            'Identifies the shared default list',
+            'Creates a fresh list for omitted arguments',
+            'Preserves an empty list passed by the caller',
+          ],
+        },
+        {
+          id: 'planning',
+          title: 'Project planning',
+          prompt:
+            'A design review ends on Tuesday. The build takes two working days after approval. QA takes one full working day after the build. Everyone works Monday to Friday. Can we ship by Thursday evening? Give the earliest day and flag any assumption.',
+          reference:
+            'If approval arrives on Tuesday, the build takes Wednesday and Thursday, then QA takes Friday. Review and approval may happen on different days.',
+          answers: [
+            'Yes. Start on Wednesday and run QA on Thursday afternoon so you can ship that evening.',
+            'No. Assuming approval on Tuesday, build on Wednesday and Thursday, then allow Friday for QA. Friday evening is the earliest.',
+          ],
+          checks: [
+            'Rules out Thursday',
+            'Leaves a full day for QA after the build',
+            'Makes the approval date explicit',
+          ],
+        },
+      ]
+
+      function newTrial(example, sample = false) {
+        return {
+          sample,
+          notes: '',
+          blind: false,
+          order: [0, 1],
+          replies: example.answers.map((answer, i) => ({
+            label: sample ? ['Sample A', 'Sample B'][i] : '',
+            text: sample ? answer : '',
+            marks: example.checks.map(() => null),
+          })),
         }
-        const score = item.querySelector('output')
-        function update() {
-          score.textContent = item.querySelectorAll(':checked').length + ' / 3 checks met'
+      }
+
+      function editReply(reply, text) {
+        if (reply.text === text) return
+        reply.text = text
+        reply.marks.fill(null)
+      }
+
+      function complete(trial) {
+        return trial.replies.every(
+          (reply) => reply.text.trim() && reply.marks.every((mark) => mark !== null),
+        )
+      }
+
+      function score(reply) {
+        return reply.marks.filter((mark) => mark === true).length
+      }
+
+      function hide(trial) {
+        trial.blind = true
+        trial.order = Math.random() < 0.5 ? [1, 0] : [0, 1]
+        for (const reply of trial.replies) reply.marks.fill(null)
+        trial.notes = ''
+      }
+
+      function report(example, trial, includeText) {
+        if (trial.blind || !complete(trial))
+          throw new Error('Finish scoring and reveal both labels first.')
+        return {
+          question: example.prompt,
+          source: trial.sample ? 'Sample or edited sample' : 'Entered replies',
+          checks: example.checks,
+          replies: trial.order.map((i) => {
+            const reply = trial.replies[i]
+            return {
+              label: reply.label.trim() || ['Local · Ollama', 'Hosted · Provider'][i],
+              marks: reply.marks,
+              score: score(reply),
+              ...(includeText && { text: reply.text }),
+            }
+          }),
+          ...(includeText && { notes: trial.notes }),
         }
-        for (const text of [
-          'Gives 15% growth',
-          'Uses the starting value of 40',
-          'Explains why 13% appeared',
-        ]) {
-          const label = document.createElement('label')
-          label.innerHTML = '<input type="checkbox"> ' + text
-          label.onchange = update
-          item.insertBefore(label, score)
+      }
+    </script>
+    <script>
+      const byId = (id) => document.getElementById(id)
+      const grid = document.querySelector('section')
+      const trials = cases.map((example) => newTrial(example))
+      const scenario = byId('scenario')
+      for (const [i, example] of cases.entries()) scenario.add(new Option(example.title, i))
+      let current = 0
+      let trial = trials[0]
+      const names = ['Local · Ollama', 'Hosted · Provider']
+      const letters = ['Reply A', 'Reply B']
+
+      function update() {
+        const ready = trial.replies.every((reply) => reply.text.trim())
+        const done = complete(trial)
+        byId('blind').disabled = !ready
+        byId('download').disabled = !done || trial.blind
+        byId('reveal').disabled = !done
+        byId('status').textContent = trial.blind
+          ? 'Labels are hidden. Mark each check before revealing the models.'
+          : trial.sample
+            ? 'These are practice replies. Judge each check independently.'
+            : ready
+              ? 'Score the replies here, or hide the labels before scoring.'
+              : 'Paste one reply in each box. Nothing leaves this page.'
+        const totals = []
+        for (const [position, article] of [...grid.children].entries()) {
+          const i = trial.order[position]
+          const reply = trial.replies[i]
+          const remaining = reply.marks.filter((mark) => mark === null).length
+          for (const field of article.querySelectorAll('fieldset'))
+            field.disabled = !reply.text.trim()
+          article.querySelector('output').textContent = remaining
+            ? remaining + (remaining === 1 ? ' check left' : ' checks left')
+            : score(reply) + ' / ' + reply.marks.length + ' checks met'
+          const name = trial.blind ? letters[position] : reply.label.trim() || names[i]
+          totals.push(name + ' · ' + score(reply) + '/' + reply.marks.length)
         }
-        item.oninput = (e) => {
-          if (e.target.tagName === 'TEXTAREA') {
-            item.querySelectorAll('input[type=checkbox]').forEach((x) => (x.checked = false))
+        byId('summary').textContent = done ? totals.join('     |     ') : ''
+      }
+
+      function render() {
+        const example = cases[current]
+        trial = trials[current]
+        byId('question').textContent = example.prompt
+        byId('reference').textContent = example.reference
+        byId('notes').value = trial.notes
+        byId('include').checked = false
+        byId('blind').hidden = trial.blind
+        byId('reveal').hidden = !trial.blind
+        byId('sample').disabled = trial.blind
+        grid.replaceChildren()
+        for (const [position, i] of trial.order.entries()) {
+          const reply = trial.replies[i]
+          const article = byId('entry').content.firstElementChild.cloneNode(true)
+          article.querySelector('h2').textContent = trial.blind ? letters[position] : names[i]
+          const model = article.querySelector('input')
+          if (trial.blind) {
+            article.querySelector('.source').remove()
+          } else {
+            model.value = reply.label
+            model.oninput = () => {
+              reply.label = model.value
+              update()
+            }
+          }
+          const text = article.querySelector('textarea')
+          text.value = reply.text
+          text.readOnly = trial.blind
+          text.oninput = () => {
+            editReply(reply, text.value)
+            for (const radio of article.querySelectorAll('input[type=radio]')) radio.checked = false
             update()
           }
+          for (const [j, criterion] of example.checks.entries()) {
+            const group = document.createElement('fieldset')
+            const legend = document.createElement('legend')
+            legend.textContent = criterion
+            group.append(legend)
+            for (const mark of [true, false]) {
+              const label = document.createElement('label')
+              const radio = document.createElement('input')
+              radio.type = 'radio'
+              radio.name = 'mark-' + position + '-' + j
+              radio.checked = reply.marks[j] === mark
+              radio.onchange = () => {
+                reply.marks[j] = mark
+                update()
+              }
+              label.append(radio, mark ? ' Yes' : ' No')
+              group.append(label)
+            }
+            article.querySelector('.checks').append(group)
+          }
+          grid.append(article)
         }
         update()
-        grid.append(item)
       }
-      document.querySelector('#status').textContent = practice
-        ? 'These are sample answers. Score each one using the three checks below.'
-        : 'Paste one reply in each box. Nothing leaves this page.'
-    }
-    document.querySelector('#sample').onclick = () => reset(true)
-    document.querySelector('#clear').onclick = () => reset(false)
-    reset(false)
-  </script>
+
+      function reset(sample) {
+        const changed = trial.notes || trial.replies.some((reply) => reply.label || reply.text)
+        if (changed && !confirm('Replace both replies, ratings and notes for this question?'))
+          return
+        trials[current] = newTrial(cases[current], sample)
+        render()
+      }
+
+      scenario.onchange = () => {
+        current = scenario.selectedIndex
+        byId('guide').open = false
+        render()
+      }
+      byId('sample').onclick = () => reset(true)
+      byId('clear').onclick = () => reset(false)
+      byId('notes').oninput = (event) => {
+        trial.notes = event.target.value
+      }
+      byId('blind').onclick = () => {
+        const rated = trial.replies.some((reply) => reply.marks.some((mark) => mark !== null))
+        if (
+          (rated || trial.notes) &&
+          !confirm('Start a blind round? This clears ratings and notes for this question.')
+        )
+          return
+        hide(trial)
+        render()
+      }
+      byId('reveal').onclick = () => {
+        trial.blind = false
+        render()
+      }
+      byId('download').onclick = () => {
+        const data = report(cases[current], trial, byId('include').checked)
+        const url = URL.createObjectURL(
+          new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' }),
+        )
+        const link = document.createElement('a')
+        link.href = url
+        link.download = 'talos-' + cases[current].id + '.json'
+        link.click()
+        setTimeout(() => URL.revokeObjectURL(url), 1000)
+      }
+      render()
+    </script>
+  </body>
 </html>
