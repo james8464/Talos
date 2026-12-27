@@ -1,16 +1,18 @@
 # Talos
 
-A native macOS agent client for the models you choose. Talos is a wrapper: it
-does not add a persona or system prompt of its own. Answers are labeled with the
-model that produced them.
+Talos is a Mac client for Ollama, OpenAI, Anthropic, Gemini and OpenCode Go. Each answer shows which model wrote it. Talos adds no persona or system prompt of its own.
 
-## What is included
+[Build on macOS](#build) · [Projects and tools](#projects-and-tools) · [Privacy](#privacy)
 
-- See [`PARITY_MATRIX.md`](PARITY_MATRIX.md) for the cross-tool feature audit
-  and [`HIG_AUDIT.md`](HIG_AUDIT.md) for the Apple Human Interface Guidelines
-  audit (with [`VOICEOVER_AUDIT.md`](VOICEOVER_AUDIT.md) for the spoken pass,
-  [`INCLUSION_AUDIT.md`](INCLUSION_AUDIT.md) for the inclusion review, and
-  [`LOCALIZATION.md`](LOCALIZATION.md) for English/French localization)
+## Compare two models
+
+Download the [comparison worksheet](comparison.html) and open it locally. It includes a financial question, the arithmetic behind the answer and two sample responses. You can score the samples offline without an API key.
+
+To run your own comparison, start one task with Ollama and a second with a hosted model. Give both the same question with tools off. Copy each response and model label into the worksheet, then score the arithmetic separately from the explanation. Hosted requests go to your provider and may incur charges.
+
+<details>
+<summary>Full list of models, tools and integrations</summary>
+
 - Local models through Ollama, plus OpenCode Go, OpenAI, Anthropic, and Google Gemini
 - OpenCode Go subscription import from the local OpenCode login, with live
   context, vision, and reasoning metadata; chat-completions, Responses, and
@@ -102,6 +104,8 @@ model that produced them.
 - Session persistence with archive, fork, rename, retry, and edit-and-resend
 - Persisted message lineage with retry, edit, and fork for any selected message
 - Notifications, appearance controls, and a native sidebar Settings window
+
+</details>
 
 ## Build
 
@@ -214,10 +218,13 @@ Open a folder from the folder menu in the toolbar. The project folder becomes
 the workspace for shell commands, file edits, search, documents, and the file
 browser. Tools are provided by Talos, not by the model.
 
-One-shot commands, background shells and interactive terminals use the same
-filesystem and network policy. A policy change starts a fresh terminal on the
-next call. Already launched background jobs retain their original policy.
-Native file edits check the selected sandbox and workspace directly. Computer use requires macOS Accessibility and Screen
+One-shot commands, background shells and interactive terminals share the same
+filesystem and network policy. In read-only and workspace-write modes,
+`sandbox-exec` restricts commands and denies network access unless enabled.
+A policy change starts a fresh terminal on the next call. Already launched
+background jobs retain their original policy. Native file edits check the
+selected sandbox and workspace directly. Computer use requires macOS
+Accessibility and Screen
 Recording permissions.
 
 ## Long-running goals
@@ -263,8 +270,6 @@ Local requests go only to the Ollama server configured in Settings. Hosted
 requests use the selected provider or a personal specialist’s configured provider. Keys stay in the macOS Keychain. The
 repository contains no credentials or prompt history.
 
-See [CODEX_PARITY.md](CODEX_PARITY.md) for the honest feature-by-feature status.
-
 ## Read-only specialist agents
 
 Use `/agents` to inspect configured specialists and `/subagent @test-review Check coverage` to select one. Add a JSON array to `.talos/agents.json` in the workspace. Ask Talos to delegate by name, for example “Have test-review inspect the test suite.” A model can select a specialist with `"agent":"test-review"` on a `subagent` call or an individual `fanout` task.
@@ -285,3 +290,7 @@ The tool list is required. Use `[]` for reasoning only. The other supported tool
 Personal agents live in `~/Library/Application Support/Talos/agents.json` and take precedence over project entries with the same name. Only personal entries can specify both `provider` and `model`, for example `"provider":"local","model":"qwen3:8b-16k"`. Use an enabled model's exact ID and one of `local`, `openCode`, `openAI`, `anthropic`, or `gemini`. This authorizes sending delegated tasks, instructions and results to that configured endpoint, which can incur charges. Missing models fail the task. Omit both fields to inherit the parent's selection. Project entries requesting either field are ignored.
 
 Use lowercase names of up to 40 letters, digits, underscores or hyphens, starting with a letter or digit. Each file accepts up to 16 profiles and 64 KiB. Keep descriptions on one line up to 160 characters and instructions within 8,000 characters. Avoid symlinks. The personal file must belong to you and cannot be writable by group or others.
+
+## Development notes
+
+[Feature coverage](CODEX_PARITY.md) · [Tool comparisons](PARITY_MATRIX.md) · [Mac interface](HIG_AUDIT.md) · [VoiceOver](VOICEOVER_AUDIT.md) · [Accessibility review](INCLUSION_AUDIT.md) · [English and French](LOCALIZATION.md)
