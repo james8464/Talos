@@ -1,6 +1,26 @@
 {
   "sourceLanguage" : "en",
   "strings" : {
+    "Chronicle couldn’t read or save suggestions. Check the file in Application Support before clearing this list." : {
+      "localizations" : {
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Chronicle n’a pas pu lire ou enregistrer les suggestions. Vérifiez le fichier dans Application Support avant d’effacer cette liste."
+          }
+        }
+      }
+    },
+    "Chronicle couldn’t read or save history. Check the file in Application Support before clearing this list." : {
+      "localizations" : {
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Chronicle n’a pas pu lire ou enregistrer l’historique. Vérifiez le fichier dans Application Support avant d’effacer cette liste."
+          }
+        }
+      }
+    },
     "Remove attachments before using this command." : {
       "localizations" : {
         "fr" : {

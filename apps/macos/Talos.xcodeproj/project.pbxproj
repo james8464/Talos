@@ -12,8 +12,10 @@
 		01BB877537B6C27C319284E8 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = 6F1D3A23373E9D4769CE737C /* Assets.xcassets */; };
 		0358BE42AA67F81EF744796C /* NotificationManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = AB3F50B3322DC5E3B5800DAC /* NotificationManager.swift */; };
 		076F808FEA9D6F814F74091B /* RecentDocuments.swift in Sources */ = {isa = PBXBuildFile; fileRef = 63B60B628401DD1C3EF24B9D /* RecentDocuments.swift */; };
+		08DC68011E2C5225A95E772C /* ClientBehaviorTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = FE943226EAAA4012205D9401 /* ClientBehaviorTests.swift */; };
 		097751808748B85CF6F8E7AC /* Profiles.swift in Sources */ = {isa = PBXBuildFile; fileRef = DD45CF04EACBD4E18E45E631 /* Profiles.swift */; };
 		0D36B1445EBC404D2C6FCBA8 /* InteractionSupport.swift in Sources */ = {isa = PBXBuildFile; fileRef = B7F4719D8C538C1C970A157E /* InteractionSupport.swift */; };
+		1150C50336480A359AB1A9C5 /* MCPTransportTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1B2A81AF1AE632A1EA069776 /* MCPTransportTests.swift */; };
 		15572E4AD7A94FCEFEF84540 /* Browser.swift in Sources */ = {isa = PBXBuildFile; fileRef = E7B85C1FB17725B76F534C9F /* Browser.swift */; };
 		15597BD15D8A6CBA5162EAA9 /* EditHistory.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4930BB22E4EE505031A8F28C /* EditHistory.swift */; };
 		155C78F8DBC0B4061DBDB180 /* ChatTitle.swift in Sources */ = {isa = PBXBuildFile; fileRef = 495D8B51D77E3853B0CBA31B /* ChatTitle.swift */; };
@@ -33,6 +35,7 @@
 		2BDF65C4A2E23AE5CA35FC97 /* Keychain.swift in Sources */ = {isa = PBXBuildFile; fileRef = EB1A617E407672D5729425D2 /* Keychain.swift */; };
 		2D8A0471734DB5FDB9BC3292 /* AppModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = C09A4D0139081FED1D948312 /* AppModel.swift */; };
 		2F50C63A33382250F260EDF6 /* TerminalSession.swift in Sources */ = {isa = PBXBuildFile; fileRef = A3D88102816CA6291EAA2799 /* TerminalSession.swift */; };
+		2F7B8D4F99F7120A5D3189EC /* MCPOAuthTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = BCB946349BA0384170BDFAE5 /* MCPOAuthTests.swift */; };
 		31AB57F45839C834725A3158 /* Reviewer.swift in Sources */ = {isa = PBXBuildFile; fileRef = 23521B5CDB48331307D2ED62 /* Reviewer.swift */; };
 		31E4245E78C0CE197E6A68A5 /* ToolError.swift in Sources */ = {isa = PBXBuildFile; fileRef = 46EB274032108AAF5CC3D8D1 /* ToolError.swift */; };
 		336150886A4941BEF0E6EC73 /* talos-browser in Resources */ = {isa = PBXBuildFile; fileRef = FE822F223CAD671BF9262542 /* talos-browser */; };
@@ -80,6 +83,7 @@
 		7303483ABDE8FC03103598CA /* ConversationBranching.swift in Sources */ = {isa = PBXBuildFile; fileRef = D85CFBCEEBB16E2023311980 /* ConversationBranching.swift */; };
 		737E97943AA6FFC01F40B5B5 /* PatchPreview.swift in Sources */ = {isa = PBXBuildFile; fileRef = B464E9E7EAD788D3F2EF190F /* PatchPreview.swift */; };
 		7579931D882CDC4F9BA0AF37 /* Browser.swift in Sources */ = {isa = PBXBuildFile; fileRef = E7B85C1FB17725B76F534C9F /* Browser.swift */; };
+		787E1DEFD760D9C801093288 /* Chronicle.swift in Sources */ = {isa = PBXBuildFile; fileRef = 181A45AAE1E910EB7D6860D2 /* Chronicle.swift */; };
 		7F75F76F4697C6ECB25A8018 /* TalosNativeHost.swift in Sources */ = {isa = PBXBuildFile; fileRef = 673871726683A02E29B248D2 /* TalosNativeHost.swift */; };
 		81DD105183E04EF596053D2A /* GitHubAndCodeTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8BFD96E48057D03058391BA5 /* GitHubAndCodeTests.swift */; };
 		8376AF2580F51C3E782EBAB0 /* ComputerGeometry.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2528A37475A6C48DC2F02E91 /* ComputerGeometry.swift */; };
@@ -90,6 +94,7 @@
 		8AF1E3B9F064D58D1A0C8D37 /* ToolError.swift in Sources */ = {isa = PBXBuildFile; fileRef = 46EB274032108AAF5CC3D8D1 /* ToolError.swift */; };
 		8BE9B17882E19D4CCC8FA01C /* Tools.swift in Sources */ = {isa = PBXBuildFile; fileRef = 01B5B87B005EEE76F31442B1 /* Tools.swift */; };
 		8DD2523B88DEEA7DFB474167 /* BackgroundCommands.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0F536745C868208D2358D102 /* BackgroundCommands.swift */; };
+		8F38DA790B07BE0E08285617 /* MCPPluginHookTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = BF0D6FAB433F9D83A9B4F17E /* MCPPluginHookTests.swift */; };
 		91D29551CE36F03F46F1FBDF /* MemorySettings.swift in Sources */ = {isa = PBXBuildFile; fileRef = 18E43F6139C6EA5473A00032 /* MemorySettings.swift */; };
 		93712C836782C1F3CD52AE6D /* GitHubService.swift in Sources */ = {isa = PBXBuildFile; fileRef = FCEB256A964F9C1DC758004A /* GitHubService.swift */; };
 		943C3C89AC2AF2C1004459B1 /* Keychain.swift in Sources */ = {isa = PBXBuildFile; fileRef = EB1A617E407672D5729425D2 /* Keychain.swift */; };
@@ -220,6 +225,7 @@
 		181A45AAE1E910EB7D6860D2 /* Chronicle.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Chronicle.swift; sourceTree = "<group>"; };
 		18B7BFA8E713D7A867DA4FA5 /* ModelPicker.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ModelPicker.swift; sourceTree = "<group>"; };
 		18E43F6139C6EA5473A00032 /* MemorySettings.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MemorySettings.swift; sourceTree = "<group>"; };
+		1B2A81AF1AE632A1EA069776 /* MCPTransportTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MCPTransportTests.swift; sourceTree = "<group>"; };
 		1CA5DE7493F119035D29639A /* FunctionalSupport.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FunctionalSupport.swift; sourceTree = "<group>"; };
 		1DF028BB68DAA4ADAD16D9C5 /* MessageRow.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MessageRow.swift; sourceTree = "<group>"; };
 		1F7E4F11C95066F94514B237 /* Localizable.xcstrings */ = {isa = PBXFileReference; lastKnownFileType = text.json.xcstrings; path = Localizable.xcstrings; sourceTree = "<group>"; };
@@ -299,10 +305,12 @@
 		B196A39265E01E042AADBA90 /* WorktreePanel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WorktreePanel.swift; sourceTree = "<group>"; };
 		B464E9E7EAD788D3F2EF190F /* PatchPreview.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PatchPreview.swift; sourceTree = "<group>"; };
 		B7F4719D8C538C1C970A157E /* InteractionSupport.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = InteractionSupport.swift; sourceTree = "<group>"; };
+		BCB946349BA0384170BDFAE5 /* MCPOAuthTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MCPOAuthTests.swift; sourceTree = "<group>"; };
 		BD0D8CB4E3107DD1D9D04F0C /* Talos.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = Talos.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		BD87A8D141E5519957DF9799 /* ProjectSidebar.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ProjectSidebar.swift; sourceTree = "<group>"; };
 		BDE40BA2F2E62D3115E531DD /* UsageStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = UsageStore.swift; sourceTree = "<group>"; };
 		BEB6B7E92BE795429BBED743 /* AuditExport.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AuditExport.swift; sourceTree = "<group>"; };
+		BF0D6FAB433F9D83A9B4F17E /* MCPPluginHookTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MCPPluginHookTests.swift; sourceTree = "<group>"; };
 		BF472F920712310435A9FBBC /* libTalosToolParser.a */ = {isa = PBXFileReference; explicitFileType = archive.ar; includeInIndex = 0; path = libTalosToolParser.a; sourceTree = BUILT_PRODUCTS_DIR; };
 		C071AAB0BC249FF7BE997AB4 /* ToolParserTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ToolParserTests.swift; sourceTree = "<group>"; };
 		C09A4D0139081FED1D948312 /* AppModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppModel.swift; sourceTree = "<group>"; };
@@ -329,6 +337,7 @@
 		FCEB256A964F9C1DC758004A /* GitHubService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GitHubService.swift; sourceTree = "<group>"; };
 		FE7DBC90152307B91B738B5B /* CDPClient.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CDPClient.swift; sourceTree = "<group>"; };
 		FE822F223CAD671BF9262542 /* talos-browser */ = {isa = PBXFileReference; lastKnownFileType = folder; name = "talos-browser"; path = "Extension/talos-browser"; sourceTree = SOURCE_ROOT; };
+		FE943226EAAA4012205D9401 /* ClientBehaviorTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ClientBehaviorTests.swift; sourceTree = "<group>"; };
 		FF4B873D57B89E8FF370F490 /* PluginAndMCPTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PluginAndMCPTests.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
@@ -378,10 +387,14 @@
 			children = (
 				85A8A7684F2C6065821F2EB5 /* AgentLoopTests.swift */,
 				57FFC268E57C35B3D21966D4 /* CDPClientTests.swift */,
+				FE943226EAAA4012205D9401 /* ClientBehaviorTests.swift */,
 				1CA5DE7493F119035D29639A /* FunctionalSupport.swift */,
 				8BFD96E48057D03058391BA5 /* GitHubAndCodeTests.swift */,
 				561570CF19C41931C21817FA /* InteractionTests.swift */,
 				5B431C97A4A66877C1F206F2 /* LongRunningStateTests.swift */,
+				BCB946349BA0384170BDFAE5 /* MCPOAuthTests.swift */,
+				BF0D6FAB433F9D83A9B4F17E /* MCPPluginHookTests.swift */,
+				1B2A81AF1AE632A1EA069776 /* MCPTransportTests.swift */,
 				FF4B873D57B89E8FF370F490 /* PluginAndMCPTests.swift */,
 				3C3163F47F7BE511D1036464 /* ProjectAndTitleTests.swift */,
 				F0840DCAAE846EDFFBCCA2D8 /* ProviderIntegrationTests.swift */,
@@ -710,6 +723,8 @@
 				B04F862ED5BAFF074477E119 /* CDPClient.swift in Sources */,
 				4FF523A74191994CBA75B66D /* CDPClientTests.swift in Sources */,
 				155C78F8DBC0B4061DBDB180 /* ChatTitle.swift in Sources */,
+				787E1DEFD760D9C801093288 /* Chronicle.swift in Sources */,
+				08DC68011E2C5225A95E772C /* ClientBehaviorTests.swift in Sources */,
 				2B528A15D3ECBBE34FC9A2EA /* ComputerActivity.swift in Sources */,
 				279F34F7AE7EDA5380E896F2 /* ComputerGeometry.swift in Sources */,
 				43711B340CEB16F2C85D205B /* ConversationBranching.swift in Sources */,
@@ -728,7 +743,10 @@
 				CC7D0EDE4DD4AC9D89FC5F56 /* LocalImplementation.swift in Sources */,
 				F702959FCA6D00BB04133D63 /* LongRunningStateTests.swift in Sources */,
 				EE636D85A661BAC64064BAFD /* MCP.swift in Sources */,
+				2F7B8D4F99F7120A5D3189EC /* MCPOAuthTests.swift in Sources */,
+				8F38DA790B07BE0E08285617 /* MCPPluginHookTests.swift in Sources */,
 				45E629F31F71FDD99F43C671 /* MCPServerConfig.swift in Sources */,
+				1150C50336480A359AB1A9C5 /* MCPTransportTests.swift in Sources */,
 				EF018F3EA00930AD2CDB27F0 /* ManagedPolicy.swift in Sources */,
 				6AB784A9BF16C3AF2F2B69D1 /* MemoryStore.swift in Sources */,
 				58FA9EF4C6E83585FC39E9DE /* Models.swift in Sources */,

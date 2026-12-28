@@ -62,6 +62,14 @@ struct ChronicleSettingsView: View {
                 Text("Chronicle stays on this Mac. It stores short activity summaries and rule-based suggestions only; nothing is sent to a server. Suggestions appear as a dismissible strip above the composer.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
+                if model.chronicle.historyUnavailable {
+                    Text("Chronicle couldn’t read or save history. Check the file in Application Support before clearing this list.")
+                        .foregroundStyle(.red)
+                }
+                if model.chronicle.suggestionsUnavailable {
+                    Text("Chronicle couldn’t read or save suggestions. Check the file in Application Support before clearing this list.")
+                        .foregroundStyle(.red)
+                }
                 HStack {
                     Button("Generate Suggestions Now") {
                         model.chronicle.generateSuggestions()
@@ -70,11 +78,11 @@ struct ChronicleSettingsView: View {
                     Button("Clear History") {
                         model.chronicle.clearHistory()
                     }
-                    .disabled(model.chronicle.events.isEmpty)
+                    .disabled(model.chronicle.events.isEmpty && !model.chronicle.historyUnavailable)
                     Button("Clear Suggestions") {
                         model.chronicle.clearSuggestions()
                     }
-                    .disabled(model.chronicle.suggestions.isEmpty)
+                    .disabled(model.chronicle.suggestions.isEmpty && !model.chronicle.suggestionsUnavailable)
                 }
             }
 

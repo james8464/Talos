@@ -90,6 +90,7 @@ targets:
       - path: Talos/CDPClient.swift
       - path: Talos/SemanticIndex.swift
       - path: Talos/LSPService.swift
+      - path: Talos/Chronicle.swift
       - path: Talos/PDFLoader.swift
       - path: Talos/ImageLoader.swift
     dependencies:

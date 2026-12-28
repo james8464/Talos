@@ -40,6 +40,7 @@ enum PDFLoader {
         }
         var combined = pieces.joined(separator: "\n\n")
         var truncated = document.pageCount > pagesToRead
+        let maxCharacters = max(0, maxCharacters)
         if combined.count > maxCharacters {
             combined = String(combined.prefix(maxCharacters))
             truncated = true
@@ -59,7 +60,9 @@ enum PDFLoader {
             guard remaining > 0,
                   let extract = text(path: path, fingerprints: fingerprints, maxCharacters: remaining) else { continue }
             guard !extract.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-                sections.append("[\(URL(fileURLWithPath: path).lastPathComponent): no selectable text on \(extract.pageCount) page(s)]")
+                let section = "[\(URL(fileURLWithPath: path).lastPathComponent): no selectable text on \(extract.pageCount) page(s)]"
+                sections.append(section)
+                remaining -= min(section.count, remaining)
                 continue
             }
             var section = "[\(URL(fileURLWithPath: path).lastPathComponent), \(extract.pageCount) page(s)]\n\(extract.text)"
@@ -83,6 +86,7 @@ enum PDFLoader {
               let document = PDFDocument(data: data) else {
             return []
         }
+        guard maxDimension.isFinite, maxDimension >= 1, maxDimension <= 8_192, maxBytes > 0 else { return [] }
         var images: [ImagePayload] = []
         let pages = min(document.pageCount, max(1, maxPages))
         for index in 0..<pages {

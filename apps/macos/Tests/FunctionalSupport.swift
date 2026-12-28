@@ -41,9 +41,14 @@ struct TestWorkspace {
 struct MockHTTPResponse {
     let status: Int
     let data: Data
+    let headers: [String: String]
     init(_ status: Int = 200, _ object: Any) throws {
+        self.init(status, data: try JSONSerialization.data(withJSONObject: object))
+    }
+    init(_ status: Int = 200, data: Data, headers: [String: String] = ["Content-Type": "application/json"]) {
         self.status = status
-        data = try JSONSerialization.data(withJSONObject: object)
+        self.data = data
+        self.headers = headers
     }
 }
 
@@ -70,7 +75,7 @@ final class MockHTTPProtocol: URLProtocol {
         do {
             let fixture = try Self.registry.respond(request)
             let response = HTTPURLResponse(url: request.url!, statusCode: fixture.status, httpVersion: "HTTP/1.1",
-                                           headerFields: ["Content-Type": "application/json"])!
+                                           headerFields: fixture.headers)!
             client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
             client?.urlProtocol(self, didLoad: fixture.data)
             client?.urlProtocolDidFinishLoading(self)

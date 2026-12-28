@@ -389,6 +389,22 @@ final class PluginStore: ObservableObject {
         guard let original = installedPlugin(id: id) else {
             throw PluginError.message("\(plugin.name) is not installed.")
         }
+        // Installation stops at already-installed dependencies, but an update
+        // can create a cycle through one of them. Follow their actual versions
+        // before changing anything, including installing new dependencies.
+        var pending = plugin.dependencies ?? []
+        var checked = Set<String>()
+        while let dependencyID = pending.popLast() {
+            guard dependencyID != id else {
+                throw PluginError.message("Dependency cycle detected at \(plugin.id).")
+            }
+            guard checked.insert(dependencyID).inserted else { continue }
+            if let installed = installedPlugin(id: dependencyID) {
+                pending.append(contentsOf: installed.dependencies ?? [])
+            } else if let dependency = catalogPlugin(id: dependencyID) {
+                pending.append(contentsOf: dependency.dependencies ?? [])
+            }
+        }
         var visiting = Set<String>()
         var done = Set<String>()
         for dependencyID in plugin.dependencies ?? [] {

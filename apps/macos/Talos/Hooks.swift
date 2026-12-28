@@ -257,14 +257,15 @@ struct HookLogEntry: Identifiable, Sendable {
 
 @MainActor
 final class HookStore: ObservableObject {
-    private let defaults = UserDefaults.standard
+    private let defaults: UserDefaults
     private static let storageKey = "hooks"
 
     @Published private(set) var hooks: [HookDefinition] = []
     @Published private(set) var log: [HookLogEntry] = []
     private(set) var managedLocked = false
 
-    init() {
+    init(defaults: UserDefaults = .standard) {
+        self.defaults = defaults
         if let data = defaults.data(forKey: Self.storageKey),
            let decoded = try? JSONDecoder().decode([HookDefinition].self, from: data) {
             hooks = decoded

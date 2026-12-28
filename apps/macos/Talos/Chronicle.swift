@@ -75,6 +75,9 @@ final class ChronicleStore: ObservableObject {
     @Published private(set) var events: [ChronicleEvent] = []
     @Published private(set) var suggestions: [AmbientSuggestion] = []
 
+    @Published private(set) var historyUnavailable = false
+    @Published private(set) var suggestionsUnavailable = false
+
     private let baseDirectory: URL
     private let historyURL: URL
     private let suggestionsURL: URL
@@ -108,16 +111,21 @@ final class ChronicleStore: ObservableObject {
         generateSuggestions: Bool
     ) {
         let trimmed = summary.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return }
-        events.insert(ChronicleEvent(
+        guard !historyUnavailable, !trimmed.isEmpty else { return }
+        var updated = events
+        updated.insert(ChronicleEvent(
             kind: kind,
             summary: String(trimmed.prefix(240)),
             sessionID: sessionID
         ), at: 0)
-        if events.count > maxEvents {
-            events.removeLast(events.count - maxEvents)
+        if updated.count > maxEvents {
+            updated.removeLast(updated.count - maxEvents)
         }
-        saveHistory()
+        guard save(updated, to: historyURL) else {
+            historyUnavailable = true
+            return
+        }
+        events = updated
         if generateSuggestions {
             generate()
         }
@@ -129,29 +137,31 @@ final class ChronicleStore: ObservableObject {
 
     func dismiss(_ suggestion: AmbientSuggestion) {
         guard let index = suggestions.firstIndex(where: { $0.id == suggestion.id }) else { return }
-        suggestions[index].dismissed = true
-        saveSuggestions()
+        var updated = suggestions
+        updated[index].dismissed = true
+        saveSuggestions(updated)
     }
 
     func markActedOn(_ suggestion: AmbientSuggestion) {
         guard let index = suggestions.firstIndex(where: { $0.id == suggestion.id }) else { return }
-        suggestions[index].actedOn = true
-        saveSuggestions()
+        var updated = suggestions
+        updated[index].actedOn = true
+        saveSuggestions(updated)
     }
 
     func clearHistory() {
-        events = []
-        saveHistory()
+        historyUnavailable = !save([ChronicleEvent](), to: historyURL)
+        if !historyUnavailable { events = [] }
     }
 
     func clearSuggestions() {
-        suggestions = []
-        saveSuggestions()
+        suggestionsUnavailable = !save([AmbientSuggestion](), to: suggestionsURL)
+        if !suggestionsUnavailable { suggestions = [] }
     }
 
     private func generate(now: Date = Date()) {
         let windowStart = now.addingTimeInterval(-7_200)
-        let recent = events.filter { $0.date >= windowStart }
+        let recent = events.filter { $0.date >= windowStart && $0.date <= now }
         let failures = recent.filter { $0.kind == .runFailed || $0.kind == .toolFailed }
         if failures.count >= 2 {
             add(
@@ -187,38 +197,60 @@ final class ChronicleStore: ObservableObject {
         prompt: String? = nil,
         now: Date
     ) {
-        guard activeSuggestions.count < 3 else { return }
+        guard !suggestionsUnavailable, activeSuggestions.count < 3 else { return }
         guard !suggestions.contains(where: {
             $0.title == title && now.timeIntervalSince($0.createdAt) < 1_800
         }) else { return }
-        suggestions.insert(AmbientSuggestion(
+        var updated = suggestions
+        updated.insert(AmbientSuggestion(
             title: title,
             detail: detail,
             action: action,
             prompt: prompt,
             createdAt: now
         ), at: 0)
-        saveSuggestions()
+        saveSuggestions(updated)
     }
 
+    // Preserve unreadable files until the user explicitly clears the affected list.
     private func load() {
-        if let data = try? Data(contentsOf: historyURL),
-           let decoded = try? JSONDecoder().decode([ChronicleEvent].self, from: data) {
-            events = decoded
+        do {
+            let history: [ChronicleEvent] = try read(historyURL)
+            events = Array(history.prefix(maxEvents))
+        } catch {
+            historyUnavailable = true
         }
-        if let data = try? Data(contentsOf: suggestionsURL),
-           let decoded = try? JSONDecoder().decode([AmbientSuggestion].self, from: data) {
-            suggestions = decoded
+        do {
+            suggestions = try read(suggestionsURL)
+        } catch {
+            suggestionsUnavailable = true
         }
     }
 
-    private func saveHistory() {
-        guard let data = try? JSONEncoder().encode(events) else { return }
-        try? data.write(to: historyURL, options: .atomic)
+    private func read<T: Decodable>(_ url: URL) throws -> [T] {
+        do {
+            return try JSONDecoder().decode([T].self, from: Data(contentsOf: url))
+        } catch CocoaError.fileReadNoSuchFile {
+            return []
+        }
     }
 
-    private func saveSuggestions() {
-        guard let data = try? JSONEncoder().encode(suggestions) else { return }
-        try? data.write(to: suggestionsURL, options: .atomic)
+    private func save<T: Encodable>(_ items: [T], to url: URL) -> Bool {
+        do {
+            try FileManager.default.createDirectory(at: baseDirectory, withIntermediateDirectories: true)
+            try JSONEncoder().encode(items).write(to: url, options: .atomic)
+            return true
+        } catch {
+            return false
+        }
+    }
+
+    private func saveSuggestions(_ updated: [AmbientSuggestion]) {
+        guard !suggestionsUnavailable else { return }
+        // Only active items and recent dismissals affect the next suggestion.
+        let cutoff = Date().addingTimeInterval(-1_800)
+        let retained = updated.filter { (!$0.dismissed && !$0.actedOn) || $0.createdAt >= cutoff }
+        suggestionsUnavailable = !save(retained, to: suggestionsURL)
+        if !suggestionsUnavailable { suggestions = retained }
     }
 }

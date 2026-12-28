@@ -434,16 +434,19 @@ actor MCPOAuthClient {
     private let serverName: String
     private let store: MCPTokenStore
     private let browser: Browser?
+    private let session: URLSession
     private var cache: [String: MCPOAuthTokens] = [:]
 
     init(
         serverName: String,
         store: MCPTokenStore = KeychainMCPTokenStore(),
+        session: URLSession = .shared,
         browser: Browser? = nil
     ) {
         self.serverName = serverName
         self.store = store
         self.browser = browser
+        self.session = session
     }
 
     func cachedToken(for resource: URL) async -> String? {
@@ -556,7 +559,7 @@ actor MCPOAuthClient {
             "client_id": tokens.clientID,
             "resource": tokens.resource,
         ])
-        let (data, response) = try await URLSession.shared.data(for: request)
+        let (data, response) = try await session.data(for: request)
         try validate(response, data: data, label: "token refresh")
         var updated = try parseTokens(data, fallbackClientID: tokens.clientID, endpoint: endpoint.absoluteString)
         updated.resource = tokens.resource
@@ -647,10 +650,11 @@ actor MCPOAuthClient {
             "response_types": ["code"],
             "token_endpoint_auth_method": "none",
         ])
-        let (data, response) = try await URLSession.shared.data(for: request)
+        let (data, response) = try await session.data(for: request)
         try validate(response, data: data, label: "client registration")
         guard let object = try JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let clientID = object["client_id"] as? String else {
+              let clientID = object["client_id"] as? String,
+              !clientID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             throw MCPError.message("\(serverName) returned no OAuth client ID.")
         }
         return clientID
@@ -676,14 +680,15 @@ actor MCPOAuthClient {
             "code_verifier": verifier,
             "resource": resource.absoluteString,
         ])
-        let (data, response) = try await URLSession.shared.data(for: request)
+        let (data, response) = try await session.data(for: request)
         try validate(response, data: data, label: "token exchange")
         return try parseTokens(data, fallbackClientID: clientID, endpoint: tokenEndpoint.absoluteString)
     }
 
     private func parseTokens(_ data: Data, fallbackClientID: String, endpoint: String) throws -> MCPOAuthTokens {
         guard let object = try JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let access = object["access_token"] as? String else {
+              let access = object["access_token"] as? String,
+              !access.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             throw MCPError.message("\(serverName) returned no OAuth access token.")
         }
         let expires = (object["expires_in"] as? NSNumber).map {
@@ -702,7 +707,7 @@ actor MCPOAuthClient {
     private func fetchJSON(_ url: URL) async throws -> [String: Any] {
         var request = URLRequest(url: url)
         request.setValue("application/json", forHTTPHeaderField: "Accept")
-        let (data, response) = try await URLSession.shared.data(for: request)
+        let (data, response) = try await session.data(for: request)
         try validate(response, data: data, label: url.path)
         return (try JSONSerialization.jsonObject(with: data) as? [String: Any]) ?? [:]
     }
@@ -728,15 +733,11 @@ actor MCPOAuthClient {
     }
 
     private static func resourceMetadataURL(from challenge: String?) -> URL? {
-        guard let challenge else { return nil }
-        guard let range = challenge.range(of: #"resource_metadata="([^"]+)""#, options: .regularExpression) else {
-            return nil
-        }
-        let match = String(challenge[range])
-        let value = match
-            .replacingOccurrences(of: "resource_metadata=", with: "")
-            .trimmingCharacters(in: CharacterSet(charactersIn: "\""))
-        return URL(string: value)
+        guard let challenge,
+              let range = challenge.range(of: #"(?:^|[,\s])resource_metadata\s*=\s*"[^"]+""#,
+                                          options: [.regularExpression, .caseInsensitive]),
+              let quote = challenge[range].firstIndex(of: "\"") else { return nil }
+        return URL(string: String(challenge[quote..<range.upperBound].dropFirst().dropLast()))
     }
 }
 
@@ -768,9 +769,21 @@ struct MCPSamplingRequest: Identifiable, Sendable {
         guard let rawMessages = params["messages"] as? [[String: Any]], !rawMessages.isEmpty else {
             return nil
         }
+        // Reject invalid budgets before approval. A negative value would bypass
+        // the generation limit and could overflow the retry budget calculation.
+        let maxTokens = params["maxTokens"] as? Int
+        if let raw = params["maxTokens"] {
+            guard let number = raw as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID(),
+                  let maxTokens, maxTokens > 0 else { return nil }
+        }
+        let temperature = params["temperature"] as? NSNumber
+        if params["temperature"] != nil {
+            guard let temperature, CFGetTypeID(temperature) != CFBooleanGetTypeID(),
+                  temperature.doubleValue.isFinite else { return nil }
+        }
         var messages: [MCPSamplingMessage] = []
         for raw in rawMessages {
-            guard let role = raw["role"] as? String else { continue }
+            guard let role = raw["role"] as? String, role == "user" || role == "assistant" else { return nil }
             var text = ""
             var images: [MCPSamplingImage] = []
             if let value = raw["content"] as? String {
@@ -782,6 +795,7 @@ struct MCPSamplingRequest: Identifiable, Sendable {
                     parse(block, text: &text, images: &images)
                 }
             }
+            guard !text.isEmpty || !images.isEmpty else { return nil }
             messages.append(MCPSamplingMessage(role: role, text: text, images: images))
         }
         let preferences = params["modelPreferences"] as? [String: Any]
@@ -791,8 +805,8 @@ struct MCPSamplingRequest: Identifiable, Sendable {
             serverName: serverName,
             messages: messages,
             systemPrompt: params["systemPrompt"] as? String,
-            maxTokens: (params["maxTokens"] as? NSNumber)?.intValue,
-            temperature: (params["temperature"] as? NSNumber)?.doubleValue,
+            maxTokens: maxTokens,
+            temperature: temperature?.doubleValue,
             modelHints: hints.isEmpty ? nil : hints.joined(separator: ", ")
         )
     }
@@ -1008,12 +1022,15 @@ extension MCPTransport {
                 "content": content,
             ])
         case "sampling/createMessage":
-            guard let request = MCPSamplingRequest.make(serverName: config.name, params: params),
-                  let sampling else {
+            guard let sampling else {
                 try? await sendResult(id: id, error: [
                     "code": -32601,
                     "message": "Sampling is not available in Talos.",
                 ])
+                return
+            }
+            guard let request = MCPSamplingRequest.make(serverName: config.name, params: params) else {
+                try? await sendResult(id: id, error: ["code": -32602, "message": "Invalid sampling request."])
                 return
             }
             switch await sampling.handle(request) {
