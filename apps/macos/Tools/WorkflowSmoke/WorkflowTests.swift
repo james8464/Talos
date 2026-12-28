@@ -1,0 +1,227 @@
+@testable import Talos
+import SwiftUI
+
+@main
+@MainActor
+struct Workflows {
+    struct Failure: Error, CustomStringConvertible {
+        let description: String
+        init(_ message: String) { description = message }
+    }
+
+    static func main() {
+        setbuf(stdout, nil)
+        let app = NSApplication.shared
+        app.setActivationPolicy(.accessory)
+        Task { @MainActor in
+            do {
+                try await run()
+                exit(0)
+            } catch {
+                print("FAIL \(error)")
+                exit(1)
+            }
+        }
+        app.run()
+    }
+
+    static func run() async throws {
+        let home = URL(fileURLWithPath: CommandLine.arguments[1], isDirectory: true)
+        let file = SessionPersistence().fileURL
+        guard WorkspacePath.contains(file, in: home), !FileManager.default.fileExists(atPath: file.path) else {
+            throw Failure("This test requires an empty, isolated home")
+        }
+        UserDefaults.standard.setVolatileDomain([
+            "hooks": Data("[]".utf8), "agentProfiles": Data("[]".utf8), "activeProfile": "",
+            "workspacePath": home.appendingPathComponent("project").path, "localURL": "http://127.0.0.1:1", "selectedProvider": "local",
+            "selectedModel": "fixture:2b", "completionSound": false, "automaticChatTitles": false,
+            "autoReviewTools": false, "notifyOnFinish": false, "enableComputerUse": false,
+            "enableShell": false, "enableWeb": false, "enableBrowser": false
+        ], forName: UserDefaults.argumentDomain)
+        let model = AppModel()
+        guard model.hooks.hooks.isEmpty, model.profiles.profiles.isEmpty,
+              model.memories.items.isEmpty, WorkspacePath.canonical(model.projectURL) == WorkspacePath.canonical(home.appendingPathComponent("project")) else {
+            throw Failure("Unexpected workflow data (hooks \(model.hooks.hooks.count), profiles \(model.profiles.profiles.count), memories \(model.memories.items.count))")
+        }
+        let ui = WindowProbe(model)
+        defer { ui.window.close() }
+        try await ui.settingsWorkflows()
+        try await ui.conversationWorkflows()
+    }
+}
+
+/// Use AppKit's accessibility tree in-process. No screen capture, focus changes,
+/// global events or interaction with another process, even when a label is absent.
+@MainActor
+final class WindowProbe {
+    typealias Failure = Workflows.Failure
+    let model: AppModel
+    let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1080, height: 940),
+                          styleMask: [.titled, .closable, .resizable], backing: .buffered, defer: false)
+    init(_ model: AppModel) {
+        self.model = model
+        window.isReleasedWhenClosed = false
+        window.ignoresMouseEvents = true
+        window.alphaValue = 0
+        window.orderBack(nil)
+    }
+
+    func show<V: View>(_ view: V) async throws {
+        let root = view.environmentObject(model).environmentObject(model.settings)
+            .environmentObject(model.usage).environmentObject(model.recentDocuments)
+        window.contentView = NSHostingView(rootView: root)
+        try await settle()
+    }
+
+    func settle() async throws {
+        try await Task.sleep(for: .milliseconds(120))
+        window.contentView?.layoutSubtreeIfNeeded()
+        window.displayIfNeeded()
+    }
+
+    func wait(_ description: String, until ready: () -> Bool) async throws {
+        let deadline = ContinuousClock.now + .seconds(5)
+        while !ready() {
+            guard ContinuousClock.now < deadline else { throw Failure("Timeout waiting for \(description)") }
+            try await settle()
+        }
+    }
+
+    struct Control {
+        let element: AXUIElement
+        let role: String
+        let text: [String]
+        var enabled: Bool {
+            var value: CFTypeRef?
+            return AXUIElementCopyAttributeValue(element, "AXEnabled" as CFString, &value) == .success
+                && (value as? Bool) == true
+        }
+    }
+
+    func controls() -> [Control] {
+        func attribute(_ element: AXUIElement, _ key: String) -> CFTypeRef? {
+            var result: CFTypeRef?
+            guard AXUIElementCopyAttributeValue(element, key as CFString, &result) == .success else { return nil }
+            return result
+        }
+        var result = [Control]()
+        func visit(_ element: AXUIElement, _ depth: Int = 0) {
+            guard depth < 32, result.count < 2500 else { return }
+            let text = ["AXTitle", "AXDescription", "AXValue", "AXHelp"].compactMap { attribute(element, $0) as? String }
+            result.append(Control(element: element, role: attribute(element, "AXRole") as? String ?? "", text: text))
+            for child in attribute(element, "AXChildren") as? [AXUIElement] ?? [] {
+                visit(child, depth + 1)
+            }
+        }
+        let app = AXUIElementCreateApplication(getpid())
+        for root in attribute(app, "AXWindows") as? [AXUIElement] ?? [] { visit(root) }
+        return result
+    }
+
+    func expect(_ text: String, role: String? = nil, enabled: Bool = false) async throws -> Control {
+        let deadline = ContinuousClock.now + .seconds(4)
+        repeat {
+            if let item = controls().first(where: {
+                (role == nil || $0.role == role) && $0.text.contains(text) && (!enabled || $0.enabled)
+            }) { return item }
+            try await settle()
+        } while ContinuousClock.now < deadline
+        let visible = controls().filter { ["AXButton", "AXHeading", "AXStaticText"].contains($0.role) }
+        throw Failure("Missing \(text). Visible labels \(visible.flatMap(\.text).suffix(26))")
+    }
+
+    func press(_ text: String, role: String = "AXButton") async throws {
+        let item = try await expect(text, role: role, enabled: true)
+        guard AXUIElementPerformAction(item.element, "AXPress" as CFString) == .success else {
+            throw Failure("Unable to press \(text)")
+        }
+        try await settle()
+    }
+
+    func closeSheet(_ label: String = "Cancel") async throws {
+        try await wait("sheet to open") { !window.sheets.isEmpty }
+        try await press(label)
+        try await wait("sheet to close") { window.sheets.isEmpty }
+    }
+
+    func settingsWorkflows() async throws {
+        model.memories.add(kind: .memory, text: "Fixture memory")
+        model.memories.add(kind: .goal, text: "Fixture goal", goalStatus: .active)
+        model.memories.add(kind: .goal, text: "Finished goal", goalStatus: .completed)
+        model.chronicle.record(.filesChanged, summary: "Modified fixture", generateSuggestions: false)
+        let hook = HookDefinition(name: "Fixture hook", event: .preToolUse, command: "true",
+                                  matcher: "read_file", enabled: false)
+        model.hooks.add(hook)
+        model.hooks.record(hook, event: .preToolUse, status: "Skipped", output: "Fixture event")
+        model.usage.record(TokenUsage(prompt: 32, completion: 16, estimated: true, tokenizer: true),
+                           provider: .local, model: "fixture:2b", sessionID: model.selectedID)
+        try await show(SettingsView())
+        for section in SettingsSection.allCases {
+            model.settingsSection = section
+            try await settle()
+            try await wait("settings \(section.title)") { window.title == section.title }
+            let headings: [SettingsSection: String] = [
+                .general: "Reasoning", .projects: "Current project", .models: "Selected model",
+                .providers: "Subscriptions", .tools: "Tool access", .profiles: "Profiles", .hooks: "Recent hook runs",
+                .memory: "Goals", .chronicle: "Recent activity", .policy: "Search paths", .plugins: "Marketplace",
+                .mcp: "Add server", .remote: "Phone control", .appearance: "Trackpad gestures",
+                .usage: "By model", .advanced: "Requests"
+            ]
+            if let heading = headings[section] { _ = try await expect(heading, role: "AXHeading") }
+            switch section {
+            case .profiles:
+                try await press("Save Current Settings as Profile…")
+                try await closeSheet("Save and Apply")
+                guard model.profiles.active?.name == "Profile" else { throw Failure("Profile did not activate") }
+                try await press("Clear Active Profile")
+                guard model.profiles.active == nil else { throw Failure("Profile stayed active") }
+                try await press("Edit")
+                try await closeSheet("Save")
+                try await press("Apply")
+                guard model.profiles.active != nil else { throw Failure("Saved profile not applied") }
+            case .memory:
+                try await press("Add Memory…")
+                try await closeSheet()
+                try await press("Add Goal…")
+                try await closeSheet()
+                try await press("Edit")
+                try await closeSheet("Save")
+                try await press("Clear Completed Goals")
+                guard model.memories.goals.count == 1, model.memories.memories.count == 1 else {
+                    throw Failure("Clearing completed goals affected other items")
+                }
+            case .hooks:
+                try await press("Add Hook")
+                try await closeSheet()
+                try await press("Edit")
+                try await closeSheet("Save")
+                guard model.hooks.hooks.count == 1, !model.hooks.hooks[0].enabled else {
+                    throw Failure("Hook editing changed activation or count (\(model.hooks.hooks.count))")
+                }
+            case .chronicle:
+                model.settings.chronicleEnabled = true
+                try await settle()
+                try await press("Generate Suggestions Now")
+                _ = try await expect("Review working tree changes")
+                try await press("Clear History")
+                try await press("Clear Suggestions")
+                guard model.chronicle.events.isEmpty, model.chronicle.suggestions.isEmpty else {
+                    throw Failure("Chronicle reset did not clear both lists")
+                }
+            case .skills:
+                try await press("Create Example Skill")
+                try await press("Reload")
+            case .plugins:
+                try await press("Create Example Plugin")
+                try await press("Reload")
+            default: break
+            }
+        }
+        for provider in Provider.allCases {
+            try await show(ProviderEditor(provider: provider))
+            _ = try await expect(provider.title)
+            _ = try await expect("Done", role: "AXButton")
+        }
+        print("PASS settings, profile editing, memory, hooks, skills, plugins, activity and providers")
+    }
+}

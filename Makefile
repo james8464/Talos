@@ -1,5 +1,5 @@
 .PHONY: release-build release-check release-distribution release-smoke release-live
-.PHONY: coverage coverage-live browser-bridge-test desktop-live agent-media agent-title
+.PHONY: coverage-build coverage coverage-live workflow-smoke browser-bridge-test desktop-live agent-media agent-title
 .PHONY: build release-local agent-all agent-workflows agent-transports agent-live agent-edit agent-guided agent-capable agent-stress agent-smoke test test-xcode run project clean check ax-audit semantic-eval semantic-heldout localization-check localization-coverage localization-eval localization-surfaces localization-test localization-format-eval
 
 QA_DIR := $(CURDIR)/apps/macos/.build/qa
@@ -77,9 +77,14 @@ browser-bridge-test: build
 desktop-live: build
 	python3 -B apps/macos/Tools/DesktopSmoke/run.py --live
 
-coverage coverage-live:
+workflow-smoke: build
+	python3 -B apps/macos/Tools/WorkflowSmoke/run.py
+
+coverage-build:
 	$(XCODEBUILD) $(COVERAGE_OPTIONS) -scheme Talos build
 	$(XCODEBUILD) $(COVERAGE_OPTIONS) -scheme TalosTests build-for-testing
+
+coverage coverage-live: coverage-build
 	python3 -B apps/macos/Tools/Coverage/run.py "$(COVERAGE_DIR)" $(if $(filter coverage-live,$@),--ui)
 
 test-xcode:

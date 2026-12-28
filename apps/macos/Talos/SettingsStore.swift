@@ -3,9 +3,20 @@ import SwiftUI
 
 @MainActor
 final class SettingsStore: ObservableObject {
-    private let defaults = UserDefaults.standard
+    struct CredentialAccess {
+        let read: (String) async throws -> String?
+        let save: (String, String) async throws -> Void
+        let delete: (String) async throws -> Void
 
-    @Published var appearance = AppAppearance(rawValue: UserDefaults.standard.string(forKey: "appearance") ?? "system") ?? .system {
+        static let keychain = Self(read: Keychain.readAsync(account:),
+                                   save: Keychain.saveAsync(_:account:),
+                                   delete: Keychain.deleteAsync(account:))
+    }
+
+    private let defaults: UserDefaults
+    private let credentialAccess: CredentialAccess
+
+    @Published var appearance: AppAppearance {
         didSet { defaults.set(appearance.rawValue, forKey: "appearance") }
     }
 
@@ -19,7 +30,7 @@ final class SettingsStore: ObservableObject {
     @Published var geminiBase: String { didSet { defaults.set(geminiBase, forKey: "geminiBase") } }
     @Published var geminiModel: String { didSet { defaults.set(geminiModel, forKey: "geminiModel") } }
 
-    @Published var automaticChatTitles = UserDefaults.standard.object(forKey: "automaticChatTitles") as? Bool ?? true {
+    @Published var automaticChatTitles: Bool {
         didSet { defaults.set(automaticChatTitles, forKey: "automaticChatTitles") }
     }
 
@@ -93,7 +104,7 @@ final class SettingsStore: ObservableObject {
     @Published var workspacePath: String {
         didSet { defaults.set(workspacePath, forKey: "workspacePath") }
     }
-    @Published var goalRoundLimit = RunCheckpoint.validatedLimit(UserDefaults.standard.integer(forKey: "goalRoundLimit")) {
+    @Published var goalRoundLimit: Int {
         didSet { defaults.set(goalRoundLimit, forKey: "goalRoundLimit") }
     }
     @Published var maxToolSteps: Int {
@@ -244,8 +255,12 @@ final class SettingsStore: ObservableObject {
         didSet { defaults.set(completionSound, forKey: "completionSound") }
     }
 
-    init() {
-        let defaults = UserDefaults.standard
+    init(defaults: UserDefaults = .standard, credentials: CredentialAccess = .keychain) {
+        self.defaults = defaults
+        self.credentialAccess = credentials
+        appearance = AppAppearance(rawValue: defaults.string(forKey: "appearance") ?? "system") ?? .system
+        automaticChatTitles = defaults.object(forKey: "automaticChatTitles") as? Bool ?? true
+        goalRoundLimit = RunCheckpoint.validatedLimit(defaults.integer(forKey: "goalRoundLimit"))
         localURL = defaults.string(forKey: "localURL") ?? Provider.local.defaultBaseURL
         let storedBase = defaults.string(forKey: "openCodeBase") ?? ""
         openCodeBase = ["", "https://opencode.ai/zen/go/v1", "https://opencode.ai/inference/go/v1"].contains(storedBase)
@@ -259,7 +274,7 @@ final class SettingsStore: ObservableObject {
         geminiModel = defaults.string(forKey: "geminiModel") ?? Provider.gemini.defaultModel
 
         let storedTemperature = defaults.object(forKey: "temperature") as? Double ?? 0.7
-        temperature = min(max(storedTemperature, 0), 1.5)
+        temperature = storedTemperature.isFinite ? min(max(storedTemperature, 0), 1.5) : 0.7
         speed = ResponseSpeed(rawValue: defaults.string(forKey: "speed") ?? "") ?? .balanced
         keepAlive = defaults.string(forKey: "keepAlive") ?? "30m"
         branchPrefix = defaults.string(forKey: "branchPrefix") ?? "talos/"
@@ -275,7 +290,7 @@ final class SettingsStore: ObservableObject {
         maxToolSteps = min(max(storedSteps, 1), 24)
         autoCompact = defaults.object(forKey: "autoCompact") as? Bool ?? true
         let storedThreshold = defaults.object(forKey: "compactionThreshold") as? Double ?? 0.8
-        compactionThreshold = min(max(storedThreshold, 0.5), 0.95)
+        compactionThreshold = storedThreshold.isFinite ? min(max(storedThreshold, 0.5), 0.95) : 0.8
 
         enableShell = defaults.object(forKey: "enableShell") as? Bool ?? true
         enableFileEdits = defaults.object(forKey: "enableFileEdits") as? Bool ?? true
@@ -300,7 +315,7 @@ final class SettingsStore: ObservableObject {
         sidebarShowPreviews = defaults.object(forKey: "sidebarShowPreviews") as? Bool ?? false
         sidebarShowCounts = defaults.object(forKey: "sidebarShowCounts") as? Bool ?? false
         let storedFont = defaults.object(forKey: "transcriptFontSize") as? Double ?? 14
-        transcriptFontSize = min(max(storedFont, 12), 20)
+        transcriptFontSize = storedFont.isFinite ? min(max(storedFont, 12), 20) : 14
         githubAPIBase = defaults.string(forKey: "githubAPIBase") ?? "https://api.github.com"
         exactProviderTokenCounting = defaults.object(forKey: "exactProviderTokenCounting") as? Bool ?? true
         chronicleEnabled = defaults.bool(forKey: "chronicleEnabled")
@@ -502,7 +517,7 @@ final class SettingsStore: ObservableObject {
         let trimmed = key.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
         if savedKeys.contains(provider), credentials[provider] == trimmed { return }
-        try await Keychain.saveAsync(trimmed, account: account)
+        try await credentialAccess.save(trimmed, account)
         credentials[provider] = trimmed
         inaccessibleKeys.remove(provider)
         if provider == .openCode { usingOpenCodeLogin = false }
@@ -511,9 +526,12 @@ final class SettingsStore: ObservableObject {
 
     func clearKey(for provider: Provider) async throws {
         guard let account = provider.keyAccount else { return }
-        try await Keychain.deleteAsync(account: account)
+        try await credentialAccess.delete(account)
         credentials[provider] = nil
-        if provider == .openCode { openCodeRejected = false }
+        if provider == .openCode {
+            openCodeRejected = false
+            usingOpenCodeLogin = false
+        }
         inaccessibleKeys.remove(provider)
         savedKeys.remove(provider)
     }
@@ -524,7 +542,7 @@ final class SettingsStore: ObservableObject {
         isLoadingKeys = true
         defer { isLoadingKeys = false }
         do {
-            let value = try await Keychain.readAsync(account: account)
+            let value = try await credentialAccess.read(account)
             guard !Task.isCancelled, credentials[provider] == nil else { return }
             inaccessibleKeys.remove(provider)
             if let value, !value.isEmpty {

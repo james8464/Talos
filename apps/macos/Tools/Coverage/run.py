@@ -55,6 +55,7 @@ def main(directory, ui):
     if ui:
         driver = directory / "localization-eval"
         subprocess.run(["swiftc", root / "Tools/LocalizationEval/main.swift", "-o", driver], check=True)
+        record(lines, directory, "workflows", library, [sys.executable, "-B", root / "Tools/WorkflowSmoke/run.py"], env)
         record(lines, directory, "desktop", library, [sys.executable, "-B", root / "Tools/DesktopSmoke/run.py", "--live"], env)
         record(lines, directory, "localization", library, [driver, products / "Talos.app"], env)
         write_report(root, live, lines)

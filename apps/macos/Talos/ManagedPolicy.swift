@@ -139,19 +139,19 @@ enum ManagedPolicyLoader {
         return paths.filter { seen.insert($0).inserted }
     }
 
-    static func load() -> ManagedPolicyLoad {
+    static func load(paths: [String] = candidatePaths,
+                     preferences: ManagedPreferencesResult? = loadManagedPreferences()) -> ManagedPolicyLoad {
         var fileResult = ManagedPolicyLoad(
             policy: nil,
             sourcePath: nil,
             signatureStatus: String(localized: "Not configured"),
             error: nil
         )
-        for path in candidatePaths where FileManager.default.fileExists(atPath: path) {
+        for path in paths where FileManager.default.fileExists(atPath: path) {
             fileResult = load(url: URL(fileURLWithPath: path))
             break
         }
 
-        let preferences = loadManagedPreferences()
         guard let preferences else { return fileResult }
         if let error = preferences.error {
             return ManagedPolicyLoad(
@@ -188,8 +188,8 @@ enum ManagedPolicyLoader {
         )
     }
 
-    static func loadManagedPreferences(domain: String? = nil) -> ManagedPreferencesResult? {
-        let environment = ProcessInfo.processInfo.environment
+    static func loadManagedPreferences(domain: String? = nil,
+                                       environment: [String: String] = ProcessInfo.processInfo.environment) -> ManagedPreferencesResult? {
         if let simulatedDomain = environment["TALOS_MANAGED_PREFS_DOMAIN"],
            !simulatedDomain.isEmpty {
             let values = UserDefaults(suiteName: simulatedDomain)?.dictionaryRepresentation() ?? [:]
@@ -197,7 +197,8 @@ enum ManagedPolicyLoader {
         }
         if let file = environment["TALOS_MANAGED_PREFS_FILE"], !file.isEmpty {
             guard let data = try? Data(contentsOf: URL(fileURLWithPath: file)),
-                  let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+                  let object = (try? JSONSerialization.jsonObject(with: data) as? [String: Any])
+                    ?? (try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any]) else {
                 return ManagedPreferencesResult(
                     policy: nil,
                     domain: file,
@@ -233,7 +234,7 @@ enum ManagedPolicyLoader {
         for key in wrappedKeys {
             guard let raw = values[key] else { continue }
             let data: Data?
-            if let dictionary = raw as? [String: Any] {
+            if let dictionary = raw as? [String: Any], JSONSerialization.isValidJSONObject(dictionary) {
                 data = try? JSONSerialization.data(withJSONObject: dictionary)
             } else if let text = raw as? String {
                 data = text.data(using: .utf8)
@@ -267,7 +268,8 @@ enum ManagedPolicyLoader {
         ]
         let filtered = values.filter { knownKeys.contains($0.key) }
         guard !filtered.isEmpty else { return nil }
-        guard let data = try? JSONSerialization.data(withJSONObject: filtered),
+        guard JSONSerialization.isValidJSONObject(filtered),
+              let data = try? JSONSerialization.data(withJSONObject: filtered),
               let policy = try? JSONDecoder().decode(ManagedPolicy.self, from: data) else {
             return ManagedPreferencesResult(
                 policy: nil,

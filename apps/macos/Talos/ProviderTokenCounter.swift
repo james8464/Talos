@@ -28,7 +28,8 @@ enum ProviderTokenCounter {
         apiKey: String,
         tools: NativeFileTools = .disabled,
         isOpenCode: Bool = false,
-        openCodeSession: String? = nil
+        openCodeSession: String? = nil,
+        session: URLSession = ProviderTransport.session
     ) async -> ProviderTokenCount? {
         guard !Task.isCancelled, messages.contains(where: { $0.role != .system }),
               messages.allSatisfy({
@@ -45,7 +46,8 @@ enum ProviderTokenCounter {
                 baseURL: baseURL,
                 apiKey: apiKey,
                 isOpenCode: isOpenCode,
-                openCodeSession: openCodeSession
+                openCodeSession: openCodeSession,
+                session: session
             )
         case .gemini:
             return await geminiCount(
@@ -53,10 +55,11 @@ enum ProviderTokenCounter {
                 tools: tools,
                 model: model,
                 baseURL: baseURL,
-                apiKey: apiKey
+                apiKey: apiKey,
+                session: session
             )
         case .ollama:
-            return await ollamaCount(messages: messages, tools: tools, model: model, baseURL: baseURL)
+            return await ollamaCount(messages: messages, tools: tools, model: model, baseURL: baseURL, session: session)
         }
     }
 
@@ -67,7 +70,8 @@ enum ProviderTokenCounter {
         baseURL: String,
         apiKey: String,
         isOpenCode: Bool,
-        openCodeSession: String?
+        openCodeSession: String?,
+        session: URLSession
     ) async -> ProviderTokenCount? {
         guard !apiKey.isEmpty else { return nil }
         var root = baseURL.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
@@ -99,7 +103,7 @@ enum ProviderTokenCounter {
         }
         request.httpBody = try? JSONSerialization.data(withJSONObject: payload)
 
-        guard let (data, response) = try? await ProviderTransport.session.data(for: request),
+        guard let (data, response) = try? await session.data(for: request),
               let http = response as? HTTPURLResponse,
               http.statusCode == 200,
               let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
@@ -114,12 +118,13 @@ enum ProviderTokenCounter {
         tools: NativeFileTools,
         model: String,
         baseURL: String,
-        apiKey: String
+        apiKey: String,
+        session: URLSession
     ) async -> ProviderTokenCount? {
         guard !apiKey.isEmpty else { return nil }
         var root = baseURL.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
         if root.hasSuffix("/openai") { root.removeLast(7) }
-        if !root.contains("/v1beta") && !root.contains("/v1") {
+        if !root.hasSuffix("/v1beta") && !root.hasSuffix("/v1") {
             root += "/v1beta"
         }
         let cleanModel = model.hasPrefix("models/") ? String(model.dropFirst(7)) : model
@@ -137,7 +142,7 @@ enum ProviderTokenCounter {
         request.setValue(apiKey, forHTTPHeaderField: "x-goog-api-key")
         request.httpBody = try? JSONSerialization.data(withJSONObject: payload)
 
-        guard let (data, response) = try? await ProviderTransport.session.data(for: request),
+        guard let (data, response) = try? await session.data(for: request),
               let http = response as? HTTPURLResponse,
               http.statusCode == 200,
               let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
@@ -151,7 +156,8 @@ enum ProviderTokenCounter {
         messages: [ChatMessage],
         tools: NativeFileTools,
         model: String,
-        baseURL: String
+        baseURL: String,
+        session: URLSession
     ) async -> ProviderTokenCount? {
         let root = baseURL.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
         guard let url = URL(string: root + "/api/chat") else { return nil }
@@ -174,7 +180,7 @@ enum ProviderTokenCounter {
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.httpBody = try? JSONSerialization.data(withJSONObject: payload)
 
-        guard let (data, response) = try? await ProviderTransport.session.data(for: request),
+        guard let (data, response) = try? await session.data(for: request),
               let http = response as? HTTPURLResponse,
               http.statusCode == 200,
               let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],

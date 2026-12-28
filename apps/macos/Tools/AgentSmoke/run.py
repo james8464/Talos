@@ -159,6 +159,26 @@ class Fixture(BaseHTTPRequestHandler):
             return self.respond({"message": {"content": "finished main"}, "done": True})
         if contents[0].startswith("Update the running summary"):
             return self.compaction(request, contents[1])
+        if any("SESSION_FIXTURE_47" in part for part in contents):
+            if contents[-1] == "SESSION_FIXTURE_47 sample":
+                assert contents[0] == "Sampling fixture" and not request.get("tools")
+                text = "" if request["options"]["num_predict"] == 8 else "sample reply"
+            elif "Review this high-impact tool call" in contents[-1]:
+                text = json.dumps({"verdict": "caution", "summary": "Inspect the changes",
+                                   "risk": "medium", "reasons": ["Writes files"]})
+            elif contents[-1].startswith("SESSION_FIXTURE_47 implement"):
+                write = {"name": "write_file", "arguments": {"path": "change.txt", "content": "isolated"}}
+                text = "```tool\n" + json.dumps(write) + "\n```"
+            elif contents[-1] == "SESSION_FIXTURE_47 save":
+                calls = [{"name": "remember", "arguments": {"text": "fixture preference"}},
+                         {"name": "update_goal", "arguments": {"text": "fixture goal", "status": "active"}}]
+                text = "\n".join("```tool\n" + json.dumps(call) + "\n```" for call in calls)
+            elif contents[-1] in ("SESSION_FIXTURE_47 completed", "SESSION_FIXTURE_47 remove"):
+                goal = {"name": "update_goal", "arguments": {"text": "Fixture Goal", "status": contents[-1].split()[-1]}}
+                text = "```tool\n" + json.dumps(goal) + "\n```"
+            else:
+                text = "session-reply"
+            return self.respond({"message": {"content": text}, "done": True})
         assert "fixture-guide" in contents[0]
         last = contents[-1]
         if last == "transient fault":
@@ -347,7 +367,7 @@ if __name__ == "__main__":
     binaries = products / "Talos.app/Contents/MacOS"
     with tempfile.TemporaryDirectory() as temp, ThreadingHTTPServer(("127.0.0.1", 0), Fixture) as server:
         home = str(Path(temp).resolve())
-        binary = home + "/TalosAgentSmoke"
+        binary = home + "/TalosAgentSmoke-" + Path(home).name
         subprocess.run(["swiftc", "-parse-as-library", "-I", products, *sorted(Path(__file__).parent.glob("*Tests.swift")),
                         binaries / "Talos.debug.dylib", "-Xlinker", "-rpath", "-Xlinker", binaries,
                         "-o", binary], check=True)
@@ -367,6 +387,12 @@ if __name__ == "__main__":
             environment["TALOS_TOKENIZER_DIR"] = str(resources)
             subprocess.run([binary, home, str(server.server_port), *flags], cwd=home, timeout=45 + 4 * cycles,
                            check=True, env=environment)
+        for mode in ("--sessions", "--preferences"):
+            with tempfile.TemporaryDirectory() as independent:
+                directory = str(Path(independent).resolve())
+                subprocess.run([binary, directory, str(server.server_port), mode], cwd=directory, timeout=60,
+                               check=True, env={**environment, "HOME": directory, "CFFIXED_USER_HOME": directory,
+                                                "TALOS_TOKENIZER_DIR": str(products / "Talos.app/Contents/Resources")})
         expected = Counter({"transient fault": 2, "long rate limit": 1, "stream disconnect": 1,
                             "pages": 4, "write": 1, "premature": 1, "interrupted": 1,
                             "resumed": 1, "continue": 1, "verified": 1, "original and retry": 2})

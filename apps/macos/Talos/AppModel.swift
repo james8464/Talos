@@ -833,16 +833,22 @@ final class AppModel: ObservableObject {
     }
 
     func createWorktree(name: String) async -> Result<Project, Error> {
+        await createWorktree(name: name, in: projectURL, source: selectedID)
+    }
+
+    private func createWorktree(name: String, in root: URL, source: UUID?) async -> Result<Project, Error> {
         let result = await GitService.createWorktree(
-            in: projectURL,
+            in: root,
             name: name,
             branchPrefix: settings.branchPrefix
         )
         switch result {
         case .success(let worktree):
             let project = projects.open(path: worktree.path)
-            openProject(project)
-            await refreshGit()
+            if selectedID == source, projectURL == root {
+                openProject(project)
+                await refreshGit()
+            }
             return .success(project)
         case .failure(let error):
             return .failure(error)
@@ -2146,12 +2152,15 @@ final class AppModel: ObservableObject {
             if remainder.isEmpty {
                 showWorktreeSheet = true
             } else {
+                guard let id = selectedID else { return false }
+                let root = workspaceURL(for: id)
                 Task {
-                    switch await createWorktree(name: remainder) {
+                    switch await createWorktree(name: remainder, in: root, source: id) {
                     case .success(let project):
-                        appendCommandMessage("Opened worktree \(project.path).")
+                        let action = currentProject?.id == project.id ? "Opened" : "Created"
+                        appendCommandMessage("\(action) worktree \(project.path).", in: id)
                     case .failure(let error):
-                        appendCommandMessage("Worktree failed: \(error.localizedDescription)")
+                        appendCommandMessage("Worktree failed: \(error.localizedDescription)", in: id)
                     }
                 }
             }
@@ -2163,17 +2172,19 @@ final class AppModel: ObservableObject {
                 appendCommandMessage("Usage: /merge talos/branch-name")
                 return false
             }
-            guard !isStreaming else {
+            guard let id = selectedID else { return false }
+            let root = workspaceURL(for: id)
+            guard !isStreaming, workspaceOwner(root) == nil else {
                 appendCommandMessage("Stop the current response before merging.")
                 return false
             }
             Task {
-                switch await GitService.mergeWorktree(in: projectURL, branch: remainder) {
+                switch await GitService.mergeWorktree(in: root, branch: remainder) {
                 case .success(let text):
-                    await refreshGit()
-                    appendCommandMessage(text.isEmpty ? "Merged \(remainder)." : text)
+                    if projectURL == root { await refreshGit() }
+                    appendCommandMessage(text.isEmpty ? "Merged \(remainder)." : text, in: id)
                 case .failure(let error):
-                    appendCommandMessage("Merge failed: \(error.localizedDescription)")
+                    appendCommandMessage("Merge failed: \(error.localizedDescription)", in: id)
                 }
             }
         case "/pr", "/pull-request":
@@ -2226,9 +2237,8 @@ final class AppModel: ObservableObject {
         case "/export":
             exportSession()
         case "/doctor":
-            Task {
-                appendCommandMessage(await doctorReport())
-            }
+            guard let id = selectedID else { return false }
+            doctorReport(for: id)
         case "/init":
             initializeAgentsFile()
         case "/resume":
@@ -2643,18 +2653,17 @@ final class AppModel: ObservableObject {
         }
     }
 
-    private func doctorReport() async -> String {
-        let git = await GitService.status(in: projectURL)
+    private func doctorReport(for id: UUID) {
+        let root = workspaceURL(for: id)
         var lines = [
             "Talos Doctor",
-            "Workspace: \(projectURL.path)",
+            "Workspace: \(root.path)",
             "Ollama: \(status)",
             "Selected: \(choice.display) · reasoning \(reasoningTitle)",
             "Context: \(contextUsage.label)",
             "MCP: \(mcpStatus) · \(mcpTools.count) tools · \(mcpResources.count) resources",
             "Skills: \(skills.enabled.count) enabled",
             "Plugins: \(plugins.enabled.count) enabled",
-            "Git: \(git.branch ?? "no repository") · \(git.files.count) changed",
             "Running Talos: \(Bundle.main.bundleURL.path)",
             "Code signing team: \(ToolPermission.signingTeam ?? "Not detected")",
             "Accessibility: \(ToolPermission.accessibility ? "granted" : "missing")",
@@ -2667,7 +2676,11 @@ final class AppModel: ObservableObject {
             let key = settings.credentialStatus(for: provider)
             lines.append("\(provider.title): \(settings.model(for: provider)) · \(key)")
         }
-        return lines.joined(separator: "\n")
+        let report = lines.joined(separator: "\n")
+        Task {
+            let git = await GitService.status(in: root)
+            appendCommandMessage(report + "\nGit: \(git.branch ?? "no repository") · \(git.files.count) changed", in: id)
+        }
     }
 
     private func showProjectMemory() {

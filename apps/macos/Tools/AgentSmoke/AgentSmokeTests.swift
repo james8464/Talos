@@ -17,6 +17,11 @@ struct AgentSmoke {
         let recovering = CommandLine.arguments.last == "--recover"
         guard WorkspacePath.contains(sessionFile, in: home), FileManager.default.fileExists(atPath: sessionFile.path) == recovering
         else { throw Failure("Smoke test requires an isolated, empty application support directory.") }
+        if CommandLine.arguments.last == "--preferences" {
+            try checkGestures()
+            try await checkSettingsCoverage(home: home)
+            return
+        }
         let defaults = UserDefaults.standard
         defaults.setVolatileDomain([
             "reasoningByModel": Data("{}".utf8),
@@ -34,7 +39,7 @@ struct AgentSmoke {
         try #"[{"name":"audit","description":"Test audit","instructions":"audit-marker","tools":[],"provider":"local","model":"fixture-specialist"}]"#
             .write(to: personal.appendingPathComponent("agents.json"), atomically: true, encoding: .utf8)
         try checkTokenizer(missingResources: recovering)
-        if !recovering {
+        if !recovering && CommandLine.arguments.last != "--sessions" {
             try await checkAuditAndTitles()
             try await checkOpenCodeCatalog()
             try checkUsageTotals()
@@ -67,6 +72,10 @@ struct AgentSmoke {
             }
         }
         try await wait("model discovery") { model.choices.contains(model.choice) }
+        if CommandLine.arguments.last == "--sessions" {
+            try await checkSessionCoverage(model, home: home)
+            return
+        }
         if recovering {
             guard let previous, let old = previous.runCheckpoint,
                   old.status == .running, old.requestedVerification == true, old.goalRounds == 3,
