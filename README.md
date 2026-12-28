@@ -98,8 +98,10 @@ The [worksheet](comparison.html) runs offline. To check its scoring and export b
   interactive elicitation forms, approved model sampling, a read-only resource
   browser with templates, and sandboxed HTML MCP apps that can call their own
   server's tools
-- A packaged Chrome extension and native messaging host for sending pages and
-  selections to Talos
+- An optional [Chrome extension](apps/macos/Extension/talos-browser/README.md)
+  and bundled helper. Use **Settings → Tools → Set Up Chrome Extension…**,
+  then **File → Insert Saved Browser Text…** to review text before adding it
+  to a draft
 - A menu-bar quick panel for status, model switching, new tasks, stop, and
   opening the main window
 - Composer dictation through macOS Speech and AVAudioEngine, with on-device
@@ -190,9 +192,11 @@ disabled. It does not require Ollama.
 The live checks depend on model behavior and run separately from `make check`.
 See the [validation report](apps/macos/Validation.md) for observed failures.
 
-`make release-local` builds a universal macOS app at
-`apps/macos/.build/Release/Talos.app` and verifies its ad hoc signature.
-This build is for local testing and lacks Developer ID signing and notarization.
+`make release-check` builds and verifies a universal, ad hoc signed app and
+ZIP for local testing in `apps/macos/.build/Release`. On a Mac with Accessibility
+access, `make release-smoke` also drives a disposable copy of the release app.
+Follow the [distribution guide](apps/macos/Release.md) for Developer ID
+signing, Apple notarization and the public release checks.
 
 ## Provider connections
 
@@ -452,6 +456,14 @@ tokens. Opening older chats removes Talos-generated control links from
 their command messages. This cannot retract past exports or provider requests.
 
 ## Privacy
+
+The optional Chrome extension keeps the latest capture in
+`~/Library/Application Support/Talos/browser/page-context.json`. The popup
+saves page text and the current selection. Choosing the context menu on a
+selection excludes the surrounding page text. Both can store the page title
+and full URL. The draft contains the hostname and the excerpt you reviewed.
+Delete the JSON file to clear the capture. Existing drafts and sent messages
+keep their own copies.
 
 Local requests go only to the Ollama server configured in Settings. Hosted
 requests use the selected provider or a personal specialist’s configured provider. Keys stay in the macOS Keychain. The

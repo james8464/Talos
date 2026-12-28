@@ -1,3 +1,4 @@
+.PHONY: release-build release-check release-distribution release-smoke release-live
 .PHONY: coverage coverage-live browser-bridge-test desktop-live agent-media agent-title
 .PHONY: build release-local agent-all agent-workflows agent-transports agent-live agent-edit agent-guided agent-capable agent-stress agent-smoke test test-xcode run project clean check ax-audit semantic-eval semantic-heldout localization-check localization-coverage localization-eval localization-surfaces localization-test localization-format-eval
 
@@ -19,13 +20,31 @@ build:
 	  $(XCODEBUILD) -project Talos.xcodeproj -scheme Talos -configuration Debug -derivedDataPath .build CODE_SIGNING_ALLOWED=NO build; \
 	fi
 
-release-local:
+RELEASE_PRODUCT := $(QA_DIR)/release/Build/Products/Release/Talos.app
+PACKAGE := python3 -B apps/macos/scripts/package-release.py
+BRIDGE_TEST = TALOS_NATIVE_HOST_BIN="$(1)/Contents/Helpers/TalosNativeHost" TALOS_EXTENSION_DIR="$(1)/Contents/Resources/talos-browser" node --test apps/macos/Tools/BrowserBridge/*.mjs
+
+release-build:
 	$(XCODEBUILD) -project "$(MACOS_PROJECT)" -scheme Talos -configuration Release -destination 'generic/platform=macOS' \
 	  -derivedDataPath "$(QA_DIR)/release" CODE_SIGNING_ALLOWED=NO build
-	mkdir -p "$(CURDIR)/apps/macos/.build/Release"
-	ditto "$(QA_DIR)/release/Build/Products/Release/Talos.app" "$(CURDIR)/apps/macos/.build/Release/Talos.app"
-	codesign --force --sign - "$(CURDIR)/apps/macos/.build/Release/Talos.app"
-	codesign --verify --deep --strict "$(CURDIR)/apps/macos/.build/Release/Talos.app"
+
+release-local: release-build
+	$(PACKAGE) local "$(RELEASE_PRODUCT)"
+
+release-check: release-local
+	python3 -B apps/macos/Tools/test_release.py
+	$(call BRIDGE_TEST,$(CURDIR)/apps/macos/.build/Release/Talos.app)
+
+RELEASE_LIVE_MODEL ?= qwen3.5:4b-q4_K_M
+release-smoke release-live: release-check
+	$(SWIFT_QA) apps/macos/Tools/LocalizationEval/main.swift -o "$(QA_DIR)/localization-eval"
+	"$(QA_DIR)/localization-eval" "$(CURDIR)/apps/macos/.build/Release/Talos.app" \
+	  $(if $(filter release-live,$@),--release-live "$(RELEASE_LIVE_MODEL)",--release-smoke)
+
+release-distribution:
+	$(PACKAGE) preflight
+	$(MAKE) release-check
+	$(PACKAGE) distribution "$(RELEASE_PRODUCT)"
 
 test:
 	$(XCODEBUILD) -project "$(MACOS_PROJECT)" -scheme TalosTests -configuration Debug -destination 'platform=macOS' \
@@ -53,7 +72,7 @@ agent-stress: build
 	TALOS_SMOKE_CYCLES=50 python3 -B apps/macos/Tools/AgentSmoke/run.py
 
 browser-bridge-test: build
-	node --test apps/macos/Tools/BrowserBridge/*.mjs
+	$(call BRIDGE_TEST,$(CURDIR)/apps/macos/.build/Build/Products/Debug/Talos.app)
 
 desktop-live: build
 	python3 -B apps/macos/Tools/DesktopSmoke/run.py --live

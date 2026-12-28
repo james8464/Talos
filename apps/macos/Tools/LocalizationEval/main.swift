@@ -7,6 +7,10 @@ import Foundation
 // Usage (from the repository root):
 //   make localization-eval
 //   make localization-surfaces   (background, no keyboard or clicks)
+//   swiftc apps/macos/Tools/LocalizationEval/main.swift -o /tmp/talos-ui
+//   /tmp/talos-ui --release-smoke [path/to/Talos.app]   (after make release-local)
+//   /tmp/talos-ui --release-live qwen3.5:4b-q4_K_M [path/to/Talos.app]
+//     (opt in to one real Chat turn on a small, installed local Ollama model)
 //
 // Requires Accessibility permission for the terminal. Launches the built app
 // with AppleLanguages=fr, then visits the main window, menu bar, dialogs,
@@ -133,8 +137,29 @@ func french(_ key: String) -> String {
 let pageTitles = pageTitleKeys.map(french)
 
 let surfacesOnly = CommandLine.arguments.contains("--surfaces-only")
-let defaultApp = "apps/macos/.build/Build/Products/Debug/Talos.app"
-let sourceApp = URL(fileURLWithPath: CommandLine.arguments.dropFirst().first(where: { $0 != "--surfaces-only" }) ?? defaultApp)
+let releaseSmoke = CommandLine.arguments.contains("--release-smoke")
+var paths = CommandLine.arguments.dropFirst().filter { !["--surfaces-only", "--release-smoke"].contains($0) }
+let liveModel: String?
+let liveEndpoint = "http://127.0.0.1:11434"
+if let index = paths.firstIndex(of: "--release-live") {
+    guard !surfacesOnly, !releaseSmoke, index + 1 < paths.count,
+          paths[index + 1].range(of: #"^[A-Za-z0-9][A-Za-z0-9._/-]*:[A-Za-z0-9][A-Za-z0-9._-]*$"#,
+                                 options: .regularExpression) != nil,
+          !paths[index + 1].lowercased().contains("cloud") else {
+        print("--release-live requires one installed local model tag and cannot be combined with other modes.")
+        exit(2)
+    }
+    liveModel = paths[index + 1]
+    paths.removeSubrange(index...index + 1)
+} else {
+    liveModel = nil
+}
+guard !(surfacesOnly && releaseSmoke), paths.count <= 1, paths.first?.hasPrefix("--") != true else {
+    print("Usage: localization-eval [--surfaces-only | --release-smoke | --release-live MODEL] [path/to/Talos.app]")
+    exit(2)
+}
+let defaultApp = releaseSmoke || liveModel != nil ? "apps/macos/.build/Release/Talos.app" : "apps/macos/.build/Build/Products/Debug/Talos.app"
+let sourceApp = URL(fileURLWithPath: paths.first ?? defaultApp)
     .resolvingSymlinksInPath().standardizedFileURL
 guard Bundle(url: sourceApp)?.bundleIdentifier == "app.talos.macos" else {
     print("APP_NOT_FOUND: \(sourceApp.path)")
@@ -151,6 +176,7 @@ let fixtureHome = FileManager.default.temporaryDirectory
 // Project names are user data. A catalog key here would look like untranslated UI.
 let workspace = fixtureHome.appendingPathComponent("TalosFixture", isDirectory: true)
 let appURL = fixtureHome.appendingPathComponent("Talos.app", isDirectory: true)
+let nativeHost = appURL.appendingPathComponent("Contents/Helpers/TalosNativeHost")
 do {
     try FileManager.default.createDirectory(at: workspace, withIntermediateDirectories: true)
     // cfprefsd may return the signed-in user's settings even with an
@@ -161,12 +187,23 @@ do {
     guard var updated = info else { finish(2) }
     updated["CFBundleIdentifier"] = bundleID
     try PropertyListSerialization.data(fromPropertyList: updated, format: .binary, options: 0).write(to: plist)
-    let sign = Process()
-    sign.executableURL = URL(fileURLWithPath: "/usr/bin/codesign")
-    sign.arguments = ["--force", "--sign", "-", appURL.path]
-    try sign.run()
-    sign.waitUntilExit()
-    guard sign.terminationStatus == 0 else { finish(2) }
+    // A local build can be unsigned. Sign the embedded helper first so the
+    // outer signature covers the exact binary used for the browser check.
+    guard nativeHost.resolvingSymlinksInPath().path == nativeHost.path,
+          FileManager.default.isExecutableFile(atPath: nativeHost.path) else {
+        print("Missing embedded TalosNativeHost executable.")
+        finish(2)
+    }
+    for target in [nativeHost, appURL] {
+        let sign = Process()
+        sign.executableURL = URL(fileURLWithPath: "/usr/bin/codesign")
+        var arguments = ["--force", "--sign", "-"]
+        if releaseSmoke || liveModel != nil { arguments += ["--preserve-metadata=entitlements,flags,runtime"] }
+        sign.arguments = arguments + [target.path]
+        try sign.run()
+        sign.waitUntilExit()
+        guard sign.terminationStatus == 0 else { finish(2) }
+    }
     let git = Process()
     git.executableURL = URL(fileURLWithPath: "/usr/bin/git")
     git.arguments = ["init", "--quiet", "--template=", workspace.path]
@@ -196,6 +233,50 @@ func finish(_ code: Int32) -> Never {
     exit(code)
 }
 
+enum BrowserCapture {
+    static let host = "fixture.example.invalid"
+    static let title = "Fixture 73"
+    static let selection = "Extrait choisi 🌲"
+    static let page = "Texte hors sélection"
+    static let quote = host + "\n> " + selection
+
+    // Use Chrome's length-prefixed native messaging protocol. Writing the
+    // snapshot directly would skip packaging, framing and storage regressions.
+    static func save() throws {
+        let params = ["url": "https://\(host)/private-path?token=private-query#private-fragment",
+                      "title": title, "selection": selection, "text": page + "\n" + selection]
+        let body = try JSONSerialization.data(withJSONObject: ["action": "page", "params": params])
+        var count = UInt32(body.count).littleEndian
+        let request = withUnsafeBytes(of: &count) { Data($0) } + body
+        let process = Process()
+        let input = Pipe()
+        let output = Pipe()
+        process.executableURL = nativeHost
+        process.currentDirectoryURL = fixtureHome
+        process.environment = ["HOME": fixtureHome.path, "CFFIXED_USER_HOME": fixtureHome.path,
+                               "PATH": "/usr/bin:/bin"]
+        process.standardInput = input
+        process.standardOutput = output
+        let stopped = DispatchSemaphore(value: 0)
+        process.terminationHandler = { _ in stopped.signal() }
+        try process.run()
+        defer { if process.isRunning { process.terminate() } }
+        try input.fileHandleForWriting.write(contentsOf: request)
+        try input.fileHandleForWriting.close()
+        guard stopped.wait(timeout: .now() + 10) == .success, process.terminationStatus == 0,
+              let reply = try output.fileHandleForReading.readToEnd(), reply.count >= 4,
+              reply.withUnsafeBytes({ $0.loadUnaligned(as: UInt32.self) }).littleEndian == reply.count - 4,
+              let result = try JSONSerialization.jsonObject(with: reply.dropFirst(4)) as? [String: Any],
+              result["ok"] as? Bool == true, result["selection"] as? String == selection,
+              result["text"] as? String == params["text"], let path = result["path"] as? String,
+              URL(fileURLWithPath: path).resolvingSymlinksInPath() ==
+                fixtureHome.appendingPathComponent("Library/Application Support/Talos/browser/page-context.json"),
+              FileManager.default.fileExists(atPath: path) else {
+            throw CocoaError(.fileReadCorruptFile)
+        }
+    }
+}
+
 func launchApp(surface: String? = nil) -> NSRunningApplication? {
     terminateApp()
     let existing = Set(NSRunningApplication.runningApplications(withBundleIdentifier: bundleID).map(\.processIdentifier))
@@ -209,9 +290,15 @@ func launchApp(surface: String? = nil) -> NSRunningApplication? {
     }
     if let surface { arguments += ["--env", "TALOS_TEST_SURFACE=\(surface)"] }
     arguments += ["--args", "-AppleLanguages", "(fr)", "-AppleLocale", "fr_FR",
-                  "-workspacePath", workspace.path, "-localURL", "http://127.0.0.1:1",
+                  "-workspacePath", workspace.path, "-localURL", liveModel == nil ? "http://127.0.0.1:1" : liveEndpoint,
                   "-selectedProvider", "local", "-remoteEnabled", "NO", "-automaticChatTitles", "NO",
                   "-exactProviderTokenCounting", "NO", "-NSQuitAlwaysKeepsWindows", "NO"]
+    if let liveModel {
+        arguments += ["-selectedModel", liveModel, "-temperature", "0", "-menuBarEnabled", "NO",
+                      "-enableShell", "NO", "-enableFileEdits", "NO", "-enableComputerUse", "NO",
+                      "-enableWeb", "NO", "-enableBrowser", "NO", "-enablePlan", "NO",
+                      "-enableLSP", "NO", "-enableSemanticIndex", "NO", "-completionSound", "NO"]
+    }
     launch.arguments = arguments
     do {
         try launch.run()
@@ -249,6 +336,53 @@ func launchApp(surface: String? = nil) -> NSRunningApplication? {
         usleep(250_000)
     }
     return nil
+}
+
+// Require local weights before opening the live fixture. Ollama's catalog can
+// also contain remote aliases. Never follow a redirect or use a proxy here.
+func locallyInstalled(_ model: String) -> Bool {
+    let request = Process()
+    let output = Pipe()
+    request.executableURL = URL(fileURLWithPath: "/usr/bin/curl")
+    request.arguments = ["--disable", "--silent", "--fail", "--max-time", "8", "--noproxy", "*",
+                         "--max-filesize", "4194304", liveEndpoint + "/api/tags"]
+    request.environment = ["HOME": fixtureHome.path]
+    request.standardOutput = output
+    request.standardError = FileHandle.nullDevice
+    do {
+        try request.run()
+        let data = try output.fileHandleForReading.readToEnd() ?? Data()
+        request.waitUntilExit()
+        guard request.terminationStatus == 0,
+              let tags = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let models = tags["models"] as? [[String: Any]] else { return false }
+        let matches = models.filter { $0["name"] as? String == model }
+        guard matches.count == 1, let entry = matches.first else { return false }
+        return entry["remote_model"] == nil && entry["remote_host"] == nil &&
+            (entry["size"] as? Int ?? 0) > 1_000_000
+    } catch {
+        return false
+    }
+}
+
+if let liveModel {
+    // A managed app can override the provider or run hooks on startup.
+    // Skip such machines instead of changing or bypassing their policy.
+    let policies = ["/Library/Application Support/Talos/policy.json", "/etc/talos/policy.json"]
+    let overrides = ["TALOS_POLICY_FILE", "TALOS_MANAGED_PREFS_FILE", "TALOS_MANAGED_PREFS_DOMAIN"]
+    let managed = [kCFPreferencesAnyHost, kCFPreferencesCurrentHost].contains { host in
+        guard let keys = CFPreferencesCopyKeyList("app.talos.macos" as CFString, kCFPreferencesAnyUser, host) else { return false }
+        return CFArrayGetCount(keys) > 0
+    }
+    guard !managed, !policies.contains(where: FileManager.default.fileExists(atPath:)),
+          !overrides.contains(where: { ProcessInfo.processInfo.environment[$0] != nil }) else {
+        print("RELEASE_LIVE_FAILED: managed settings prevent an isolated test.")
+        finish(1)
+    }
+    guard locallyInstalled(liveModel) else {
+        print("RELEASE_LIVE_FAILED: expected local weights were unavailable.")
+        finish(1)
+    }
 }
 
 guard let running = launchApp() else {
@@ -370,6 +504,154 @@ func checkDialogs() {
         french("Reload"), french("Close"),
     ])
 }
+
+private struct LiveSnapshot: Decodable {
+    struct Message: Decodable {
+        let id: UUID
+        let parentID: UUID?
+        let role: String
+        let text: String
+        let model: String?
+        let isStreaming: Bool
+        let attachments: [String]
+        let attachmentPath: String?
+        let attachmentText: String?
+    }
+    struct Session: Decodable {
+        struct Run: Decodable {
+            let status: String
+            let completedSteps: Int
+        }
+        let id: UUID
+        let projectPath: String
+        let chatOnly: Bool
+        let messages: [Message]
+        let queue: [Queued]
+        let runCheckpoint: Run?
+        struct Queued: Decodable {}
+    }
+    struct Usage: Decodable {
+        let sessionID: UUID
+        let provider: String
+        let model: String
+        let promptTokens: Int
+        let completionTokens: Int
+        let estimated: Bool
+    }
+    let selectedID: UUID
+    let sessions: [Session]
+}
+
+func checkReleaseLive(_ model: String) -> Never {
+    func fail(_ stage: String) -> Never {
+        print("RELEASE_LIVE_FAILED: \(stage)")
+        finish(1)
+    }
+    func wait(_ stage: String, seconds: TimeInterval = 12, until ready: () -> Bool) {
+        let deadline = Date().addingTimeInterval(seconds)
+        repeat {
+            RunLoop.main.run(until: Date().addingTimeInterval(0.15))
+            guard !running.isTerminated else { fail("fixture terminated") }
+            if ready() { return }
+        } while Date() < deadline
+        fail(stage)
+    }
+    let display = "Local · " + model
+    let format = french("Model — %@")
+    let expectedHelp = format.replacingOccurrences(of: "%@", with: display)
+    func selected() -> Bool {
+        guard let window = mainWindow() else { return false }
+        return findElement(window) { control in
+            guard string(control, kAXRoleAttribute) == "AXButton",
+                  let help = string(control, kAXHelpAttribute),
+                  help.hasPrefix(format.components(separatedBy: "%@")[0]) else { return false }
+            guard help == expectedHelp else { fail("unexpected provider or model") }
+            return true
+        } != nil
+    }
+    func verifyTarget(_ control: AXUIElement) {
+        var pid: pid_t = 0
+        guard running.bundleIdentifier == bundleID, running.isActive, !running.isTerminated,
+              NSWorkspace.shared.frontmostApplication?.processIdentifier == running.processIdentifier,
+              AXUIElementGetPid(control, &pid) == .success, pid == running.processIdentifier,
+              selected() else { fail("lost isolated target or model selection") }
+    }
+    let usageURL = fixtureHistory.deletingLastPathComponent().appendingPathComponent("usage.json")
+    let decoder = JSONDecoder()
+    func history() -> LiveSnapshot.Session {
+        guard let data = try? Data(contentsOf: fixtureHistory),
+              let snapshot = try? decoder.decode(LiveSnapshot.self, from: data),
+              snapshot.sessions.count == 1, let chat = snapshot.sessions.first,
+              snapshot.selectedID == chat.id, chat.projectPath == workspace.path, chat.queue.isEmpty,
+              chat.messages.count <= 2, chat.messages.allSatisfy({
+                  $0.attachments.isEmpty && $0.attachmentPath == nil && $0.attachmentText == nil &&
+                  ($0.role == "user" || ($0.role == "assistant" && $0.model == display))
+              }) else { fail("unexpected history, provider, model or attachments") }
+        return chat
+    }
+    let send = french("Send message")
+    func submit(_ text: String, inChat: Bool) {
+        guard let field = composer(in: appElement, text: "") else { fail("missing empty composer") }
+        verifyTarget(field)
+        // Address only this app's editable control. Do not use the clipboard
+        // or synthesize any keyboard events, including Return.
+        _ = AXUIElementSetAttributeValue(field, kAXFocusedAttribute as CFString, kCFBooleanTrue)
+        guard AXUIElementSetAttributeValue(field, kAXValueAttribute as CFString, text as CFString) == .success ||
+              AXUIElementSetAttributeValue(field, kAXSelectedTextAttribute as CFString, text as CFString) == .success
+        else { fail("composer rejected accessibility input") }
+        wait("composer did not accept the exact draft") {
+            guard let target = button(send) else { return false }
+            return composer(in: appElement, text: text) != nil && attr(target, kAXEnabledAttribute) as? Bool == true
+        }
+        let chat = history()
+        guard chat.chatOnly == inChat, chat.messages.isEmpty, chat.runCheckpoint == nil,
+              !FileManager.default.fileExists(atPath: usageURL.path), let target = button(send) else {
+            fail("unexpected work before submission")
+        }
+        verifyTarget(target)
+        guard AXUIElementPerformAction(target, kAXPressAction as CFString) == .success else { fail("send action failed") }
+    }
+    wait("missing local model picker") { selected() && running.isActive }
+    submit("/chat", inChat: false)
+    wait("Chat mode did not persist") { history().chatOnly && composer(in: appElement, text: "") != nil }
+    let warning = ["Small model", "The model’s performance is separate from Talos. Smaller models may miss steps, make mistakes or skip tools.",
+                   "Change model", "Dismiss model warning"].map(french)
+    wait("small model warning missing in Chat") {
+        guard let window = mainWindow() else { return false }
+        return warning.allSatisfy { value in findElement(window) { label($0)?.contains(value) == true } != nil }
+    }
+    let nonce = "OK" + String(Int.random(in: 100000...999999))
+    let prompt = "Reply with exactly \(nonce) and nothing else. No quotes or punctuation."
+    submit(prompt, inChat: true)
+    wait("local reply timed out", seconds: 180) {
+        let chat = history()
+        guard chat.chatOnly else { fail("Chat mode changed") }
+        guard let run = chat.runCheckpoint else { return false }
+        guard run.completedSteps == 0, ["running", "completed"].contains(run.status),
+              chat.messages.first?.role == "user", chat.messages.first?.text == prompt else {
+            fail("unexpected turn, failed request or tool activity")
+        }
+        guard run.status == "completed" else { return false }
+        guard chat.messages.count == 2, let answer = chat.messages.last, answer.role == "assistant",
+              answer.parentID == chat.messages.first?.id, !answer.isStreaming,
+              answer.text.trimmingCharacters(in: .whitespacesAndNewlines) == nonce else {
+            fail("completed history did not match the synthetic challenge")
+        }
+        guard let data = try? Data(contentsOf: usageURL), let records = try? decoder.decode([LiveSnapshot.Usage].self, from: data),
+              records.count == 1, let record = records.first, record.sessionID == chat.id,
+              record.provider == "local", record.model == model, !record.estimated,
+              record.promptTokens > 0, record.completionTokens > 0 else { fail("local usage verification") }
+        return true
+    }
+    wait("completed answer missing from chat") {
+        guard let window = mainWindow(), selected(), composer(in: appElement, text: "") != nil else { return false }
+        return findElement(window) { label($0) == nonce || string($0, kAXValueAttribute) == nonce } != nil
+    }
+    print("PASS release live local model, small model warning, Chat turn, isolated history and reported token usage")
+    finish(0)
+}
+
+if let liveModel { checkReleaseLive(liveModel) }
 
 if surfacesOnly {
     checkLabels(in: appElement, name: "Main", required: [
@@ -583,6 +865,84 @@ func findAllElements(_ root: AXUIElement, _ depth: Int = 0, matching: (AXUIEleme
     return found
 }
 
+func composer(in app: AXUIElement, text: String, focused: Bool = false) -> AXUIElement? {
+    for window in windows(app) {
+        if let field = findElement(window, matching: {
+            guard ["AXTextField", "AXTextArea"].contains(string($0, kAXRoleAttribute) ?? ""),
+                  (string($0, kAXValueAttribute) ?? "") == text else { return false }
+            let isFocused = attr($0, kAXFocusedAttribute) as? Bool == true
+            return (!focused || isFocused) &&
+                (label($0) == french("Message") || string($0, "AXPlaceholderValue") == french("Ask a question or describe a change…") ||
+                 string($0, kAXRoleAttribute) == "AXTextArea")
+        }) { return field }
+    }
+    return nil
+}
+
+func checkBrowserImport() {
+    let page = "Saved browser text"
+    let previous = violations.count
+    func fail(_ message: String) { violations.append(Violation(page: page, message: message)) }
+    do {
+        try BrowserCapture.save()
+    } catch {
+        fail("The bundled native host failed to save the fixture in the isolated home.")
+        return
+    }
+
+    // The composer also has this action. Exercise the File command specifically.
+    guard composer(in: appElement, text: "") != nil,
+          let bar = children(appElement).first(where: { string($0, kAXRoleAttribute) == "AXMenuBar" }),
+          let file = children(bar).first(where: { ["Fichier", "File"].contains(label($0) ?? "") }) else {
+        fail("Missing empty composer or File menu")
+        return
+    }
+    press(file)
+    let command = french("Insert Saved Browser Text…")
+    guard let item = awaitControl({ findElement(file, matching: menuItem(matching: command)) }) else {
+        key(53, flags: [])
+        fail("Missing File command \(command)")
+        return
+    }
+    press(item)
+    let add = french("Add to Draft")
+    checkLabels(in: appElement, name: page, required: [
+        french(page), BrowserCapture.title, french("Selection"), french("Page text"), add,
+        french("Only the previewed text will be added to your draft. Review it before sending."),
+        BrowserCapture.quote,
+    ])
+    guard violations.count == previous,
+          let action = button(add), attr(action, kAXEnabledAttribute) as? Bool == true else {
+        fail("Missing localized selection preview or enabled draft action")
+        key(53, flags: [])
+        return
+    }
+    press(action)
+    guard awaitControl({
+        guard button(add) == nil else { return nil }
+        return composer(in: appElement, text: BrowserCapture.quote)
+    }) != nil else {
+        fail("Expected the hostname and quoted selection alone in the draft")
+        return
+    }
+    // Give a mistakenly dispatched send time to replace the empty chat. Check
+    // the live composer as well as durable messages and queued prompts.
+    RunLoop.main.run(until: Date().addingTimeInterval(0.5))
+    guard composer(in: appElement, text: BrowserCapture.quote) != nil,
+          let window = mainWindow(),
+          findElement(window, matching: { label($0) == french("What should we work on?") }) != nil,
+          let data = try? Data(contentsOf: fixtureHistory),
+          let snapshot = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+          let sessions = snapshot["sessions"] as? [[String: Any]], !sessions.isEmpty,
+          sessions.allSatisfy({ ($0["messages"] as? [Any])?.isEmpty == true && ($0["queue"] as? [Any])?.isEmpty == true }) else {
+        fail("Expected an unsent browser draft and no messages or queued prompts")
+        return
+    }
+    print("PASS bundled native host, File menu, selection preview and unsent draft")
+}
+
+checkBrowserImport()
+
 // Quick Switcher (⌘K)
 key(40, flags: .maskCommand)
 usleep(900_000)
@@ -684,17 +1044,6 @@ func checkProjectFileSearch() {
         return nil
     }
 
-    func composer(_ text: String, focused: Bool = false) -> Bool {
-        control {
-            guard ["AXTextField", "AXTextArea"].contains(string($0, kAXRoleAttribute) ?? ""),
-                  (string($0, kAXValueAttribute) ?? "") == text else { return false }
-            let isFocused = attr($0, kAXFocusedAttribute) as? Bool == true
-            return (!focused || isFocused) &&
-                (label($0) == french("Message") || string($0, "AXPlaceholderValue") == french("Ask a question or describe a change…") ||
-                 string($0, kAXRoleAttribute) == "AXTextArea")
-        } != nil
-    }
-
     func searchFocused() -> Bool {
         control {
             string($0, kAXRoleAttribute) == "AXTextField" &&
@@ -707,9 +1056,9 @@ func checkProjectFileSearch() {
     // The background pass must not activate a window or post any events.
     if !surfacesOnly {
         activateIfNeeded(app)
-        guard waitFor("empty focused composer", { composer("", focused: true) }) else { return }
+        guard waitFor("empty focused composer", { composer(in: element, text: "", focused: true) != nil }) else { return }
         key(7, flags: []) // x
-        guard waitFor("existing draft", { composer("x") }) else { return }
+        guard waitFor("existing draft", { composer(in: element, text: "x") != nil }) else { return }
         key(35, flags: .maskCommand) // ⌘P
     }
     checkLabels(in: element, name: page, required: [
@@ -730,7 +1079,7 @@ func checkProjectFileSearch() {
     key(36, flags: []) // Return previews only the highlighted file.
     guard waitFor("second file preview", { control { label($0) == "second-fixture-data" } != nil }) else { return }
     key(36, flags: .maskCommand) // ⌘Return
-    guard waitFor("retained draft and only the relative path", { composer("x \"Probe/x2.swift\"") }) else { return }
+    guard waitFor("retained draft and only the relative path", { composer(in: element, text: "x \"Probe/x2.swift\"") != nil }) else { return }
     print("PASS project file search, keyboard preview and draft insertion")
 }
 
@@ -868,7 +1217,12 @@ func activateIfNeeded(_ app: NSRunningApplication) {
         .activate(options: [.activateAllWindows])
 }
 
-checkDialogs()
+if releaseSmoke {
+    // This path drives the shipping controls with no DEBUG-only launch hooks.
+    checkProjectFileSearch()
+} else {
+    checkDialogs()
+}
 
 // Restore the normal app for the Settings traversal.
 guard let relaunched = launchApp() else {

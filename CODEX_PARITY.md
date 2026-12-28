@@ -63,7 +63,7 @@ Several differences still affect a daily switch.
 | Patches | Unified diff through `git apply` |
 | Computer use | Screenshot, frontmost app, windows, click, type, keys, scroll, activate app, open URL |
 | Browser CDP | `browser_cdp` talks to Chrome's DevTools Protocol for status, page read with selectors, navigation, JavaScript evaluation, click by selector/text, typing, and PNG screenshots; endpoint configurable, mutating actions approval-gated |
-| Browser extension | Packaged Manifest V3 extension plus a native messaging host; saves page or selection context and opens Talos; installer pins the extension ID and registers the host. Verified loaded in Chrome for Testing with popup ping, native page save, and the “Save page context for Talos” context menu |
+| Browser extension | Bundled Manifest V3 extension and native helper. [Set up Chrome](apps/macos/Extension/talos-browser/README.md) from Settings → Tools. File → Insert Saved Browser Text… previews the selection or page and adds only the hostname and excerpt to a draft. |
 | Browser | Safari/Chrome accessibility page reading, indexed click/type, navigation, back/forward/reload, screenshot OCR; verified live against Safari and example.com |
 | Web | Fetch and search, gated by network setting |
 | Plan | Read-only `/plan`, editable Agent mode, `ask_user` clarification and `update_plan` with inspector progress |

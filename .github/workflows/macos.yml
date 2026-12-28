@@ -31,3 +31,5 @@ jobs:
         run: make check
       - name: Evaluate semantic search
         run: make semantic-eval
+      - name: Verify universal release package
+        run: make release-check XCODE_JOBS=2
