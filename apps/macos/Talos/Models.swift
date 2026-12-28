@@ -670,7 +670,13 @@ struct TokenUsage: Codable, Equatable, Sendable {
     var estimated: Bool
     var tokenizer: Bool? = nil
 
-    var total: Int { prompt + completion }
+    /// Even valid provider reports can exceed Int.max when combined.
+    static func addingCounts(_ lhs: Int, _ rhs: Int) -> Int {
+        let (sum, overflow) = max(0, lhs).addingReportingOverflow(max(0, rhs))
+        return overflow ? Int.max : sum
+    }
+
+    var total: Int { Self.addingCounts(prompt, completion) }
 }
 
 enum ModelStreamEvent: Sendable {

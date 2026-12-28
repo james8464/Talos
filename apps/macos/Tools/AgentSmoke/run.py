@@ -323,7 +323,7 @@ if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as temp, ThreadingHTTPServer(("127.0.0.1", 0), Fixture) as server:
         home = str(Path(temp).resolve())
         binary = home + "/TalosAgentSmoke"
-        subprocess.run(["swiftc", "-parse-as-library", "-I", products, Path(__file__).with_name("AgentSmokeTests.swift"),
+        subprocess.run(["swiftc", "-parse-as-library", "-I", products, *sorted(Path(__file__).parent.glob("*Tests.swift")),
                         binaries / "Talos.debug.dylib", "-Xlinker", "-rpath", "-Xlinker", binaries,
                         "-o", binary], check=True)
         server.home = Path(home)

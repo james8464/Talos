@@ -1,5 +1,6 @@
 @testable import Talos
 import Foundation
+import UserNotifications
 
 @main
 struct AgentSmoke {
@@ -32,6 +33,11 @@ struct AgentSmoke {
         try FileManager.default.createDirectory(at: personal, withIntermediateDirectories: true)
         try #"[{"name":"audit","description":"Test audit","instructions":"audit-marker","tools":[],"provider":"local","model":"fixture-specialist"}]"#
             .write(to: personal.appendingPathComponent("agents.json"), atomically: true, encoding: .utf8)
+        if !recovering {
+            try await checkAuditAndTitles()
+            try await checkOpenCodeCatalog()
+            try checkUsageTotals()
+        }
         let policyStore = SettingsStore()
         let personalSandbox = policyStore.sandboxMode
         let personalApproval = policyStore.approvalPolicy
@@ -515,6 +521,78 @@ struct AgentSmoke {
         guard model.saveSessions() else { throw Failure("Unable to persist interrupted approval") }
         // Leave both the approval and a second project's model request pending.
         // Only the goal between tools may automatically resume on relaunch.
+    }
+
+    private static func checkAuditAndTitles() async throws {
+        // Build requests only. Never ask for notification permission or
+        // post a banner while running the automated checks.
+        let notice = NotificationManager.completionRequest(title: "Fixture", body: "Done 🥕")
+        let next = NotificationManager.completionRequest(title: "Fixture", body: "Done 🥕")
+        guard notice.identifier != next.identifier, notice.trigger == nil,
+              notice.content.title == "Fixture", notice.content.body == "Done 🥕",
+              notice.content.sound == nil, notice.content.userInfo.isEmpty else {
+            throw Failure("Expected distinct immediate notifications without a second sound")
+        }
+        print("PASS distinct silent completion requests without posting notifications")
+        let cancelledTitle = await Task {
+            withUnsafeCurrentTask { $0?.cancel() }
+            return await OnDeviceChatTitle.generate(prompt: "Fixture", instructions: "Title")
+        }.value
+        guard cancelledTitle == nil else { throw Failure("Cancelled on-device title reached the transcript") }
+        let old = Session(title: "Old", messages: [ChatMessage(role: .user, text: "excluded body",
+                                                               attachments: ["excluded attachment"])],
+                          archived: true, updatedAt: Date(timeIntervalSince1970: 1))
+        let fork = Session(title: "New", approvedTools: ["write_file"], forkedFromSessionID: old.id)
+        func usage(_ id: UUID?, _ input: Int, _ output: Int) -> UsageRecord {
+            UsageRecord(provider: .local, model: "fixture", promptTokens: input, completionTokens: output,
+                        estimated: false, tokenizer: true, sessionID: id)
+        }
+        let records = [usage(old.id, 7, 3), usage(old.id, 2, 1), usage(old.id, -1, 99), usage(nil, 100, 10),
+                       usage(fork.id, Int.max, 0), usage(fork.id, 1, 0)]
+        let output = String(repeating: "é", count: 4_000)
+        let hook = HookLogEntry(hookName: "fixture", event: .postToolUse, status: "OK", output: output + "excluded tail")
+        let document = AuditExport.document(sessions: [old, fork], usage: records, hooks: [hook],
+                                            workspace: "/fixture", model: "fixture", approvalPolicy: "onRequest",
+                                            sandbox: "workspaceWrite", network: false, managedPolicy: true)
+        let data = try AuditExport.data(document)
+        guard let decoded = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+              decoded["schema"] as? String == "talos.audit.v1",
+              let policy = decoded["policy"] as? [String: Any], policy["network"] as? Bool == false,
+              policy["managed"] as? Bool == true, let sessions = decoded["sessions"] as? [[String: Any]],
+              sessions.count == 2, sessions[0]["id"] as? String == fork.id.uuidString,
+              sessions[0]["forkedFromSessionID"] as? String == old.id.uuidString,
+              sessions[0]["tokens"] as? Int == Int.max, sessions[1]["tokens"] as? Int == 13,
+              sessions[1]["forkedFromSessionID"] is NSNull, sessions[1]["messageCount"] as? Int == 1,
+              let rows = decoded["usage"] as? [[String: Any]], rows.count == records.count,
+              rows[3]["sessionID"] is NSNull, rows[3]["tokenizer"] as? Bool == true,
+              let hooks = decoded["hooks"] as? [[String: Any]], hooks.first?["output"] as? String == output,
+              !String(decoding: data, as: UTF8.self).contains("excluded") else {
+            throw Failure("Audit export lost metadata, miscounted tokens or included private transcript content")
+        }
+        print("PASS audit JSON, scoped token totals, saturation, hook bounds and transcript exclusion")
+
+        // Both adapters are pure fixtures. No model is loaded or contacted.
+        let local = URL(string: "http://127.0.0.1:11434")
+        let prompt = String(repeating: "👩🏽‍💻", count: 1_500)
+        var attempts = 0
+        func fallback(_ url: URL, _ model: String, _ text: String, _ instructions: String, _ keep: String) async throws -> String? {
+            attempts += 1
+            guard url == local, model == "fixture", text == prompt, !instructions.contains("excluded"), keep == "1m"
+            else { throw Failure("Invalid local title request") }
+            return "Local title"
+        }
+        let first = await ChatTitleGenerator.generate(prompt: prompt + "excluded", localURL: local, localModel: "fixture",
+            keepAlive: "1m", onDevice: { text, _ in text == prompt ? "Device title" : nil }, local: fallback)
+        guard first == "Device title", attempts == 0 else { throw Failure("On-device title preference failed") }
+        let second = await ChatTitleGenerator.generate(prompt: prompt + "excluded", localURL: local, localModel: "fixture",
+            keepAlive: "1m", onDevice: { _, _ in nil }, local: fallback)
+        guard second == "Local title", attempts == 1 else { throw Failure("Local title fallback failed") }
+        for (url, model) in [(URL(string: "https://example.invalid"), "fixture"), (local, "  ")] {
+            let refused = await ChatTitleGenerator.generate(prompt: prompt, localURL: url, localModel: model,
+                keepAlive: "1m", onDevice: { _, _ in nil }, local: fallback)
+            guard refused == nil, attempts == 1 else { throw Failure("Invalid title destination reached inference") }
+        }
+        print("PASS title routing, bounded Unicode excerpt, loopback-only fallback and missing model")
     }
 
     @MainActor

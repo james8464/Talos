@@ -88,6 +88,19 @@ struct LiveAgent {
               !FileManager.default.fileExists(atPath: store.fileURL.path) else {
             throw Failure("Expected isolated application support.")
         }
+        let mode = CommandLine.arguments.dropFirst(2).first ?? "read"
+        if mode == "title" {
+            guard OnDeviceChatTitle.isAvailable else { throw Failure("Apple on-device model unavailable") }
+            let result = await ChatTitleGenerator.generate(
+                prompt: "How can Swift sort an array of carrots by length?",
+                localURL: nil, localModel: nil, keepAlive: "5s"
+            )
+            guard let result, !result.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                throw Failure("Apple on-device model returned no usable title")
+            }
+            print("PASS Apple on-device model generated a chat title with no fallback")
+            return
+        }
         let name = CommandLine.arguments.dropFirst(3).first ?? "qwen3.5:2b-q4_K_M"
         let endpoint = "http://127.0.0.1:11434"
         let policy = ManagedPolicyLoader.load()
@@ -98,7 +111,6 @@ struct LiveAgent {
         guard try await OllamaClient().models().contains(where: { $0.name == name }) else {
             throw Failure("Ollama must already have \(name) installed.")
         }
-        let mode = CommandLine.arguments.dropFirst(2).first ?? "read"
         let value = String(Int.random(in: 100000...999999))
         if ["chat-api", "responses-api", "messages-api"].contains(mode) {
             return try await checkTransport(mode, endpoint: endpoint, model: name, value: value)

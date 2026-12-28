@@ -313,6 +313,18 @@ func reportResults() -> Never {
 }
 
 func checkDialogs() {
+    checkHookedSurface("background", name: "Background Tasks", required: [
+        french("Background Tasks"), french("No background tasks"),
+    ])
+    checkHookedSurface("worktrees", name: "Worktree Manager", required: [
+        french("Worktrees"), french("New Worktree…"),
+    ])
+    checkHookedSurface("resource", name: "MCP Resource", required: [
+        "fixture://sample", french("Reload"), french("Close"),
+    ])
+    checkHookedSurface("transcript", name: "Transcript", required: [
+        "let answer = 4", french("Copy Code"), french("Copy response"), french("Retry This Message"),
+    ])
     checkHookedSurface("approval", name: "Approval Sheet", required: [
         french("Allow Once"), french("Deny"),
     ])
@@ -560,6 +572,20 @@ dismissSheet()
 key(5, flags: [.maskCommand, .maskShift])
 usleep(1_000_000)
 checkSurface("Git Panel", required: [french("Commit"), french("Refresh")])
+// The fixture has no remote or changed files. Exercise the empty states
+// without publishing anything or requesting a credential.
+for (title, expected) in [("Diagnostics", "No changed files to check."),
+                          ("Pull Request…", "No GitHub origin remote was found.")] {
+    guard let control = button(french(title)) else {
+        violations.append(Violation(page: title, message: "Missing Git panel control"))
+        continue
+    }
+    press(control)
+    usleep(500_000)
+    checkLabels(in: appElement, name: title, required: [french(expected)])
+    key(53, flags: [])
+    usleep(500_000)
+}
 dismissSheet()
 
 // Dialogs that have no normal UI trigger in a fresh launch. The app exposes a
@@ -590,7 +616,7 @@ func checkHookedSurface(_ key: String, name: String, required: [String]) {
     if !surfacesOnly { activateIfNeeded(app) }
     let element = AXUIElementCreateApplication(app.processIdentifier)
     checkLabels(in: element, name: name, required: required)
-    if !surfacesOnly { dismissElement(element) }
+    if !surfacesOnly && key != "transcript" { dismissElement(element) }
     terminateApp()
 }
 

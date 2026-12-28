@@ -2703,9 +2703,24 @@ final class AppModel: ObservableObject {
     }
 
     #if DEBUG
+    @Published var debugResource: MCPResource?
+
     /// Deterministic presentation seams for the live localization traversal.
     func presentDebugSurface(_ name: String) {
         switch name {
+        case "transcript":
+            guard Bundle.main.bundleIdentifier?.hasPrefix("app.talos.localization.") == true,
+                  let index = sessions.firstIndex(where: { $0.id == selectedID && $0.messages.isEmpty }) else { return }
+            sessions[index].messages = [
+                ChatMessage(role: .user, text: "2 + 2"),
+                ChatMessage(role: .tool, text: "4", toolName: "read_file", toolStatus: .succeeded),
+                ChatMessage(role: .assistant, text: "**4**\n\n```swift\nlet answer = 4\n```")
+            ]
+        case "resource":
+            debugResource = MCPResource(serverID: UUID(), serverName: "fixture", uri: "fixture://sample",
+                                        name: "sample.txt", description: "", mimeType: "text/plain")
+        case "worktrees":
+            showWorktrees = true
         case "activity":
             ComputerActivityController.shared.preview()
         case "background":

@@ -1,4 +1,4 @@
-.PHONY: coverage coverage-live browser-bridge-test desktop-live agent-media
+.PHONY: coverage coverage-live browser-bridge-test desktop-live agent-media agent-title
 .PHONY: build release-local agent-all agent-workflows agent-transports agent-live agent-edit agent-guided agent-capable agent-stress agent-smoke test test-xcode run project clean check ax-audit semantic-eval semantic-heldout localization-check localization-coverage localization-eval localization-surfaces localization-test localization-format-eval
 
 QA_DIR := $(CURDIR)/apps/macos/.build/qa
@@ -39,7 +39,7 @@ agent-smoke: build
 agent-live: build
 	python3 -B apps/macos/Tools/LiveAgent/run.py
 
-agent-edit agent-guided: build
+agent-edit agent-guided agent-title: build
 	python3 -B apps/macos/Tools/LiveAgent/run.py $(@:agent-%=%)
 
 LIVE_MODEL ?= gemma4:12b

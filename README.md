@@ -144,9 +144,9 @@ French UI and disposable desktop editor. It writes `lines-live.tsv` in the
 same directory. Both reports exclude live model runs.
 
 On a Mac with Accessibility access, `make localization-surfaces` checks
-the French main window and seven dialogs in isolated Debug app instances.
+the French main window and 11 additional views in isolated Debug app instances.
 It runs in the background without keyboard or mouse input. The broader
-`make localization-eval` also navigates menus and Settings, and requires
+`make localization-eval` also navigates menus, Git panels and Settings, and requires
 the fixture to have keyboard focus.
 
 `make desktop-live` briefly activates a disposable AppKit editor and sends
@@ -182,6 +182,10 @@ and an image-only PDF. It also checks whether replacing either file prevents
 the changed pixels from being replayed under the saved fingerprint.
 Run `make agent-all LIVE_MODEL=gemma4:12b` to exercise all 14 cases serially.
 The driver pins the compiled app library for the duration of the run.
+
+`make agent-title` runs separately on a Mac with an available Apple on-device
+language model. It requires a nonempty chat title with all fallback providers
+disabled. It does not require Ollama.
 
 The live checks depend on model behavior and run separately from `make check`.
 See the [validation report](apps/macos/Validation.md) for observed failures.

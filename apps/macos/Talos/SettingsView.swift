@@ -1629,7 +1629,7 @@ private struct UsageSettingsView: View {
 
             Section("Last 12 weeks") {
                 let totals = usage.dailyTotals(days: 84)
-                if totals.values.reduce(0, +) == 0 {
+                if !totals.values.contains(where: { $0 > 0 }) {
                     Text("No usage recorded yet.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
@@ -1733,7 +1733,10 @@ private struct UsageChart: View {
     private var average: Int {
         let active = series.filter { $0.tokens > 0 }
         guard !active.isEmpty else { return 0 }
-        return active.reduce(0) { $0 + $1.tokens } / active.count
+        // Divide first so even 84 days at Int.max yield an exact mean.
+        let whole = active.reduce(0) { $0 + $1.tokens / active.count }
+        let remainder = active.reduce(0) { $0 + $1.tokens % active.count }
+        return whole + remainder / active.count
     }
 
     private var startDate: Date {

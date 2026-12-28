@@ -79,9 +79,10 @@ struct SubagentEngine {
             let (raw, used) = try await complete(initial + compactHistory(&history, earlierResults: &earlierResults))
             try checkRun()
             usage = TokenUsage(
-                prompt: usage.prompt + used.prompt,
-                completion: usage.completion + used.completion,
-                estimated: usage.estimated || used.estimated
+                prompt: TokenUsage.addingCounts(usage.prompt, used.prompt),
+                completion: TokenUsage.addingCounts(usage.completion, used.completion),
+                estimated: usage.estimated || used.estimated,
+                tokenizer: usage.tokenizer == true || used.tokenizer == true ? true : nil
             )
 
             let parsed = ToolParser.extractAll(from: raw)

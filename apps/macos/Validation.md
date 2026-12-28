@@ -12,12 +12,12 @@ Codex or Claude Code, or certify that every code path is correct.
 
 ### Automated checks
 
-- `make check` passed 257 XCTest cases, 23 agent checks, 19 browser and
+- `make check` passed 257 XCTest cases, 28 agent checks, 19 browser and
   phone checks, eight localization tests and 64 plural format checks. The
   French catalog covered all 774 UI literals identified by the scanner.
   Xcode's test action independently passed all 257 cases. Targeted SwiftFormat
   checks for duplicate imports, unused arguments and unused private
-  declarations passed across 110 Swift sources.
+  declarations passed across 112 Swift sources.
 - The local Release passed strict ad hoc signature verification. Both arm64
   and x86_64 slices target macOS 14.0. Running on macOS 14 or a physical
   Intel Mac, Developer ID signing and notarization were outside this run.
@@ -30,20 +30,36 @@ Codex or Claude Code, or certify that every code path is correct.
   (12 primary choices) and 20 of 20 authored queries. New smoke drivers
   initially displaced implementation files on two searches. Naming the
   drivers as test sources resolved both without changing the evaluation.
-- `make coverage` measured 11,264 of 26,516 mapped production Swift lines
-  (42.48%). The three headless suites reached 55 of 90 files. All 90 were
+- `make coverage` measured 11,484 of 26,573 mapped production Swift lines
+  (43.22%). The three headless suites reached 60 of 90 files. All 90 were
   mapped. LLVM line hits are combined by path and line number so shared
   code in the app and test bundle counts once.
-- Adding the live desktop and UI suites reached 15,039 of 26,516 lines
-  (56.72%) across 78 of 90 files. Both measurements exclude real model
-  trials. A line hit alone says nothing about untested branches or assertions.
+- Adding the live desktop and UI suites reached 15,919 of 26,573 lines
+  (59.91%) across all 90 files. This leaves 10,654 mapped lines unexecuted.
+  Both measurements exclude real model trials. A line hit alone says
+  nothing about untested branches or assertions. Run `make coverage-live`
+  on a Mac with Accessibility access to generate both per-file reports in
+  `apps/macos/.build/qa/coverage`.
+
+### Additional regressions
+
+The driver checked audit JSON for transcript exclusion, per-session totals,
+bounded hook diagnostics and overflow. Usage checks exercised rejected
+negative counts, saturating totals, both London daylight-saving transitions
+and a saved history reload. The OpenCode tests constructed local requests
+and decoded fixture responses. Notification checks verified distinct silent
+requests without asking for permission or posting a notification.
 
 ### Live interfaces
 
 The French accessibility traversal passed the main window, 104 menu items,
-14 dialogs and all 18 Settings pages. The runner uses a disposable copy
+20 additional views and all 18 Settings pages. The runner uses a disposable copy
 with a unique preferences domain, temporary home and synthetic repository.
 It scrolls the sidebar and verifies the title of each selected page.
+This includes a rendered transcript with a code block and retry controls,
+the background task list, a worktree manager, an MCP resource, diagnostics
+and the GitHub panel's missing-remote state. The fixture has no GitHub
+origin and does not publish a pull request.
 
 The desktop driver passed four groups in a disposable editor. It checked
 process identity, keyboard events, accessibility readback, private clipboard
@@ -59,7 +75,10 @@ outside these checks.
 
 ### Live local models
 
-Each case uses an installed Ollama model, randomized synthetic data and a
+The separate Apple on-device check produced a nonempty chat title with
+fallback disabled. This checks availability and output, not title quality.
+
+Each Ollama case uses an installed model, randomized synthetic data and a
 fresh process. The 14 cases include visual reading of a PNG and a scanned
 PDF, file retrieval, two edit tasks with undo, three streaming API formats,
 staged review, planning, a manual skill, a user question, steering and a goal.

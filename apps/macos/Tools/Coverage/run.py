@@ -36,9 +36,11 @@ def record(lines, directory, suite, executable, command, env):
 def main(directory, ui):
     root = Path(__file__).resolve().parents[2]
     products = directory / "Build/Products/Debug"
-    report = directory / ("lines-live.tsv" if ui else "lines.tsv")
-    if report.exists():
-        report.unlink()
+    headless = directory / "lines.tsv"
+    live = directory / "lines-live.tsv"
+    headless.unlink(missing_ok=True)
+    if ui:
+        live.unlink(missing_ok=True)
     tests = products / "TalosTests.xctest"
     library = products / "Talos.app/Contents/MacOS/Talos.debug.dylib"
     host = products / "TalosNativeHost"
@@ -49,11 +51,16 @@ def main(directory, ui):
     record(lines, directory, "XCTest", tests / "Contents/MacOS/TalosTests", [xctest, tests], env)
     record(lines, directory, "agent", library, [sys.executable, "-B", root / "Tools/AgentSmoke/run.py"], env)
     record(lines, directory, "browser", host, ["node", "--test", *sorted((root / "Tools/BrowserBridge").glob("*.mjs"))], env)
+    write_report(root, headless, lines)
     if ui:
         driver = directory / "localization-eval"
         subprocess.run(["swiftc", root / "Tools/LocalizationEval/main.swift", "-o", driver], check=True)
         record(lines, directory, "desktop", library, [sys.executable, "-B", root / "Tools/DesktopSmoke/run.py", "--live"], env)
         record(lines, directory, "localization", library, [driver, products / "Talos.app"], env)
+        write_report(root, live, lines)
+
+
+def write_report(root, report, lines):
     total = sum(map(len, lines.values()))
     covered = sum(sum(file.values()) for file in lines.values())
     rows = ["source\thit\tmapped\tmissed_lines"]

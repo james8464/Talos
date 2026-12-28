@@ -31,6 +31,12 @@ struct OpenCodeModel: Identifiable, Equatable, Sendable {
 
 enum OpenCodeCatalog {
     static func fetch(token: String) async throws -> [OpenCodeModel] {
+        let request = try makeRequest(token: token)
+        let (data, response) = try await ProviderTransport.session.data(for: request)
+        return try decode(data, response: response)
+    }
+
+    static func makeRequest(token: String) throws -> URLRequest {
         guard let url = URL(string: "https://opencode.ai/inference/go/v1/models") else {
             throw OpenCodeAuthError.message("The OpenCode model URL is invalid.")
         }
@@ -41,19 +47,24 @@ enum OpenCodeCatalog {
         request.setValue("opencode/2.4.0", forHTTPHeaderField: "User-Agent")
         request.setValue("https://opencode.ai", forHTTPHeaderField: "Origin")
         request.setValue("https://opencode.ai/", forHTTPHeaderField: "Referer")
-        let (data, response) = try await ProviderTransport.session.data(for: request)
+        return request
+    }
+
+    static func decode(_ data: Data, response: URLResponse) throws -> [OpenCodeModel] {
         if (response as? HTTPURLResponse)?.statusCode == 401 {
             throw OpenCodeAuthError.rejectedKey
         }
         guard let http = response as? HTTPURLResponse, http.statusCode == 200 else {
             throw OpenCodeAuthError.message("OpenCode Go model discovery failed.")
         }
-        guard let root = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+        guard let root = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
               let rows = root["data"] as? [[String: Any]] else {
             throw OpenCodeAuthError.message("OpenCode Go returned an unreadable model list.")
         }
         return rows.compactMap { row in
-            guard let id = row["id"] as? String, row["type"] as? String == "chat" else { return nil }
+            guard let id = row["id"] as? String,
+                  !id.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                  row["type"] as? String == "chat" else { return nil }
             let name = row["name"] as? String ?? id
             let recommended = row["recommended_api"] as? String
             let modalities = row["modalities"] as? [String: Any]

@@ -249,6 +249,12 @@ struct ContentView: View {
             MessageEditSheet(target: target)
                 .environmentObject(model)
         }
+        #if DEBUG
+        .sheet(item: $model.debugResource) { resource in
+            MCPResourceView(resource: resource)
+                .environmentObject(model)
+        }
+        #endif
         .sheet(item: $model.activeMCPApp) { app in
             MCPAppView(app: app)
                 .environmentObject(model)
