@@ -313,17 +313,28 @@ final class RemoteServer: ObservableObject {
           if (!r.ok) throw new Error(r.status === 401 ? 'Invalid token. Scan the current QR code.' : 'Request failed (' + r.status + ')');
           return r.json();
         }
+        let refreshGeneration = 0;
+        let appliedGeneration = 0;
+        // A newer request may still be pending on a slow connection.
+        function showStatus(generation, text) {
+          if (generation < appliedGeneration) return;
+          appliedGeneration = generation;
+          statusBox.textContent = text;
+        }
         async function refresh() {
+          const generation = ++refreshGeneration;
           try {
             const d = await api('status');
-            statusBox.textContent = [d.project || 'Project', d.model || '',
+            showStatus(generation, [d.project || 'Project', d.model || '',
               'State: ' + (d.streaming ? 'Working' : 'Idle'),
-              'Queue: ' + (d.queue || 0), d.context || ''].join('\\n');
-          } catch (e) { statusBox.textContent = e.message; }
+              'Queue: ' + (d.queue || 0), d.context || ''].join('\\n'));
+          } catch (e) {
+            showStatus(generation, e.message);
+          }
         }
         async function action(name, body) {
           try { await api(name, body); refresh(); return true; }
-          catch (e) { statusBox.textContent = e.message; return false; }
+          catch (e) { showStatus(++refreshGeneration, e.message); return false; }
         }
         async function send() {
           const input = document.getElementById('text');

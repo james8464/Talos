@@ -1,17 +1,22 @@
 import Foundation
-import AppKit
 
 enum NativeMessage {
+    // Leave room for the path and status in Chrome's 1 MiB host reply.
+    static let maxContextBytes = 1_000_000
+
     static func read() -> [String: Any]? {
         guard let header = readExactly(4) else { return nil }
-        let length = header.withUnsafeBytes { $0.load(as: UInt32.self) }.littleEndian
+        let length = header.withUnsafeBytes { $0.loadUnaligned(as: UInt32.self) }.littleEndian
         guard length > 0, length <= 5_000_000 else { return nil }
         guard let body = readExactly(Int(length)) else { return nil }
         return (try? JSONSerialization.jsonObject(with: body) as? [String: Any]) ?? nil
     }
 
     static func write(_ object: [String: Any]) {
-        guard let data = try? JSONSerialization.data(withJSONObject: object) else { return }
+        guard var data = try? JSONSerialization.data(withJSONObject: object) else { return }
+        if data.count > 1024 * 1024 {
+            data = Data(#"{"ok":false,"error":"Native reply too large."}"#.utf8)
+        }
         var length = UInt32(data.count).littleEndian
         let header = withUnsafeBytes(of: &length) { Data($0) }
         FileHandle.standardOutput.write(header)
@@ -80,8 +85,12 @@ struct TalosNativeHost {
     }
 
     static func savePage(_ params: [String: Any], config: BridgeConfig) -> [String: Any] {
+        guard let url = params["url"] as? String,
+              !url.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            return ["ok": false, "error": "Missing page URL."]
+        }
         var context: [String: Any] = [
-            "url": params["url"] as? String ?? "",
+            "url": url,
             "title": params["title"] as? String ?? "",
             "text": String((params["text"] as? String ?? "").prefix(40_000)),
             "selection": String((params["selection"] as? String ?? "").prefix(8_000)),
@@ -91,7 +100,10 @@ struct TalosNativeHost {
         try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         let file = folder.appendingPathComponent("page-context.json")
         guard let data = try? JSONSerialization.data(withJSONObject: context, options: [.prettyPrinted, .sortedKeys]),
-              (try? data.write(to: file, options: .atomic)) != nil else {
+              data.count <= NativeMessage.maxContextBytes else {
+            return ["ok": false, "error": "Page context too large."]
+        }
+        guard (try? data.write(to: file, options: .atomic)) != nil else {
             return ["ok": false, "error": "Could not save page context."]
         }
         context["ok"] = true
@@ -101,9 +113,14 @@ struct TalosNativeHost {
 
     static func loadPage(config: BridgeConfig) -> [String: Any] {
         let file = config.appSupport.appendingPathComponent("browser/page-context.json")
-        guard let data = try? Data(contentsOf: file),
-              var object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+        guard let handle = try? FileHandle(forReadingFrom: file) else {
             return ["ok": false, "error": "No page context has been saved yet."]
+        }
+        defer { try? handle.close() }
+        guard let data = try? handle.read(upToCount: NativeMessage.maxContextBytes + 1),
+              data.count <= NativeMessage.maxContextBytes,
+              var object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return ["ok": false, "error": "Saved page context is invalid or too large."]
         }
         object["ok"] = true
         return object
@@ -113,8 +130,15 @@ struct TalosNativeHost {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/usr/bin/open")
         process.arguments = ["-b", "app.talos.macos"]
+        // Only length-prefixed replies belong on the native messaging pipe.
+        process.standardInput = FileHandle.nullDevice
+        process.standardOutput = FileHandle.nullDevice
         do {
             try process.run()
+            process.waitUntilExit()
+            guard process.terminationStatus == 0 else {
+                return ["ok": false, "error": "macOS could not open Talos."]
+            }
             return ["ok": true, "opened": true]
         } catch {
             return ["ok": false, "error": error.localizedDescription]

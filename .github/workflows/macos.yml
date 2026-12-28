@@ -24,6 +24,7 @@ jobs:
         run: |
           node --test tools/comparison.test.mjs
           node --check apps/macos/Extension/talos-browser/background.js
+          node --check apps/macos/Extension/talos-browser/bridge.js
           node --check apps/macos/Extension/talos-browser/popup.js
           bash -n apps/macos/scripts/install-native-host.sh
       - name: Build and test Talos

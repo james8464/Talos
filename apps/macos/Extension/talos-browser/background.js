@@ -1,16 +1,4 @@
-const HOST = "app.talos.native";
-
-function sendNative(payload) {
-  return new Promise((resolve, reject) => {
-    chrome.runtime.sendNativeMessage(HOST, payload, (response) => {
-      if (chrome.runtime.lastError) {
-        reject(new Error(chrome.runtime.lastError.message));
-        return;
-      }
-      resolve(response);
-    });
-  });
-}
+importScripts("bridge.js");
 
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (message && message.type === "native") {
@@ -34,16 +22,7 @@ chrome.contextMenus.onClicked.addListener(async (info, tab) => {
     return;
   }
   try {
-    const [{ result }] = await chrome.scripting.executeScript({
-      target: { tabId: tab.id },
-      func: () => ({
-        url: location.href,
-        title: document.title,
-        text: document.body ? document.body.innerText.slice(0, 30000) : "",
-        selection: String(window.getSelection() || "")
-      })
-    });
-    await sendNative({ action: "page", params: result });
+    await saveTab(tab, info.selectionText);
   } catch (error) {
     console.error("Talos context save failed", error);
   }
