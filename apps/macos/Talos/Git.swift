@@ -4,29 +4,164 @@ struct GitChangedFile: Identifiable, Hashable, Sendable {
     let path: String
     let status: String
     let staged: Bool
+    var sourcePath: String?
 
     var id: String { "\(status)|\(staged)|\(path)" }
+    var conflicted: Bool { ["DD", "AU", "UD", "UA", "DU", "AA", "UU"].contains(status) }
+    var unstaged: Bool { !staged || status.count == 2 }
+}
 
-    var label: String {
-        switch status {
-        case "??": return "Untracked"
-        case "M": return "Modified"
-        case "A": return "Added"
-        case "D": return "Deleted"
-        case "R": return "Renamed"
-        default: return status
+/// A partially staged file has one row for each of its two comparisons.
+struct GitReviewFile: Identifiable, Hashable, Sendable {
+    let file: GitChangedFile
+    let staged: Bool
+
+    var id: String { "\(staged)|\(path)" }
+    var path: String { file.path }
+    var code: String {
+        guard file.status.count == 2, !file.conflicted, file.status != "??" else { return file.status }
+        return String(staged ? file.status.prefix(1) : file.status.suffix(1))
+    }
+    var paths: [String] {
+        // Restoring a staged rename to the index takes both sides. A copy
+        // leaves the source intact, including any separately staged edits.
+        if code == "R", let source = file.sourcePath { return [source, path] }
+        return [path]
+    }
+}
+
+struct GitReviewLine: Identifiable, Sendable {
+    let id: Int
+    let text: String
+    let oldNumber: Int?
+    let newNumber: Int?
+
+    // Hunk positions refer to different files on either side. In particular,
+    // a deletion must reference the original line, never its replacement.
+    static func parse(_ diff: String) -> [Self] {
+        var old = 0, new = 0
+        func start(_ field: Substring, sign: Character) -> Int? {
+            guard field.first == sign else { return nil }
+            return Int32(field.dropFirst().prefix { $0 != "," }).map(Int.init)
         }
+        let lines = diff.replacingOccurrences(of: "\r\n", with: "\n").components(separatedBy: "\n")
+        return lines.enumerated().map { id, text in
+            var left: Int?, right: Int?
+            if text.hasPrefix("@@ ") {
+                let words = text.split(separator: " ", maxSplits: 3)
+                if words.count == 4, let a = start(words[1], sign: "-"), let b = start(words[2], sign: "+") {
+                    old = a
+                    new = b
+                } else {
+                    old = 0
+                    new = 0
+                }
+            } else if text.hasPrefix("diff ") {
+                old = 0
+                new = 0
+            } else {
+                if old > 0, text.first == "-" || text.first == " " { left = old; old += 1 }
+                if new > 0, text.first == "+" || text.first == " " { right = new; new += 1 }
+            }
+            return Self(id: id, text: text, oldNumber: left, newNumber: right)
+        }
+    }
+
+    func reference(for selection: GitReviewFile) -> String? {
+        guard let number = newNumber ?? oldNumber else { return nil }
+        let original = newNumber == nil
+        let path = original ? selection.paths[0] : selection.path
+        let version = selection.staged ? (original ? "HEAD" : "index") : (original ? "index" : "working tree")
+        return "\(String(reflecting: path)):\(number) (\(version))"
+    }
+}
+
+/// Only GitService can create a review. Controls send a header's line ID,
+/// never arbitrary patch text or file names supplied by a model.
+struct GitFileReview: Sendable {
+    fileprivate let root: URL
+    fileprivate let selection: GitReviewFile
+    fileprivate let text: String
+    let lines: [GitReviewLine]
+    let hunkHeaders: Set<Int>
+
+    fileprivate init(root: URL, selection: GitReviewFile, text: String) {
+        self.root = root
+        self.selection = selection
+        self.text = text
+        lines = text.isEmpty ? [] : GitReviewLine.parse(text)
+
+        // Require a complete, single-file, regular text modification. Keep
+        // rename, mode, binary, conflicted and truncated changes file-only.
+        guard selection.code == "M", selection.file.sourcePath == nil,
+              text.hasSuffix("\n"), !text.contains("\u{fffd}"), !text.contains("\0"),
+              lines.count > 5, lines[0].text.hasPrefix("diff --git "),
+              lines[1].text.hasPrefix("index "),
+              lines[1].text.hasSuffix(" 100644") || lines[1].text.hasSuffix(" 100755"),
+              lines[2].text.hasPrefix("--- "), lines[3].text.hasPrefix("+++ "),
+              lines[4].text.hasPrefix("@@ "),
+              lines.dropFirst(4).dropLast().allSatisfy({ line in
+                  line.text.hasPrefix("@@ ") || line.text.first.map { " +-\\".contains($0) } == true
+              }) else {
+            hunkHeaders = []
+            return
+        }
+        hunkHeaders = Set(lines.compactMap { $0.text.hasPrefix("@@ ") ? $0.id : nil })
+    }
+
+    fileprivate func patch(at header: Int) -> Data? {
+        guard hunkHeaders.contains(header) else { return nil }
+        // Use the original bytes, including CRLFs and missing-newline markers.
+        var raw = text.components(separatedBy: "\n")
+        let end = hunkHeaders.filter { $0 > header }.min() ?? raw.count - 1
+        let fields = raw[header].split(separator: " ", maxSplits: 3)
+        guard fields.count == 4, fields[1].first == "-", fields[2].first == "+" else { return nil }
+        let old = fields[1].dropFirst().prefix(while: \.isNumber)
+        let new = fields[2].dropFirst().prefix(while: \.isNumber)
+        guard !old.isEmpty, !new.isEmpty else { return nil }
+        // Earlier hunks may insert or delete lines. Rebase the destination
+        // offset so repeated context applies at the selected source location.
+        if old != "0", new != "0" {
+            let target = selection.staged ? old : new
+            raw[header].replaceSubrange(target.startIndex..<target.endIndex, with: selection.staged ? new : old)
+        }
+        let patch = (raw.prefix(4) + raw[header..<end]).joined(separator: "\n") + "\n"
+        return Data(patch.utf8)
+    }
+}
+
+struct GitDraftComment: Identifiable {
+    let id = UUID()
+    let sessionID: UUID
+    let root: URL
+    let reference: String
+
+    func appending(_ comment: String, to draft: String) -> String {
+        draft + (draft.isEmpty ? "" : "\n\n") + reference + "\n" + comment.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 }
 
 struct GitStatus: Equatable, Sendable {
     var branch: String?
     var files: [GitChangedFile] = []
+    var projectPrefix = ""
     var ahead = 0
     var behind = 0
     var isRepository = false
 
     var hasChanges: Bool { !files.isEmpty }
+    var hasConflicts: Bool { files.contains(where: \.conflicted) }
+
+    func repositoryPath(for selection: GitReviewFile?) -> String? {
+        (selection?.path ?? files.first?.path).map { projectPrefix + $0 }
+    }
+
+    func reviewFiles(staged: Bool) -> [GitReviewFile] {
+        files.compactMap { file in
+            guard staged ? (file.staged && !file.conflicted) : file.unstaged else { return nil }
+            return GitReviewFile(file: file, staged: staged)
+        }
+    }
 }
 
 struct GitWorktree: Sendable {
@@ -298,17 +433,28 @@ enum GitService {
         return .success(notes.joined(separator: "\n"))
     }
 
+    private static func projectPrefix(in root: URL) async -> String? {
+        if FileManager.default.fileExists(atPath: root.appendingPathComponent(".git").path) { return "" }
+        let prefix = await run(["rev-parse", "--show-prefix"], in: root, machineReadable: true)
+        guard prefix.code == 0, prefix.text.hasSuffix("\n") else { return nil }
+        return String(prefix.text.dropLast())
+    }
+
     static func status(in root: URL) async -> GitStatus {
-        // Background status polling must never take the index lock from a
-        // simultaneous git add, checkout or commit.
-        let result = await run(["--no-optional-locks", "status", "--porcelain=v1", "-b", "-z"], in: root)
+        // Porcelain paths are repository-relative even when the workspace
+        // is a subdirectory. List individual untracked files, never folders.
+        guard let prefix = await projectPrefix(in: root) else { return GitStatus() }
+        let result = await run(["--no-optional-locks", "status", "--porcelain=v1", "-b", "-z",
+                                "--untracked-files=all", "--", "."], in: root, machineReadable: true)
         guard result.code == 0 else { return GitStatus() }
-        var status = GitStatus(isRepository: true)
+        var status = GitStatus(projectPrefix: prefix, isRepository: true)
+        func relative(_ path: Substring) -> String? {
+            guard path.hasPrefix(prefix), path.count > prefix.count else { return nil }
+            return String(path.dropFirst(prefix.count))
+        }
         // NUL-delimited paths preserve spaces, newlines and non-ASCII names.
-        // In this format a rename or copy gets a separate source-path field.
-        var skipSourcePath = false
-        for (index, line) in result.text.split(separator: "\0").enumerated() {
-            if skipSourcePath { skipSourcePath = false; continue }
+        var fields = result.text.split(separator: "\0").enumerated().makeIterator()
+        while let (index, line) = fields.next() {
             if index == 0, line.hasPrefix("## ") {
                 let branchInfo = String(line.dropFirst(3))
                 if let range = branchInfo.range(of: "...") {
@@ -325,10 +471,11 @@ enum GitService {
             }
             guard line.count >= 3 else { continue }
             let code = String(line.prefix(2))
-            skipSourcePath = code.contains("R") || code.contains("C")
-            let path = String(line.dropFirst(3))
+            let source = code.contains("R") || code.contains("C") ? fields.next().flatMap { relative($0.element) } : nil
+            guard let path = relative(line.dropFirst(3)) else { continue }
             let staged = code.first != " " && code.first != "?"
-            status.files.append(GitChangedFile(path: path, status: code.trimmingCharacters(in: .whitespaces), staged: staged))
+            status.files.append(GitChangedFile(path: path, status: code.trimmingCharacters(in: .whitespaces),
+                                               staged: staged, sourcePath: source))
         }
         return status
     }
@@ -348,15 +495,124 @@ enum GitService {
         return combined
     }
 
+    static func reviewFileDiff(in root: URL, selection: GitReviewFile) async throws -> String {
+        let untracked = selection.file.status == "??"
+        let options = ["--literal-pathspecs", "-c", "diff.suppressBlankEmpty=false", "diff",
+                       "--no-color", "--no-ext-diff", "--no-textconv", "--src-prefix=a/", "--dst-prefix=b/",
+                       "--unified=3", "--inter-hunk-context=0", "--full-index"]
+        let args: [String]
+        if untracked {
+            let file = root.appendingPathComponent(selection.path)
+            guard WorkspacePath.contains(file, in: root),
+                  (try? file.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true else {
+                throw GitError.message(String(localized: "Only regular files can be previewed."))
+            }
+            args = options + ["--no-index", "--", "/dev/null", selection.path]
+        } else {
+            args = options + (selection.staged ? ["--cached"] : []) + ["--relative", "--"] + selection.paths
+        }
+        let result = await ToolRunner.runProcessDirect("/usr/bin/git", args, directory: root, timeout: 30)
+        // --no-index returns 1 to indicate the files differ.
+        guard !result.timedOut, result.code == 0 || (untracked && result.code == 1) else {
+            throw GitError.message(String(localized: "Git could not read this diff. Refresh and try again."))
+        }
+        return result.text
+    }
+
+    static func fileReview(in root: URL, selection: GitReviewFile) async throws -> GitFileReview {
+        let text = try await reviewFileDiff(in: root, selection: selection)
+        return GitFileReview(root: root, selection: selection, text: text)
+    }
+
+    static func toggleHunk(in root: URL, review: GitFileReview, header: Int) async -> Result<Void, Error> {
+        let stale = GitError.message(String(localized: "This change is no longer available. Refresh and try again."))
+        guard review.root == root, review.hunkHeaders.contains(header) else { return .failure(stale) }
+        let selection = review.selection
+        let current = await status(in: root)
+        guard current.reviewFiles(staged: selection.staged).contains(selection) else { return .failure(stale) }
+
+        do {
+            let fresh = try await fileReview(in: root, selection: selection)
+            guard fresh.text.utf8.elementsEqual(review.text.utf8), let patch = fresh.patch(at: header) else {
+                return .failure(stale)
+            }
+            // An unlinked, private file supplies the same byte stream to
+            // both processes, without leaving a patch on disk or in argv.
+            let path = FileManager.default.temporaryDirectory.appendingPathComponent("talos-hunk-XXXXXX").path
+            var name = Array(path.utf8CString)
+            let fd = mkstemp(&name)
+            guard fd >= 0 else { return .failure(stale) }
+            let input = FileHandle(fileDescriptor: fd)
+            defer { try? input.close() }
+            guard unlink(name) == 0 else { return .failure(stale) }
+            try input.write(contentsOf: patch)
+            try input.seek(toOffset: 0)
+
+            var command = ["-c", "apply.ignoreWhitespace=false", "apply", "--cached", "--whitespace=nowarn", "-p1"]
+            if selection.staged { command.append("--reverse") }
+            if !current.projectPrefix.isEmpty { command.append("--directory=" + current.projectPrefix) }
+            let check = await run(command + ["--check", "--numstat", "-z", "-"],
+                                  in: root, machineReadable: true, input: input)
+            let stat = check.text.split(separator: "\t", maxSplits: 2)
+            let expected = current.projectPrefix + selection.path + "\0"
+            guard check.code == 0, stat.count == 3, stat[2].utf8.elementsEqual(expected.utf8) else {
+                return .failure(stale)
+            }
+            try Task.checkCancellation()
+            try input.seek(toOffset: 0)
+            let applied = await run(command + ["-"], in: root, input: input)
+            guard applied.code == 0 else {
+                return .failure(GitError.message(applied.text.isEmpty ? String(localized: "Git could not update the index.") : applied.text))
+            }
+            return .success(())
+        } catch {
+            return .failure(error)
+        }
+    }
+
+    static func toggleStage(in root: URL, selection: GitReviewFile) async -> Result<Void, Error> {
+        // Recheck the path and status before acting. Even a literal pathspec
+        // names an entire subtree if a file has been replaced by a folder.
+        let current = await status(in: root)
+        guard !selection.file.conflicted, current.reviewFiles(staged: selection.staged).contains(selection),
+              selection.paths.allSatisfy({ path in
+                  !path.hasSuffix("/") && !current.files.contains { $0.path.hasPrefix(path + "/") }
+              }) else {
+            return .failure(GitError.message(String(localized: "This change is no longer available. Refresh and try again.")))
+        }
+        return await updateIndex(in: root, paths: selection.paths, stage: !selection.staged)
+    }
+
     static func stageAll(in root: URL) async -> Result<Void, Error> {
-        let result = await run(["add", "-A"], in: root)
+        await updateIndex(in: root, paths: ["."], stage: true)
+    }
+
+    static func unstageAll(in root: URL) async -> Result<Void, Error> {
+        await updateIndex(in: root, paths: ["."], stage: false)
+    }
+
+    private static func updateIndex(in root: URL, paths: [String], stage: Bool) async -> Result<Void, Error> {
+        let command = stage ? ["add", "-A"] : ["reset", "--quiet"]
+        let result = await run(["--literal-pathspecs"] + command + ["--"] + paths, in: root)
         if result.code == 0 { return .success(()) }
-        return .failure(GitError.message(result.text.isEmpty ? "git add failed." : result.text))
+        return .failure(GitError.message(result.text.isEmpty ? String(localized: "Git could not update the index.") : result.text))
     }
 
     static func commit(in root: URL, message: String) async -> Result<String, Error> {
         let trimmed = message.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return .failure(GitError.message("A commit message is required.")) }
+        // Git commits the entire index, including siblings hidden by a
+        // workspace filter. Never silently include those files.
+        guard let prefix = await projectPrefix(in: root) else {
+            return .failure(GitError.message(String(localized: "No repository")))
+        }
+        if !prefix.isEmpty {
+            let staged = await run(["diff", "--cached", "--no-relative", "--no-renames", "--name-only", "-z"],
+                                   in: root, machineReadable: true)
+            guard staged.code == 0, staged.text.split(separator: "\0").allSatisfy({ $0.hasPrefix(prefix) }) else {
+                return .failure(GitError.message(String(localized: "Open the repository root to review staged changes outside this folder.")))
+            }
+        }
         let result = await run(["commit", "-m", trimmed], in: root)
         if result.code == 0 { return .success(result.text) }
         return .failure(GitError.message(result.text.isEmpty ? "git commit failed." : result.text))
@@ -376,7 +632,8 @@ enum GitService {
         let text: String
     }
 
-    private static func run(_ arguments: [String], in root: URL) async -> ProcessResult {
+    private static func run(_ arguments: [String], in root: URL, machineReadable: Bool = false,
+                            input: FileHandle = .nullDevice) async -> ProcessResult {
         await Task.detached(priority: .userInitiated) {
             let process = Process()
             process.executableURL = URL(fileURLWithPath: "/usr/bin/git")
@@ -385,7 +642,8 @@ enum GitService {
             process.environment = ProcessInfo.processInfo.environment.merging(["PWD": root.path]) { _, new in new }
             let pipe = Pipe()
             process.standardOutput = pipe
-            process.standardError = pipe
+            process.standardError = machineReadable ? FileHandle.nullDevice : pipe
+            process.standardInput = input
             do {
                 try process.run()
             } catch {
@@ -393,6 +651,11 @@ enum GitService {
             }
             let data = pipe.fileHandleForReading.readDataToEndOfFile()
             process.waitUntilExit()
+            if machineReadable {
+                // Lossy decoding can turn a path into a different valid file name.
+                guard let text = String(data: data, encoding: .utf8) else { return ProcessResult(code: -1, text: "") }
+                return ProcessResult(code: process.terminationStatus, text: text)
+            }
             return ProcessResult(
                 code: process.terminationStatus,
                 text: String(decoding: data, as: UTF8.self)

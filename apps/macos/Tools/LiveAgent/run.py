@@ -22,7 +22,7 @@ with tempfile.TemporaryDirectory() as temp:
         "media": ["image", "pdf"],
         "suite": ["plain", "edit", "project"],
         "transports": ["chat-api", "responses-api", "messages-api"],
-        "workflows": ["review", "plan", "skill", "ask", "steer", "goal"],
+        "workflows": ["side", "review", "plan", "skill", "ask", "steer", "goal"],
     }
     target = sys.argv[1] if len(sys.argv) > 1 else "read"
     cases = [case for group in groups.values() for case in group] if target == "all" else groups.get(target, [target])

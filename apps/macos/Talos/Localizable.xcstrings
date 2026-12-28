@@ -1,6 +1,1036 @@
 {
   "sourceLanguage" : "en",
   "strings" : {
+    "Goal" : {
+      "localizations" : {
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Objectif"
+          }
+        }
+      }
+    },
+    "Pause goal" : {
+      "localizations" : {
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Mettre l’objectif en pause"
+          }
+        }
+      }
+    },
+    "Edit goal…" : {
+      "localizations" : {
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Modifier l’objectif…"
+          }
+        }
+      }
+    },
+    "Edit goal" : {
+      "localizations" : {
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Modifier l’objectif"
+          }
+        }
+      }
+    },
+    "Clear goal" : {
+      "localizations" : {
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Effacer l’objectif"
+          }
+        }
+      }
+    },
+    "This starts a new goal in the same chat. Previous messages and file changes are kept." : {
+      "localizations" : {
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Un nouvel objectif démarre dans cette discussion. Les messages précédents et les modifications de fichiers sont conservés."
+          }
+        }
+      }
+    },
+    "Start revised goal" : {
+      "localizations" : {
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Démarrer l’objectif modifié"
+          }
+        }
+      }
+    },
+    "Go to Chat" : {
+      "localizations" : {
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Accéder à une discussion"
+          }
+        }
+      }
+    },
+    "Next Chat in Sidebar" : {
+      "localizations" : {
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Discussion suivante dans la barre latérale"
+          }
+        }
+      }
+    },
+    "Previous Chat in Sidebar" : {
+      "localizations" : {
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Discussion précédente dans la barre latérale"
+          }
+        }
+      }
+    },
+    "Sidebar Chats" : {
+      "localizations" : {
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Discussions de la barre latérale"
+          }
+        }
+      }
+    },
+    "Recent Chats" : {
+      "localizations" : {
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Discussions récentes"
+          }
+        }
+      }
+    },
+    "Increase Transcript Text Size" : {
+      "localizations" : {
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Agrandir le texte de la discussion"
+          }
+        }
+      }
+    },
+    "Decrease Transcript Text Size" : {
+      "localizations" : {
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Réduire le texte de la discussion"
+          }
+        }
+      }
+    },
+    "Reset Transcript Text Size" : {
+      "localizations" : {
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Réinitialiser la taille du texte de la discussion"
+          }
+        }
+      }
+    },
+    "Copy Working Directory" : {
+      "localizations" : {
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Copier le chemin du dossier de travail"
+          }
+        }
+      }
+    },
+    "Next / previous chat in project" : {
+      "localizations" : {
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Discussion suivante ou précédente du projet"
+          }
+        }
+      }
+    },
+    "Next / previous chat in sidebar" : {
+      "localizations" : {
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Discussion suivante ou précédente de la barre latérale"
+          }
+        }
+      }
+    },
+    "Mark as read / unread" : {
+      "localizations" : {
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Marquer comme lue ou non lue"
+          }
+        }
+      }
+    },
+    "Pin / unpin chat" : {
+      "localizations" : {
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Épingler ou désépingler la discussion"
+          }
+        }
+      }
+    },
+    "Recall last prompt when empty" : {
+      "localizations" : {
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Champ vide, rappeler le dernier message"
+          }
+        }
+      }
+    },
+    "Previous / next prompt" : {
+      "localizations" : {
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Message précédent ou suivant"
+          }
+        }
+      }
+    },
+    "Open folder" : {
+      "localizations" : {
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Ouvrir un dossier"
+          }
+        }
+      }
+    },
+    "Search project files" : {
+      "localizations" : {
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Rechercher dans les fichiers du projet"
+          }
+        }
+      }
+    },
+    "Show / hide sidebar" : {
+      "localizations" : {
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Afficher ou masquer la barre latérale"
+          }
+        }
+      }
+    },
+    "Transcript text size" : {
+      "localizations" : {
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Taille du texte de la discussion"
+          }
+        }
+      }
+    },
+    "Find files by name or path" : {
+      "localizations" : {
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Rechercher par nom ou chemin"
+          }
+        }
+      }
+    },
+    "No matching files" : {
+      "localizations" : {
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Aucun fichier correspondant"
+          }
+        }
+      }
+    },
+    "Only part of this project could be searched." : {
+      "localizations" : {
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "La recherche n’a couvert qu’une partie du projet."
+          }
+        }
+      }
+    },
+    "Showing the first 100 matches. Refine your search." : {
+      "localizations" : {
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Seuls les 100 premiers résultats sont affichés. Affinez votre recherche."
+          }
+        }
+      }
+    },
+    "Add Path to Chat" : {
+      "localizations" : {
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Ajouter le chemin à la conversation"
+          }
+        }
+      }
+    },
+    "Add the relative path to the current draft without attaching the file." : {
+      "localizations" : {
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Ajouter le chemin relatif au brouillon actuel sans joindre le fichier."
+          }
+        }
+      }
+    },
+    "File unavailable. Refresh the file list." : {
+      "localizations" : {
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Fichier indisponible. Actualisez la liste des fichiers."
+          }
+        }
+      }
+    },
+    "Return to preview" : {
+      "localizations" : {
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Retour pour afficher l’aperçu"
+          }
+        }
+      }
+    },
+    "Shell exited. Reopen the terminal to start a new session." : {
+      "localizations" : {
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Le shell s’est arrêté. Rouvrez le terminal pour lancer une nouvelle session."
+          }
+        }
+      }
+    },
+    "Project terminal" : {
+      "localizations" : {
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Terminal du projet"
+          }
+        }
+      }
+    },
+    "Clear output" : {
+      "localizations" : {
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Effacer la sortie"
+          }
+        }
+      }
+    },
+    "Close terminal" : {
+      "localizations" : {
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Fermer le terminal"
+          }
+        }
+      }
+    },
+    "Run" : {
+      "localizations" : {
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Exécuter"
+          }
+        }
+      }
+    },
+    "Run a shell command…" : {
+      "localizations" : {
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Exécuter une commande shell…"
+          }
+        }
+      }
+    },
+    "Interrupt" : {
+      "localizations" : {
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Interrompre"
+          }
+        }
+      }
+    },
+    "Commands run directly in this folder. The model can’t see this terminal. Closing it ends the shell." : {
+      "localizations" : {
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Les commandes sont exécutées dans ce dossier. Le modèle ne voit pas ce terminal. Le fermer met fin au shell."
+          }
+        }
+      }
+    },
+    "The terminal needs an available project in Agent mode with shell commands enabled." : {
+      "localizations" : {
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Le terminal nécessite un projet disponible en mode Agent avec les commandes shell activées."
+          }
+        }
+      }
+    },
+    "Use /terminal alone, then type the command in the terminal." : {
+      "localizations" : {
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Utilisez /terminal seul, puis saisissez la commande dans le terminal."
+          }
+        }
+      }
+    },
+    "Open or close the project terminal" : {
+      "localizations" : {
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Ouvrir ou fermer le terminal du projet"
+          }
+        }
+      }
+    },
+    "Search Project Files…" : {
+      "localizations" : {
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Rechercher des fichiers dans le projet…"
+          }
+        }
+      }
+    },
+    "Reasoning…" : {
+      "localizations" : {
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Raisonnement…"
+          }
+        }
+      }
+    },
+    "Stage Hunk" : {
+      "localizations" : {
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Indexer le bloc"
+          }
+        }
+      }
+    },
+    "Unstage Hunk" : {
+      "localizations" : {
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Désindexer le bloc"
+          }
+        }
+      }
+    },
+    "Hunk staged." : {
+      "localizations" : {
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Bloc indexé."
+          }
+        }
+      }
+    },
+    "Hunk unstaged." : {
+      "localizations" : {
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Bloc désindexé."
+          }
+        }
+      }
+    },
+    "Side Chat…" : {
+      "localizations" : {
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Discussion parallèle…"
+          }
+        }
+      }
+    },
+    "Small model" : {
+      "localizations" : {
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Petit modèle"
+          }
+        }
+      }
+    },
+    "The model’s performance is separate from Talos. Smaller models may miss steps, make mistakes or skip tools." : {
+      "localizations" : {
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Les performances du modèle sont indépendantes de Talos. Les petits modèles peuvent oublier des étapes, faire des erreurs ou omettre des outils."
+          }
+        }
+      }
+    },
+    "Side chat" : {
+      "localizations" : {
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Discussion parallèle"
+          }
+        }
+      }
+    },
+    "Close side chat" : {
+      "localizations" : {
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Fermer la discussion parallèle"
+          }
+        }
+      }
+    },
+    "Text only. Closing or switching chats discards this conversation. Your main task can keep running." : {
+      "localizations" : {
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Texte uniquement. Fermer ou changer de discussion efface cette conversation. La tâche principale peut continuer."
+          }
+        }
+      }
+    },
+    "Include recent messages from the main chat" : {
+      "localizations" : {
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Inclure les messages récents de la discussion principale"
+          }
+        }
+      }
+    },
+    "Ask a side question…" : {
+      "localizations" : {
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Poser une question en parallèle…"
+          }
+        }
+      }
+    },
+    "Send" : {
+      "localizations" : {
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Envoyer"
+          }
+        }
+      }
+    },
+    "Remove attachments before starting a text-only side chat." : {
+      "localizations" : {
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Retirez les pièces jointes avant de démarrer une discussion parallèle en texte seul."
+          }
+        }
+      }
+    },
+    "This model has no reasoning controls." : {
+      "localizations" : {
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Ce modèle ne permet pas de régler le raisonnement."
+          }
+        }
+      }
+    },
+    "That reasoning level is unavailable. Use /reasoning to see the options." : {
+      "localizations" : {
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Ce niveau de raisonnement est indisponible. Utilisez /reasoning pour afficher les options."
+          }
+        }
+      }
+    },
+    "The model returned an empty response." : {
+      "localizations" : {
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Le modèle a renvoyé une réponse vide."
+          }
+        }
+      }
+    },
+    "Ask a temporary side question" : {
+      "localizations" : {
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Poser une question dans une discussion temporaire"
+          }
+        }
+      }
+    },
+    "Pin or unpin this chat" : {
+      "localizations" : {
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Épingler ou désépingler cette discussion"
+          }
+        }
+      }
+    },
+    "Open a project folder" : {
+      "localizations" : {
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Ouvrir un dossier de projet"
+          }
+        }
+      }
+    },
+    "Edit persistent memories and goals" : {
+      "localizations" : {
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Modifier les souvenirs et les objectifs persistants"
+          }
+        }
+      }
+    },
+    "List or set reasoning levels" : {
+      "localizations" : {
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Afficher ou définir les niveaux de raisonnement"
+          }
+        }
+      }
+    },
+    "Find in Chat…" : {
+      "localizations" : {
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Rechercher dans la conversation…"
+          }
+        }
+      }
+    },
+    "Find in chat" : {
+      "localizations" : {
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Rechercher dans la conversation"
+          }
+        }
+      }
+    },
+    "Find Previous" : {
+      "localizations" : {
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Occurrence précédente"
+          }
+        }
+      }
+    },
+    "Find Next" : {
+      "localizations" : {
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Occurrence suivante"
+          }
+        }
+      }
+    },
+    "Close Find" : {
+      "localizations" : {
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Fermer la recherche"
+          }
+        }
+      }
+    },
+    "No matches" : {
+      "localizations" : {
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Aucun résultat"
+          }
+        }
+      }
+    },
+    "Only regular files can be previewed." : {
+      "localizations" : {
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "L’aperçu est réservé aux fichiers ordinaires."
+          }
+        }
+      }
+    },
+    "Git could not read this diff. Refresh and try again." : {
+      "localizations" : {
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Git n’a pas pu lire les différences. Actualisez et réessayez."
+          }
+        }
+      }
+    },
+    "This change is no longer available. Refresh and try again." : {
+      "localizations" : {
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Cette modification n’est plus disponible. Actualisez et réessayez."
+          }
+        }
+      }
+    },
+    "Git could not update the index." : {
+      "localizations" : {
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Git n’a pas pu mettre à jour l’index."
+          }
+        }
+      }
+    },
+    "Open the repository root to review staged changes outside this folder." : {
+      "localizations" : {
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Ouvrez la racine du dépôt pour examiner les modifications indexées hors de ce dossier."
+          }
+        }
+      }
+    },
+    "Unstaged" : {
+      "localizations" : {
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Non indexés"
+          }
+        }
+      }
+    },
+    "Staged" : {
+      "localizations" : {
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Indexés"
+          }
+        }
+      }
+    },
+    "Unstage All" : {
+      "localizations" : {
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Tout désindexer"
+          }
+        }
+      }
+    },
+    "Merge conflict" : {
+      "localizations" : {
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Conflit de fusion"
+          }
+        }
+      }
+    },
+    "Add review comment" : {
+      "localizations" : {
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Ajouter un commentaire de révision"
+          }
+        }
+      }
+    },
+    "Add to Draft" : {
+      "localizations" : {
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Ajouter au brouillon"
+          }
+        }
+      }
+    },
+    "Unstage File" : {
+      "localizations" : {
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Désindexer le fichier"
+          }
+        }
+      }
+    },
+    "Stage File" : {
+      "localizations" : {
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Indexer le fichier"
+          }
+        }
+      }
+    },
+    "Comment added to the chat draft." : {
+      "localizations" : {
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Commentaire ajouté au brouillon de la discussion."
+          }
+        }
+      }
+    },
+    "Staged all changes." : {
+      "localizations" : {
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Toutes les modifications ont été indexées."
+          }
+        }
+      }
+    },
+    "Unstaged all changes." : {
+      "localizations" : {
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Toutes les modifications ont été désindexées."
+          }
+        }
+      }
+    },
+    "File unstaged." : {
+      "localizations" : {
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Fichier désindexé."
+          }
+        }
+      }
+    },
+    "File staged." : {
+      "localizations" : {
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Fichier indexé."
+          }
+        }
+      }
+    },
+    "Committed." : {
+      "localizations" : {
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Commit créé."
+          }
+        }
+      }
+    },
+    "No text changes to display." : {
+      "localizations" : {
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Aucune modification de texte à afficher."
+          }
+        }
+      }
+    },
+    "Press ↑ when empty to recall the last prompt. Use ⌥⌘↑ and ⌥⌘↓ to browse prompts." : {
+      "localizations" : {
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Dans le champ vide, appuyez sur ↑ pour retrouver le dernier message. Utilisez ⌥⌘↑ et ⌥⌘↓ pour parcourir les messages précédents."
+          }
+        }
+      }
+    },
+    "Command Palette…" : {
+      "localizations" : {
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Palette de commandes…"
+          }
+        }
+      }
+    },
+    "Mark chat as unread" : {
+      "localizations" : {
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Marquer la discussion comme non lue"
+          }
+        }
+      }
+    },
+    "Mark chat as read" : {
+      "localizations" : {
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Marquer la discussion comme lue"
+          }
+        }
+      }
+    },
+    "Next chat needing attention" : {
+      "localizations" : {
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Discussion suivante à vérifier"
+          }
+        }
+      }
+    },
+    "Clear all unread indicators" : {
+      "localizations" : {
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Marquer toutes les discussions comme lues"
+          }
+        }
+      }
+    },
+    "Unread" : {
+      "localizations" : {
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Non lue"
+          }
+        }
+      }
+    },
+    "Needs attention" : {
+      "localizations" : {
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Votre intervention est requise"
+          }
+        }
+      }
+    },
     "Correction changed during a hook. Check the queue before continuing." : {
       "localizations" : {
         "fr" : {
@@ -311,12 +1341,12 @@
         }
       }
     },
-    "Dismiss local model warning" : {
+    "Dismiss model warning" : {
       "localizations" : {
         "fr" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Masquer l’avertissement sur le modèle local"
+            "value" : "Masquer l’avertissement sur le modèle"
           }
         }
       }

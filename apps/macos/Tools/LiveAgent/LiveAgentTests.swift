@@ -217,6 +217,23 @@ struct LiveAgent {
               let id = model.selectedID else {
             throw Failure("Unexpected provider, settings or workspace.")
         }
+        if mode == "side" {
+            let before = model.sessions
+            let small = model.isSmallModel(model.choice)
+            if let expected = ["gemma4:12b": false, "qwen3.5:4b-q4_K_M": true, "qwen3.5:2b-q4_K_M": true][name],
+               small != expected { throw Failure("Unexpected size hint for the selected model") }
+            guard model.submit("/side Reply with exactly these six digits and nothing else: \(value)"),
+                  let side = model.sideChat else { throw Failure("Could not open side chat") }
+            try await wait { !side.streaming }
+            guard side.error == nil, side.messages.last?.text.trimmingCharacters(in: .whitespacesAndNewlines) == value,
+                  side.messages.last?.role == .assistant, !model.hasActiveRuns else {
+                throw Failure("Side chat failed to repeat the random value")
+            }
+            model.closeSideChat()
+            guard model.sideChat == nil, model.sessions == before else { throw Failure("Main chat modified") }
+            print("PASS live Ollama \(name) side chat, exact random digits, isolated history, small model warning \(small)")
+            return
+        }
         if mode == "image" || mode == "pdf" {
             let file = workspace.appendingPathComponent(mode == "pdf" ? "digits.pdf" : "digits.png")
             try challenge(value, at: file)

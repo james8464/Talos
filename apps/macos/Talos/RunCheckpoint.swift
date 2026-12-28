@@ -55,6 +55,8 @@ struct RunCheckpoint: Codable, Equatable {
     var pauseReason: PauseReason?
     var goalProvider: String?
     var goalModel: String?
+    // Point to the original transcript entry without storing a second copy.
+    var goalRequestID: UUID?
     var goalRounds: Int?
     var goalLimit: Int?
     // Keep the original Codable key for goal checkpoints saved before ordinary runs were pinned.

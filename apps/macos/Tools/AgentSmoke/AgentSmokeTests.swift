@@ -106,6 +106,15 @@ struct AgentSmoke {
             return
         }
         try await wait("metadata") { model.localAgentNotice == .unadvertised }
+        guard model.isSmallModel(model.choice) else { throw Failure("Missing hint for an opaque local model name") }
+        let catalogEndpoint = model.settings.localURL
+        model.settings.localURL = catalogEndpoint + "/other"
+        guard !model.isSmallModel(model.choice) else { throw Failure("Stale size after endpoint change") }
+        model.settings.localURL = catalogEndpoint
+        try await checkChatAttention(model)
+        try await checkSideChat(model)
+        try await checkProjectTerminal(model)
+        try await checkGoalControls(model)
         model.presentDebugSurface("hooktrust")
         guard let trust = model.pendingHookTrust else { throw Failure("No trust request") }
         model.resolveHookTrust(.skip, for: UUID())
@@ -117,7 +126,15 @@ struct AgentSmoke {
         let other = ModelChoice(provider: .local, id: "fixture-specialist")
         model.choose(other)
         try await wait("ordinary thinking default") { model.reasoningSelection == "off" }
-        model.setReasoning("on")
+        guard !model.isSmallModel(other), model.submit("/reasoning"), model.showReasoningPicker else {
+            throw Failure("Stale size or missing reasoning picker")
+        }
+        model.showReasoningPicker = false
+        guard model.submit("/reasoning on"), model.reasoningSelection == "on",
+              !model.submit("/reasoning invalid"), model.reasoningSelection == "on" else {
+            throw Failure("Reasoning command accepted an unsupported option or lost the previous level")
+        }
+        model.error = nil
         model.choose(gemma)
         try await wait("independent thinking default") { model.reasoningSelection == "off" }
         model.setReasoning("off")

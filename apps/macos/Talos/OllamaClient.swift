@@ -6,6 +6,40 @@ struct OllamaModelInfo: Equatable, Sendable {
     let parameterSize: String?
 }
 
+/// A size hint, never a capability check. Prefer declared total parameters
+/// to a model tag. Download bytes depend on quantization and are unrelated.
+enum ModelSizeHint {
+    private static let count = try! NSRegularExpression(
+        pattern: #"(?i)^([0-9]+(?:\.[0-9]+)?)\s*([kmbt])$"#
+    )
+
+    static func isSmall(id: String, reported: String? = nil, catalog: String? = nil) -> Bool {
+        for value in [reported, catalog].compactMap({ $0 }) {
+            if let amount = billions(value.trimmingCharacters(in: .whitespacesAndNewlines)) {
+                return amount <= 8
+            }
+        }
+        // Require a standalone size in the model name. Avoid guessing from
+        // vendor names, versions, quantization, active experts or "mini".
+        let name = id.split(separator: "/").last ?? ""
+        let amounts = name.split(whereSeparator: { "-_:".contains($0) }).compactMap { billions(String($0)) }
+        return amounts.count == 1 && amounts[0] <= 8
+    }
+
+    private static func billions(_ value: String) -> Double? {
+        guard let match = count.firstMatch(in: value, range: NSRange(value.startIndex..., in: value)),
+              let digits = Range(match.range(at: 1), in: value),
+              let number = Double(value[digits]), number.isFinite, number > 0 else { return nil }
+        switch value.suffix(1).lowercased() {
+        case "k": return number / 1_000_000
+        case "m": return number / 1_000
+        case "b": return number
+        case "t": return number * 1_000
+        default: return nil
+        }
+    }
+}
+
 enum LocalAgentNotice: Equatable {
     case unknown, unadvertised, advertised
 

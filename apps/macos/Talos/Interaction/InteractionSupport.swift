@@ -29,6 +29,11 @@ struct TranscriptBlock: Identifiable, Equatable {
 }
 
 enum TranscriptParser {
+    static func inlineMarkdown(_ text: String) -> AttributedString {
+        let options = AttributedString.MarkdownParsingOptions(interpretedSyntax: .inlineOnlyPreservingWhitespace)
+        return (try? AttributedString(markdown: text, options: options)) ?? AttributedString(text)
+    }
+
     static func blocks(_ text: String) -> [TranscriptBlock] {
         var result: [TranscriptBlock] = []
         var lines: [String] = []
@@ -72,6 +77,67 @@ enum TranscriptParser {
     }
 }
 
+struct TranscriptMatch: Equatable {
+    let messageID: UUID
+    let blockID: Int
+    let text: String
+    let range: Range<String.Index>
+
+    // A streaming response can change between the search and the next render.
+    func highlightRange(in value: AttributedString) -> Range<AttributedString.Index>? {
+        guard text.utf8.elementsEqual(String(value.characters).utf8),
+              let start = AttributedString.Index(range.lowerBound, within: value),
+              let end = AttributedString.Index(range.upperBound, within: value) else { return nil }
+        return start..<end
+    }
+}
+
+struct TranscriptFindResults {
+    private var matches: [TranscriptMatch] = []
+    private(set) var index = 0
+    private(set) var truncated = false
+    var count: Int { matches.count }
+    var current: TranscriptMatch? { matches.isEmpty ? nil : matches[index] }
+
+    mutating func move(by step: Int) {
+        guard !matches.isEmpty else { return }
+        index = (index + step % count + count) % count
+    }
+
+    // Search what the user sees. This omits hidden instructions, Markdown
+    // destinations and attachment payloads, while including code and tool output.
+    static func search(_ query: String, in messages: [ChatMessage]) -> Self {
+        var results = Self()
+        guard !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return results }
+        for message in messages where message.role != .system && !message.text.isEmpty {
+            guard !Task.isCancelled else { return Self() }
+            let markdown = message.role == .assistant
+            let blocks = markdown ? TranscriptParser.blocks(message.text)
+                : [TranscriptBlock(id: 0, kind: .prose, text: message.text)]
+            for block in blocks {
+                guard !Task.isCancelled else { return Self() }
+                let text = markdown && block.kind == .prose
+                    ? String(TranscriptParser.inlineMarkdown(block.text).characters) : block.text
+                var start = text.startIndex
+                while start < text.endIndex,
+                      let range = text.range(of: query, options: [.caseInsensitive, .diacriticInsensitive],
+                                             range: start..<text.endIndex), range.upperBound > start {
+                    guard !Task.isCancelled else { return Self() }
+                    // A one-letter search over a long tool log can produce millions of hits.
+                    guard results.count < 10_000 else {
+                        results.truncated = true
+                        return results
+                    }
+                    results.matches.append(TranscriptMatch(messageID: message.id, blockID: block.id,
+                                                           text: text, range: range))
+                    start = range.upperBound
+                }
+            }
+        }
+        return results
+    }
+}
+
 /// A bounded cache for the active conversation’s local token count. Streaming
 /// replaces the entry; it never accumulates previous conversation contents.
 struct ContextTokenCache {
@@ -111,5 +177,109 @@ enum SessionSearch {
         }
         if resuming { return matches.sorted { $0.updatedAt > $1.updatedAt } }
         return Array(matches.prefix(query.isEmpty ? 4 : 8))
+    }
+}
+
+/// Browse the current transcript by message identity. Only text enters the composer.
+struct ComposerPromptHistory {
+    enum Direction { case previous, next }
+    private var cursor: UUID?
+    private var original = ""
+    private var recalled = ""
+    private var edits: [UUID: String] = [:]
+
+    func unsentDraft(replacing draft: String) -> String? {
+        guard cursor != nil, !original.isEmpty, draft == recalled else { return nil }
+        return original
+    }
+
+    mutating func move(_ direction: Direction, draft: String, messages: [ChatMessage]) -> String? {
+        func isPrompt(_ message: ChatMessage) -> Bool {
+            message.role == .user && !message.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        }
+        let index = cursor.flatMap { id in messages.lastIndex { $0.id == id } }
+        let target: ChatMessage?
+        switch direction {
+        case .previous:
+            target = messages[..<(index ?? messages.endIndex)].last(where: isPrompt)
+            guard target != nil else { return nil }
+        case .next:
+            guard cursor != nil else { return nil }
+            target = index.flatMap { messages[($0 + 1)...].first(where: isPrompt) }
+        }
+        guard let target else {
+            defer { self = Self() }
+            return original
+        }
+        if let cursor {
+            if draft != recalled { edits[cursor] = draft }
+        } else {
+            original = draft
+        }
+        cursor = target.id
+        recalled = edits[target.id] ?? target.text
+        return recalled
+    }
+}
+
+struct SidebarNavigation: Equatable {
+    struct Chat: Identifiable, Equatable {
+        let id: UUID
+        let title: String
+
+        init(_ session: Session) {
+            id = session.id
+            title = session.title
+        }
+    }
+
+    let visible: [Chat]
+    let recent: [Chat]
+
+    func adjacent(to selection: UUID?, forward: Bool) -> UUID? {
+        guard let index = visible.firstIndex(where: { $0.id == selection }) else {
+            return forward ? visible.first?.id : visible.last?.id
+        }
+        let next = index + (forward ? 1 : -1)
+        return visible[(next + visible.count) % visible.count].id
+    }
+}
+
+/// The sidebar and its keyboard shortcuts share filtering, ordering and row limits.
+struct SidebarChats {
+    static let previewLimit = 5
+    let pinned: [Session]
+    let grouped: [String: [Session]]
+    let other: [Session]
+    let archived: [Session]
+    let navigation: SidebarNavigation
+
+    init(sessions: [Session], projects: [Project], search: String, showArchived: Bool,
+         expanded: Set<String>, showingAll: Set<String>) {
+        let query = search.trimmingCharacters(in: .whitespacesAndNewlines)
+        let matchingPaths = Set(projects.lazy.filter {
+            !query.isEmpty && $0.name.localizedCaseInsensitiveContains(query)
+        }.map(\.path))
+        let chats = sessions.filter { session in
+            !session.archived && (query.isEmpty || session.title.localizedCaseInsensitiveContains(query)
+                || session.preview.localizedCaseInsensitiveContains(query) || matchingPaths.contains(session.projectPath))
+        }.sorted { $0.updatedAt > $1.updatedAt }
+        let projectPaths = Set(projects.map(\.path))
+        pinned = chats.filter(\.isPinned)
+        grouped = Dictionary(grouping: chats.filter { !$0.isPinned }, by: \.projectPath)
+        other = chats.filter { !$0.isPinned && !projectPaths.contains($0.projectPath) }
+        archived = showArchived ? sessions.filter {
+            $0.archived && (query.isEmpty || $0.title.localizedCaseInsensitiveContains(query))
+        }.sorted { $0.updatedAt > $1.updatedAt } : []
+
+        var visible = pinned.map(SidebarNavigation.Chat.init)
+        for project in projects where !search.isEmpty || expanded.contains(project.path) {
+            guard let rows = grouped[project.path] else { continue }
+            let count = !search.isEmpty || showingAll.contains(project.path) ? rows.count : Self.previewLimit
+            visible.append(contentsOf: rows.prefix(count).lazy.map(SidebarNavigation.Chat.init))
+        }
+        visible.append(contentsOf: other.lazy.map(SidebarNavigation.Chat.init))
+        visible.append(contentsOf: archived.lazy.map(SidebarNavigation.Chat.init))
+        navigation = SidebarNavigation(visible: visible, recent: chats.prefix(6).map(SidebarNavigation.Chat.init))
     }
 }

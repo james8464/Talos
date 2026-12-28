@@ -7,24 +7,31 @@ struct ProjectSidebar: View {
     @ObservedObject var projects: ProjectStore
     @State private var renameProject: Project?
     @State private var projectName = ""
+    @AppStorage("sidebarExpandedProjects") private var expandedJSON = ""
+    @State private var showingAll: Set<String> = []
 
-    private var matchingChats: [Session] {
-        let query = model.search.trimmingCharacters(in: .whitespacesAndNewlines)
-        let matchingPaths = Set(projects.projects.lazy.filter {
-            !query.isEmpty && $0.name.localizedCaseInsensitiveContains(query)
-        }.map(\.path))
-        return model.sessions.filter { session in
-            guard !session.archived else { return false }
-            return query.isEmpty || session.title.localizedCaseInsensitiveContains(query)
-                || session.preview.localizedCaseInsensitiveContains(query)
-                || matchingPaths.contains(session.projectPath)
-        }.sorted { $0.updatedAt > $1.updatedAt }
+    private var expandedPaths: Set<String> {
+        if expandedJSON.isEmpty {
+            if let current = model.currentProject { return [current.path] }
+            return Set(projects.projects.map(\.path))
+        }
+        return (try? JSONDecoder().decode(Set<String>.self, from: Data(expandedJSON.utf8))) ?? []
+    }
+
+    private func expansion(for path: String, in expanded: Set<String>) -> Binding<Bool> {
+        Binding(get: { expanded.contains(path) || !model.search.isEmpty }, set: { value in
+            var paths = expandedPaths
+            if value { paths.insert(path) } else { paths.remove(path) }
+            if let data = try? JSONEncoder().encode(paths) {
+                expandedJSON = String(decoding: data, as: UTF8.self)
+            }
+        })
     }
 
     var body: some View {
-        let chats = matchingChats
-        let grouped = Dictionary(grouping: chats.filter { !$0.isPinned }, by: \.projectPath)
-        let projectPaths = Set(projects.projects.map(\.path))
+        let expanded = expandedPaths
+        let rows = SidebarChats(sessions: model.sessions, projects: projects.projects, search: model.search,
+                                showArchived: model.showArchived, expanded: expanded, showingAll: showingAll)
         VStack(spacing: 0) {
             HStack {
                 Button { model.search = ""; model.newSession() } label: {
@@ -39,6 +46,11 @@ struct ProjectSidebar: View {
                     Toggle("Show previews", isOn: $settings.sidebarShowPreviews)
                     Toggle("Show message counts", isOn: $settings.sidebarShowCounts)
                     Toggle("Show archived chats", isOn: $model.showArchived)
+                    Divider()
+                    Button("Next chat needing attention") { model.selectNextAttention() }
+                        .disabled(model.nextAttentionID == nil)
+                    Button("Clear all unread indicators") { model.clearUnread() }
+                        .disabled(!model.hasUnread)
                 } label: {
                     Image(systemName: "ellipsis")
                 }
@@ -54,10 +66,9 @@ struct ProjectSidebar: View {
                 guard let id, id != model.selectedID else { return }
                 DispatchQueue.main.async { model.selectedID = id }
             })) {
-                let pinned = chats.filter(\.isPinned)
-                if !pinned.isEmpty {
+                if !rows.pinned.isEmpty {
                     Section("Pinned") {
-                        ForEach(pinned) { session in
+                        ForEach(rows.pinned) { session in
                             ChatSidebarRow(session: session, showsProject: true)
                                 .tag(session.id)
                         }
@@ -65,9 +76,10 @@ struct ProjectSidebar: View {
                 }
                 Section {
                     ForEach(projects.projects) { project in
-                        let chats = grouped[project.path] ?? []
+                        let chats = rows.grouped[project.path] ?? []
                         if model.search.isEmpty || !chats.isEmpty || project.name.localizedCaseInsensitiveContains(model.search) {
-                            ProjectChatGroup(project: project, chats: chats) {
+                            ProjectChatGroup(expanded: expansion(for: project.path, in: expanded),
+                                             showingAll: $showingAll, project: project, chats: chats) {
                                 projectName = project.name
                                 renameProject = project
                             }
@@ -83,25 +95,17 @@ struct ProjectSidebar: View {
                     Text("Projects")
                 }
 
-                let other = chats.filter { session in
-                    !session.isPinned && !projectPaths.contains(session.projectPath)
-                }
-                if !other.isEmpty {
+                if !rows.other.isEmpty {
                     Section("Other chats") {
-                        ForEach(other) { session in
+                        ForEach(rows.other) { session in
                             ChatSidebarRow(session: session, showsProject: true).tag(session.id)
                         }
                     }
                 }
-                if model.showArchived {
-                    let archived = model.sessions.filter { session in
-                        session.archived && (model.search.isEmpty || session.title.localizedCaseInsensitiveContains(model.search))
-                    }.sorted { $0.updatedAt > $1.updatedAt }
-                    if !archived.isEmpty {
-                        Section("Archived") {
-                            ForEach(archived) { session in
-                                ChatSidebarRow(session: session, showsProject: true).tag(session.id)
-                            }
+                if !rows.archived.isEmpty {
+                    Section("Archived") {
+                        ForEach(rows.archived) { session in
+                            ChatSidebarRow(session: session, showsProject: true).tag(session.id)
                         }
                     }
                 }
@@ -109,7 +113,7 @@ struct ProjectSidebar: View {
             .listStyle(.sidebar)
             .searchable(text: $model.search, placement: .sidebar, prompt: "Search chats")
             .overlay {
-                if !model.search.isEmpty && chats.isEmpty && !model.showArchived
+                if !model.search.isEmpty && rows.navigation.visible.isEmpty
                     && !projects.projects.contains(where: { $0.name.localizedCaseInsensitiveContains(model.search) }) {
                     ContentUnavailableView.search(text: model.search)
                         .allowsHitTesting(false)
@@ -127,6 +131,7 @@ struct ProjectSidebar: View {
             .font(.caption)
             .padding(14)
         }
+        .focusedSceneValue(\.sidebarNavigation, rows.navigation)
         .navigationTitle("Talos")
         .alert("Rename project", isPresented: Binding(
             get: { renameProject != nil }, set: { if !$0 { renameProject = nil } }
@@ -145,27 +150,17 @@ struct ProjectSidebar: View {
 private struct ProjectChatGroup: View {
     @EnvironmentObject private var model: AppModel
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @AppStorage("sidebarExpandedProjects") private var expandedJSON = ""
-    @State private var showsAll = false
+    @Binding var expanded: Bool
+    @Binding var showingAll: Set<String>
     let project: Project
     let chats: [Session]
     let rename: () -> Void
 
-    private var expandedPaths: Set<String> {
-        if expandedJSON.isEmpty { return Set([model.currentProject?.path ?? project.path]) }
-        return (try? JSONDecoder().decode(Set<String>.self, from: Data(expandedJSON.utf8))) ?? []
-    }
-
-    private var expanded: Binding<Bool> {
-        Binding(get: {
-            expandedPaths.contains(project.path) || !model.search.isEmpty
-        }, set: { value in
-            var paths = expandedPaths
-            if value { paths.insert(project.path) } else { paths.remove(project.path) }
-            if let data = try? JSONEncoder().encode(paths), let json = String(data: data, encoding: .utf8) {
-                expandedJSON = json
-            }
-        })
+    private var showsAll: Bool {
+        get { showingAll.contains(project.path) }
+        nonmutating set {
+            if newValue { showingAll.insert(project.path) } else { showingAll.remove(project.path) }
+        }
     }
 
     var body: some View {
@@ -174,17 +169,17 @@ private struct ProjectChatGroup: View {
                 if model.search.isEmpty {
                     Button {
                         withAnimation(reduceMotion ? nil : .smooth(duration: 0.2)) {
-                            expanded.wrappedValue.toggle()
+                            expanded.toggle()
                         }
                     } label: {
-                        Image(systemName: expanded.wrappedValue ? "chevron.down" : "chevron.forward")
+                        Image(systemName: expanded ? "chevron.down" : "chevron.forward")
                             .font(.caption.weight(.semibold))
                             .frame(width: 16, height: 20)
                             .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
                     .foregroundStyle(.secondary)
-                    .accessibilityLabel(expanded.wrappedValue
+                    .accessibilityLabel(expanded
                         ? Text("Collapse chats in \(project.name)")
                         : Text("Expand chats in \(project.name)"))
                 }
@@ -197,6 +192,9 @@ private struct ProjectChatGroup: View {
                 }
                 .buttonStyle(.plain)
                 .help(project.path)
+                if !expanded, chats.contains(where: \.needsAttention) {
+                    AttentionIndicator(awaitingUser: chats.contains(where: \.awaitingUser))
+                }
                 Button { model.newChat(in: project) } label: {
                     Image(systemName: "plus").font(.caption)
                 }
@@ -215,7 +213,7 @@ private struct ProjectChatGroup: View {
                     NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: project.path)])
                 }
             }
-            if expanded.wrappedValue {
+            if expanded {
                 if chats.isEmpty {
                     Button("Start a chat") { model.newChat(in: project) }
                         .font(.callout)
@@ -224,10 +222,10 @@ private struct ProjectChatGroup: View {
                         .padding(.vertical, 3)
                         .padding(.leading, 23)
                 } else {
-                    ForEach(showsAll || !model.search.isEmpty ? chats : Array(chats.prefix(5))) { session in
+                    ForEach(showsAll || !model.search.isEmpty ? chats : Array(chats.prefix(SidebarChats.previewLimit))) { session in
                         ChatSidebarRow(session: session).padding(.leading, 23).tag(session.id)
                     }
-                    if chats.count > 5 && model.search.isEmpty {
+                    if chats.count > SidebarChats.previewLimit && model.search.isEmpty {
                         Button(LocalizedStringKey(showsAll ? "Show fewer" : "Show more")) {
                             withAnimation(reduceMotion ? nil : .smooth(duration: 0.2)) { showsAll.toggle() }
                         }
@@ -240,7 +238,26 @@ private struct ProjectChatGroup: View {
             }
         }
         .onChange(of: model.selectedID) {
-            if model.selected?.projectPath == project.path { expanded.wrappedValue = true }
+            guard let index = chats.firstIndex(where: { $0.id == model.selectedID }) else { return }
+            expanded = true
+            if index >= SidebarChats.previewLimit { showsAll = true }
+        }
+    }
+}
+
+private struct AttentionIndicator: View {
+    let awaitingUser: Bool
+
+    var body: some View {
+        if awaitingUser {
+            Image(systemName: "exclamationmark.bubble.fill")
+                .foregroundStyle(.orange)
+                .accessibilityLabel("Needs attention")
+                .help("Needs attention")
+        } else {
+            Circle().fill(Color.accentColor).frame(width: 7, height: 7)
+                .accessibilityLabel("Unread")
+                .help("Unread")
         }
     }
 }
@@ -254,9 +271,12 @@ private struct ChatSidebarRow: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
             HStack(spacing: 6) {
-                Text(session.title).lineLimit(1)
+                Text(session.title).lineLimit(1).bold(session.isUnread)
                 Spacer(minLength: 0)
-                if model.isRunning(session.id) {
+                if session.needsAttention {
+                    AttentionIndicator(awaitingUser: session.awaitingUser)
+                }
+                if model.isRunning(session.id) && !session.awaitingUser {
                     ProgressView().controlSize(.mini).accessibilityLabel("Running")
                 } else if session.isPinned {
                     Image(systemName: "pin.fill").font(.system(size: 9)).foregroundStyle(.tertiary)
@@ -281,6 +301,11 @@ private struct ChatSidebarRow: View {
         .accessibilityElement(children: .combine)
         .help(session.updatedAt.formatted(date: .abbreviated, time: .shortened))
         .contextMenu {
+            if !session.archived {
+                Button(LocalizedStringKey(session.isUnread ? "Mark chat as read" : "Mark chat as unread")) {
+                    model.setUnread(!session.isUnread, for: session.id)
+                }
+            }
             Button(LocalizedStringKey(session.isPinned ? "Unpin chat" : "Pin chat")) { model.togglePin(session.id) }
             Button("Rename…") { model.beginRename(session.id) }
             Menu("Move to project") {

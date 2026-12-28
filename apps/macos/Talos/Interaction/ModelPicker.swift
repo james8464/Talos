@@ -181,6 +181,12 @@ private struct ModelPickerPopover: View {
                         .lineLimit(1)
                 }
                 Spacer(minLength: 4)
+                if model.isSmallModel(choice) {
+                    Label("Small model", systemImage: "exclamationmark.triangle")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize()
+                }
                 if choice == model.choice {
                     Image(systemName: "checkmark")
                         .foregroundStyle(.tint)
@@ -268,5 +274,45 @@ struct SpeedMenu: View {
         .menuStyle(.borderlessButton)
         .fixedSize()
         .help(Text("Response speed — \(settings.speed.summary)"))
+    }
+}
+
+struct ReasoningPicker: View {
+    @EnvironmentObject private var model: AppModel
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Text("Reasoning").font(.headline)
+                Spacer()
+                Button("Done") { dismiss() }.keyboardShortcut(.cancelAction)
+            }
+            Text(model.choice.display).font(.callout).foregroundStyle(.secondary)
+            ForEach(model.modelCapabilities.reasoningOptions) { option in
+                Button {
+                    model.setReasoning(option.id)
+                    dismiss()
+                } label: {
+                    HStack {
+                        VStack(alignment: .leading) {
+                            Text(option.title).fontWeight(.medium)
+                            Text(option.detail).font(.caption).foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        if model.reasoningSelection == option.id {
+                            Image(systemName: "checkmark").foregroundStyle(.tint)
+                        }
+                    }
+                    .padding(6)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .disabled(model.managedPolicy?.reasoning != nil)
+            }
+        }
+        .padding(18)
+        .frame(width: 390)
+        .onChange(of: model.choice) { dismiss() }
     }
 }

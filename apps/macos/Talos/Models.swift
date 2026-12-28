@@ -453,6 +453,7 @@ struct Session: Identifiable, Codable, Equatable {
     var title: String
     var titleSource: SessionTitleSource = .custom
     var isPinned = false
+    var isUnread = false
     var projectPath: String = ""
     var messages: [ChatMessage] = []
     var plan: [PlanStep] = []
@@ -479,6 +480,19 @@ struct Session: Identifiable, Codable, Equatable {
     var editHistory = EditHistory()
     var compactionAnchor: String? = nil
 
+    var awaitingUser: Bool {
+        runCheckpoint?.status == .waitingForApproval || runCheckpoint?.status == .waitingForInput
+    }
+
+    var needsAttention: Bool { !archived && (isUnread || awaitingUser) }
+
+    static func nextAttentionID(in sessions: [Session], after selection: UUID?) -> UUID? {
+        // Cycle across all projects without getting stuck on a still-pending request.
+        let start = sessions.firstIndex { $0.id == selection }.map { $0 + 1 } ?? 0
+        return sessions[start...].first(where: \.needsAttention)?.id
+            ?? sessions.prefix(max(0, start - 1)).first(where: \.needsAttention)?.id
+    }
+
     var planContext: String? {
         guard !chatOnly, !plan.isEmpty else { return nil }
         let open = plan.filter { $0.status != .completed }
@@ -503,6 +517,7 @@ struct Session: Identifiable, Codable, Equatable {
     }
 
     mutating func clearConversation() {
+        isUnread = false
         messages = []
         plan = []
         queue = []
@@ -520,7 +535,7 @@ struct Session: Identifiable, Codable, Equatable {
     }
 
     private enum CodingKeys: String, CodingKey {
-        case id, title, titleSource, isPinned, projectPath, messages, plan, queue, chatOnly, planOnly, approvedTools, archived, createdAt, updatedAt
+        case id, title, titleSource, isPinned, isUnread, projectPath, messages, plan, queue, chatOnly, planOnly, approvedTools, archived, createdAt, updatedAt
         case forkedFromSessionID, forkedFromMessageID, runCheckpoint, fileWriteCheckpoint, patchCheckpoint, editHistory, compactionAnchor
     }
 
@@ -551,6 +566,7 @@ struct Session: Identifiable, Codable, Equatable {
         // Old titles may have been manually named. Never overwrite them.
         titleSource = try container.decodeIfPresent(SessionTitleSource.self, forKey: .titleSource) ?? .custom
         isPinned = try container.decodeIfPresent(Bool.self, forKey: .isPinned) ?? false
+        isUnread = try container.decodeIfPresent(Bool.self, forKey: .isUnread) ?? false
         projectPath = try container.decodeIfPresent(String.self, forKey: .projectPath) ?? ""
         messages = try container.decodeIfPresent([ChatMessage].self, forKey: .messages) ?? []
         plan = try container.decodeIfPresent([PlanStep].self, forKey: .plan) ?? []
@@ -731,6 +747,12 @@ enum SlashCommands {
         SlashCommand(id: "/compact", detail: String(localized: "Summarize earlier messages")),
         SlashCommand(id: "/stop", detail: String(localized: "Stop the current response")),
         SlashCommand(id: "/retry", detail: String(localized: "Retry the last turn")),
+        SlashCommand(id: "/terminal", detail: String(localized: "Open or close the project terminal")),
+        SlashCommand(id: "/side", detail: String(localized: "Ask a temporary side question")),
+        SlashCommand(id: "/pin", detail: String(localized: "Pin or unpin this chat")),
+        SlashCommand(id: "/project", detail: String(localized: "Open a project folder")),
+        SlashCommand(id: "/memories", detail: String(localized: "Edit persistent memories and goals")),
+        SlashCommand(id: "/reasoning", detail: String(localized: "List or set reasoning levels")),
         SlashCommand(id: "/fork", detail: String(localized: "Fork this task")),
         SlashCommand(id: "/archive", detail: String(localized: "Archive this task")),
         SlashCommand(id: "/rename", detail: String(localized: "Rename this task")),

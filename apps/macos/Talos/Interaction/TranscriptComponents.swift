@@ -43,26 +43,53 @@ struct TranscriptScrollObserver: NSViewRepresentable {
     }
 }
 
+extension TranscriptMatch {
+    func highlighted(_ value: AttributedString) -> Text {
+        guard let range = highlightRange(in: value) else { return Text(value) }
+        var marked = value
+        marked[range].backgroundColor = Color.yellow
+        marked[range].foregroundColor = Color.black
+        return Text(marked)
+    }
+
+    // Keep a match readable even when it's deep in a scrollable tool log or a very long reply.
+    var preview: Text {
+        let before = text[..<range.lowerBound].suffix(24)
+        let start = before.lastIndex(where: \.isNewline).map { before.index(after: $0) } ?? before.startIndex
+        let after = text[range.upperBound...].prefix(60).prefix(while: { !$0.isNewline })
+        var snippet = AttributedString(String(before[start...]))
+        var hit = AttributedString(String(text[range]))
+        hit.backgroundColor = Color.yellow
+        hit.foregroundColor = Color.black
+        snippet.append(hit)
+        snippet.append(AttributedString(String(after)))
+        return Text(snippet)
+    }
+}
+
 struct TranscriptMessageText: View, Equatable {
     let text: String
     let fontSize: Double
     let speaker: String
     let rendersMarkdown: Bool
+    var match: TranscriptMatch? = nil
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             if rendersMarkdown {
                 ForEach(TranscriptParser.blocks(text)) { block in
+                    let hit = match?.blockID == block.id ? match : nil
                     switch block.kind {
                     case .prose:
-                        Text(inlineMarkdown(block.text))
+                        let prose = TranscriptParser.inlineMarkdown(block.text)
+                        (hit?.highlighted(prose) ?? Text(prose))
                             .textSelection(.enabled)
                     case .code(let language):
-                        TranscriptCodeBlock(code: block.text, language: language, fontSize: fontSize)
+                        TranscriptCodeBlock(code: block.text, language: language, fontSize: fontSize, match: hit)
                     }
                 }
             } else {
-                Text(verbatim: text)
+                (match?.highlighted(AttributedString(text)) ?? Text(verbatim: text))
                     .textSelection(.enabled)
             }
         }
@@ -72,17 +99,13 @@ struct TranscriptMessageText: View, Equatable {
         .accessibilityElement(children: .contain)
         .accessibilityLabel(speaker)
     }
-
-    private func inlineMarkdown(_ text: String) -> AttributedString {
-        let options = AttributedString.MarkdownParsingOptions(interpretedSyntax: .inlineOnlyPreservingWhitespace)
-        return (try? AttributedString(markdown: text, options: options)) ?? AttributedString(text)
-    }
 }
 
 private struct TranscriptCodeBlock: View {
     let code: String
     let language: String
     let fontSize: Double
+    let match: TranscriptMatch?
     @State private var copied = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
@@ -110,7 +133,7 @@ private struct TranscriptCodeBlock: View {
             .padding(.vertical, 8)
             Divider()
             ScrollView(.horizontal) {
-                Text(verbatim: code)
+                (match?.highlighted(AttributedString(code)) ?? Text(verbatim: code))
                     .font(.system(size: max(11, fontSize - 1), design: .monospaced))
                     .textSelection(.enabled)
                     .fixedSize(horizontal: true, vertical: true)

@@ -1,5 +1,6 @@
 # Cross-tool parity matrix
 
+> For the December Codex desktop review, see [Codex feature coverage](CODEX_PARITY.md).
 > Current measured evidence and limitations: [macOS validation](apps/macos/Validation.md).
 > Checkmarks below describe implementation coverage, not proof of Codex equivalence
 > or unattended multi-day reliability. The shipped app is macOS only.
@@ -35,7 +36,7 @@ work.
 | Shell and PTY-like commands | ✅ | ✅ | ✅ | ✅ | Sandboxed `shell` for one-shot commands plus a persistent PTY-backed `terminal` tool (`run`, `send`, `read`, `interrupt`, `close`) that keeps working directory, environment, and shell state across calls, reports exit codes, and returns partial output on timeout |
 | File read/write/search/patch | ✅ | ✅ | ✅ | ✅ | Native tools, exact single-match text replacements and unified-diff apply |
 | Approvals and sandbox | ✅ | ✅ | ✅ | ✅ | Approval policies, write previews, MCP connection checks, sandbox-exec, network gate |
-| Git diff/stage/commit | ✅ | ✅ | ✅ | ✅ | Changes panel and Git service |
+| Git diff/stage/commit | ✅ | ✅ | ✅ | ✅ | Staged and unstaged diffs, file and hunk staging, draft comments and commit |
 | Worktrees and branch lifecycle | ✅ | 🟡 | 🟡 | ✅ | Create, list, switch, merge, cleanup |
 | PR creation and review comments | ✅ | 🟡 | ✅ | ✅ | GitHub service reads `origin`, uses the `gh` CLI token or `GITHUB_TOKEN`, and supports draft PR creation, open-PR lookup, inline review comments, and review submit from the Changes panel; verified against live GitHub and a mock API |
 | LSP diagnostics and refactors | ❌ | ❌ | ✅ | ✅ | JSON-RPC client for `sourcekit-lsp`, `clangd`, and installed TypeScript/Python/Go/Rust/JSON servers: diagnostics, document symbols, code actions with workspace-edit application, and formatting; model tool plus a Diagnostics panel in Changes; verified live against sourcekit-lsp and clangd |

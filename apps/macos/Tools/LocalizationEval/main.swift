@@ -313,6 +313,14 @@ func reportResults() -> Never {
 }
 
 func checkDialogs() {
+    checkHookedSurface("terminal", name: "Project terminal", required: [
+        french("Project terminal"), french("Clear output"), french("Close terminal")
+    ])
+    checkHookedSurface("smallmodel", name: "Small model in Chat", required: [
+        french("Small model"), french("The model’s performance is separate from Talos. Smaller models may miss steps, make mistakes or skip tools."),
+        french("Change model"), french("Dismiss model warning")
+    ])
+    checkHookedSurface("sidechat", name: "Side chat", required: [french("Side chat"), french("Close side chat")])
     checkHookedSurface("background", name: "Background Tasks", required: [
         french("Background Tasks"), french("No background tasks"),
     ])
@@ -322,6 +330,7 @@ func checkDialogs() {
     checkHookedSurface("resource", name: "MCP Resource", required: [
         "fixture://sample", french("Reload"), french("Close"),
     ])
+    checkProjectFileSearch()
     checkHookedSurface("transcript", name: "Transcript", required: [
         "let answer = 4", french("Copy Code"), french("Copy response"), french("Retry This Message"),
     ])
@@ -505,6 +514,17 @@ func menuItem(matching title: String) -> (AXUIElement) -> Bool {
     }
 }
 
+// Xcode, indexing and a local model may all be active on the test Mac.
+// Wait for the specific fixture control instead of assuming a launch time.
+func awaitControl(_ lookup: () -> AXUIElement?) -> AXUIElement? {
+    let deadline = Date().addingTimeInterval(12)
+    repeat {
+        if let element = lookup() { return element }
+        RunLoop.main.run(until: Date().addingTimeInterval(0.1))
+    } while Date() < deadline
+    return nil
+}
+
 func pressMenuItem(_ title: String) -> Bool {
     // Toolbar menus (the project menu owns New Worktree).
     if let window = mainWindow() {
@@ -608,6 +628,183 @@ func dismissElement(_ element: AXUIElement) {
     usleep(500_000)
 }
 
+func checkProjectFileSearch() {
+    let page = "Project file search"
+    let folder = workspace.appendingPathComponent("Probe", isDirectory: true)
+    do {
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+        try "first-fixture-data".write(to: folder.appendingPathComponent("x1.swift"), atomically: true, encoding: .utf8)
+        try "second-fixture-data".write(to: folder.appendingPathComponent("x2.swift"), atomically: true, encoding: .utf8)
+    } catch {
+        violations.append(Violation(page: page, message: "Could not prepare sample files"))
+        return
+    }
+    defer {
+        terminateApp()
+        try? FileManager.default.removeItem(at: folder)
+    }
+    guard let app = launchApp(surface: surfacesOnly ? "projectfiles" : nil),
+          app.bundleIdentifier == bundleID, fixture?.processIdentifier == app.processIdentifier else {
+        violations.append(Violation(page: page, message: "Missing isolated fixture"))
+        return
+    }
+    let element = AXUIElementCreateApplication(app.processIdentifier)
+    func waitFor(_ description: String, _ condition: () -> Bool) -> Bool {
+        let deadline = Date().addingTimeInterval(5)
+        repeat {
+            RunLoop.main.run(until: Date().addingTimeInterval(0.08))
+            if condition() { return true }
+        } while Date() < deadline
+        violations.append(Violation(page: page, message: "Expected \(description)"))
+        return false
+    }
+
+    func control(_ predicate: (AXUIElement) -> Bool) -> AXUIElement? {
+        for window in windows(element) {
+            if let found = findElement(window, matching: predicate) { return found }
+        }
+        return nil
+    }
+
+    func composer(_ text: String, focused: Bool = false) -> Bool {
+        control {
+            guard ["AXTextField", "AXTextArea"].contains(string($0, kAXRoleAttribute) ?? ""),
+                  (string($0, kAXValueAttribute) ?? "") == text else { return false }
+            let isFocused = attr($0, kAXFocusedAttribute) as? Bool == true
+            return (!focused || isFocused) &&
+                (label($0) == french("Message") || string($0, "AXPlaceholderValue") == french("Ask a question or describe a change…") ||
+                 string($0, kAXRoleAttribute) == "AXTextArea")
+        } != nil
+    }
+
+    func searchFocused() -> Bool {
+        control {
+            string($0, kAXRoleAttribute) == "AXTextField" &&
+            (string($0, "AXIdentifier") == "project-file-search" ||
+             string($0, "AXPlaceholderValue") == french("Find files by name or path")) &&
+            attr($0, kAXFocusedAttribute) as? Bool == true
+        } != nil
+    }
+
+    // The background pass must not activate a window or post any events.
+    if !surfacesOnly {
+        activateIfNeeded(app)
+        guard waitFor("empty focused composer", { composer("", focused: true) }) else { return }
+        key(7, flags: []) // x
+        guard waitFor("existing draft", { composer("x") }) else { return }
+        key(35, flags: .maskCommand) // ⌘P
+    }
+    checkLabels(in: element, name: page, required: [
+        french("Find files by name or path"), french("Select a File"), french("Add Path to Chat"),
+    ])
+    guard !surfacesOnly, waitFor("focused file search", searchFocused) else { return }
+    key(7, flags: []) // x
+    guard waitFor("both matching paths", {
+        control { label($0)?.contains("x1.swift") == true } != nil &&
+        control { label($0)?.contains("x2.swift") == true } != nil
+    }), waitFor("focused file search with results", searchFocused) else { return }
+    key(125, flags: []) // ↓
+    guard waitFor("file search focus after navigation", searchFocused) else { return }
+    if control({ label($0)?.contains("fixture-data") == true }) != nil {
+        violations.append(Violation(page: page, message: "A file was previewed before explicit selection"))
+        return
+    }
+    key(36, flags: []) // Return previews only the highlighted file.
+    guard waitFor("second file preview", { control { label($0) == "second-fixture-data" } != nil }) else { return }
+    key(36, flags: .maskCommand) // ⌘Return
+    guard waitFor("retained draft and only the relative path", { composer("x \"Probe/x2.swift\"") }) else { return }
+    print("PASS project file search, keyboard preview and draft insertion")
+}
+
+func checkTranscriptFind(in element: AXUIElement) {
+    let page = "Find in Chat"
+    var pid: pid_t = 0
+    guard !surfacesOnly, let fixture, fixture.bundleIdentifier == bundleID,
+          AXUIElementGetPid(element, &pid) == .success, pid == fixture.processIdentifier,
+          let window = windows(element).first(where: { window in
+              findElement(window) { label($0)?.contains("let answer = 4") == true } != nil
+          }) else {
+        violations.append(Violation(page: page, message: "Missing synthetic transcript window"))
+        return
+    }
+
+    func waitFor(_ description: String, _ condition: () -> Bool) -> Bool {
+        let deadline = Date().addingTimeInterval(4)
+        repeat {
+            RunLoop.main.run(until: Date().addingTimeInterval(0.08))
+            if condition() { return true }
+        } while Date() < deadline
+        violations.append(Violation(page: page, message: "Expected \(description)"))
+        return false
+    }
+
+    func field() -> AXUIElement? {
+        findElement(window) {
+            string($0, kAXRoleAttribute) == "AXTextField" &&
+                (string($0, "AXIdentifier") == "transcript-find" ||
+                 string($0, "AXPlaceholderValue") == french("Find in chat"))
+        }
+    }
+
+    func focused() -> Bool {
+        guard let field = field() else { return false }
+        return attr(field, kAXFocusedAttribute) as? Bool == true
+    }
+
+    func hasLabel(_ text: String) -> Bool {
+        waitFor(text) { findElement(window) { label($0) == text } != nil }
+    }
+
+    // key() rechecks focus and targets only the process launched by this harness.
+    key(3, flags: .maskCommand) // ⌘F
+    guard waitFor("focused chat search field", focused) else { return }
+    checkLabels(in: window, name: page, required: [
+        french("Find Previous"), french("Find Next"), french("Close Find"),
+    ])
+    guard waitFor("focused chat search field", focused) else { return }
+    key(21, flags: []) // 4 occurs in tool output, prose and a fenced code block.
+    guard hasLabel("1 / 3") else { return }
+    key(5, flags: .maskCommand) // ⌘G
+    guard hasLabel("2 / 3") else { return }
+    key(5, flags: [.maskCommand, .maskAlternate]) // ⌥⌘G
+    guard hasLabel("1 / 3"), waitFor("search focus after navigation", focused) else { return }
+    key(7, flags: []) // append x
+    guard hasLabel(french("No matches")) else { return }
+    key(53, flags: []) // Escape
+    guard waitFor("closed chat search", { field() == nil }) else { return }
+    print("PASS chat find, next, previous, no matches and Escape")
+}
+
+func checkModelWarning(in element: AXUIElement) {
+    let page = "Small model in Chat"
+    func buttonNamed(_ title: String) -> AXUIElement? {
+        findElement(element) { string($0, kAXRoleAttribute) == "AXButton" && label($0) == french(title) }
+    }
+    guard let change = buttonNamed("Change model") else {
+        violations.append(Violation(page: page, message: "Missing model change action"))
+        return
+    }
+    press(change)
+    guard awaitControl({ buttonNamed("Model Settings…") }) != nil else {
+        violations.append(Violation(page: page, message: "Could not open picker"))
+        return
+    }
+    key(53, flags: [])
+    guard let dismiss = awaitControl({ buttonNamed("Dismiss model warning") }) else {
+        violations.append(Violation(page: page, message: "Missing dismiss action"))
+        return
+    }
+    press(dismiss)
+    guard awaitControl({
+        guard buttonNamed("Change model") == nil, buttonNamed("Dismiss model warning") == nil else { return nil }
+        return windows(element).first
+    }) != nil else {
+        violations.append(Violation(page: page, message: "Dismissed warning still visible"))
+        return
+    }
+    print("PASS small model warning opens picker and dismisses")
+}
+
 func checkHookedSurface(_ key: String, name: String, required: [String]) {
     guard let app = launchApp(surface: key) else {
         violations.append(Violation(page: name, message: "App launch failed"))
@@ -616,7 +813,11 @@ func checkHookedSurface(_ key: String, name: String, required: [String]) {
     if !surfacesOnly { activateIfNeeded(app) }
     let element = AXUIElementCreateApplication(app.processIdentifier)
     checkLabels(in: element, name: name, required: required)
-    if !surfacesOnly && key != "transcript" { dismissElement(element) }
+    if !surfacesOnly {
+        if key == "transcript" { checkTranscriptFind(in: element) }
+        else if key == "smallmodel" { checkModelWarning(in: element) }
+        else { dismissElement(element) }
+    }
     terminateApp()
 }
 
@@ -658,11 +859,17 @@ guard let relaunched = launchApp() else {
 }
 activateIfNeeded(relaunched)
 appElement = AXUIElementCreateApplication(relaunched.processIdentifier)
-usleep(1_200_000)
+guard awaitControl({
+    guard let window = mainWindow() else { return nil }
+    return findElement(window) { string($0, kAXRoleAttribute) == "AXMenuButton" }
+}) != nil else {
+    print("The isolated app did not expose its toolbar after relaunch.")
+    finish(1)
+}
 
 // Worktree sheet through the project menu.
 if pressMenuItem(french("New Worktree…")) {
-    usleep(1_000_000)
+    _ = awaitControl { button(french("Create Worktree")) }
     checkSurface("Worktree Sheet", required: [
         french("Worktree name"), french("Create Worktree"),
     ])
@@ -673,7 +880,6 @@ if pressMenuItem(french("New Worktree…")) {
 
 // Open Settings.
 key(43, flags: .maskCommand) // ⌘,
-usleep(1_500_000)
 
 func settingsWindow() -> AXUIElement? {
     windows(appElement).first { window in
@@ -683,7 +889,7 @@ func settingsWindow() -> AXUIElement? {
     }
 }
 
-guard let settings = settingsWindow(),
+guard let settings = awaitControl(settingsWindow),
       let settingsTitle = string(settings, kAXTitleAttribute) else {
     print("SETTINGS_WINDOW_NOT_FOUND")
     violations.append(Violation(page: "Settings", message: "Settings window not found"))

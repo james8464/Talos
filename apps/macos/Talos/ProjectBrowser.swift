@@ -4,15 +4,32 @@ import AppKit
 struct ProjectBrowserView: View {
     @EnvironmentObject private var model: AppModel
     @Environment(\.dismiss) private var dismiss
+    let draftForSession: (UUID) -> Binding<String>
 
     @State private var tree: [FileNode] = []
     @State private var selected: URL?
     @State private var loading = true
     @State private var refreshID = UUID()
     @State private var showNewFile = false
+    @State private var sessionID: UUID?
+    @State private var query = ""
+    @State private var search = ProjectFileSearch()
+    @State private var results: ProjectFileSearch.Results?
+    @State private var highlighted: String?
+    @State private var unavailable = false
+    @FocusState private var searchFocused: Bool
 
     private var root: URL {
         model.projectURL
+    }
+
+    private var searching: Bool {
+        !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    private var candidate: URL? {
+        if searching { return highlighted.map { root.appendingPathComponent($0, isDirectory: false) } }
+        return selected?.hasDirectoryPath == false ? selected : nil
     }
 
     var body: some View {
@@ -26,46 +43,48 @@ struct ProjectBrowserView: View {
                 Button("Done") { dismiss() }.keyboardShortcut(.cancelAction)
             }.padding(16)
             Divider()
-        HSplitView {
-            VStack(spacing: 0) {
-                if loading {
-                    ProgressView()
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                } else if tree.isEmpty {
-                    ContentUnavailableView(
-                        "No Files",
-                        systemImage: "folder",
-                        description: Text("The project folder is empty.")
-                    )
-                } else {
-                    List(selection: $selected) {
-                        OutlineGroup(tree, children: \.children) { node in
-                            Label(
-                                node.url.lastPathComponent,
-                                systemImage: node.isDirectory ? "folder" : fileSymbol(node.url)
-                            )
-                            .tag(node.url)
-                        }
-                    }
-                    .listStyle(.inset)
+            HSplitView {
+                VStack(spacing: 0) {
+                    searchField
+                    Divider()
+                    if searching { matches } else { outline }
                 }
+                .frame(minWidth: 280, idealWidth: 330)
+                FilePreview(url: selected, root: root)
+                    .id(refreshID)
+                    .frame(minWidth: 420, maxWidth: .infinity, maxHeight: .infinity)
             }
-            .frame(minWidth: 280, idealWidth: 330)
-
-            FilePreview(url: selected, root: root)
-                .id(refreshID)
-                .frame(minWidth: 420, maxWidth: .infinity, maxHeight: .infinity)
-        }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            Divider()
+            HStack {
+                if unavailable {
+                    Text("File unavailable. Refresh the file list.").foregroundStyle(.secondary)
+                } else if searching {
+                    Text("↑↓ to navigate")
+                    Text("Return to preview")
+                }
+                Spacer()
+                Button("Add Path to Chat", action: insertPath)
+                    .keyboardShortcut(.return, modifiers: .command)
+                    .disabled(candidate == nil || sessionID == nil)
+                    .help("Add the relative path to the current draft without attaching the file.")
+            }
+            .padding(12)
         }
         .sheet(isPresented: $showNewFile) {
             NewFileSheet(root: root) { url in
+                query = ""
                 refresh()
                 selected = url
             }
         }
-        .onAppear(perform: refresh)
-        .onChange(of: root) { selected = nil; refresh() }
+        .onAppear {
+            sessionID = model.selectedID
+            refresh()
+            DispatchQueue.main.async { searchFocused = true }
+        }
+        .onChange(of: root) { dismiss() }
+        .onChange(of: model.selectedID) { dismiss() }
         .onChange(of: selected) { _, url in
             if let url, !url.hasDirectoryPath {
                 model.recentDocuments.record(url)
@@ -74,7 +93,138 @@ struct ProjectBrowserView: View {
         .frame(minWidth: 820, minHeight: 540)
     }
 
+    private var searchField: some View {
+        HStack {
+            Image(systemName: "magnifyingglass").foregroundStyle(.secondary).accessibilityHidden(true)
+            TextField("Find files by name or path", text: Binding(get: { query }, set: setQuery))
+                .accessibilityIdentifier("project-file-search")
+                .textFieldStyle(.plain)
+                .focused($searchFocused)
+                .onSubmit { if searching { selected = candidate } }
+                .onKeyPress(.downArrow) { move(1) }
+                .onKeyPress(.upArrow) { move(-1) }
+            if !query.isEmpty {
+                Button {
+                    setQuery("")
+                    searchFocused = true
+                } label: {
+                    Label("Clear search", systemImage: "xmark.circle.fill")
+                        .labelStyle(.iconOnly)
+                }
+                .buttonStyle(.borderless)
+            }
+        }
+        .padding(12)
+    }
+
+    @ViewBuilder
+    private var outline: some View {
+        if loading {
+            ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)
+        } else if tree.isEmpty {
+            ContentUnavailableView("No Files", systemImage: "folder",
+                                   description: Text("The project folder is empty."))
+        } else {
+            List(selection: $selected) {
+                OutlineGroup(tree, children: \.children) { node in
+                    Label(node.url.lastPathComponent,
+                          systemImage: node.isDirectory ? "folder" : fileSymbol(node.url))
+                        .tag(node.url)
+                }
+            }
+            .listStyle(.inset)
+        }
+    }
+
+    private var matches: some View {
+        VStack(spacing: 0) {
+            if let results {
+                if results.paths.isEmpty {
+                    ContentUnavailableView("No matching files", systemImage: "doc.text.magnifyingglass")
+                } else {
+                    ScrollViewReader { proxy in
+                        List(results.paths, id: \.self, selection: $highlighted) { path in
+                            let file = root.appendingPathComponent(path, isDirectory: false)
+                            Button {
+                                highlighted = path
+                                selected = file
+                            } label: {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Label(file.lastPathComponent, systemImage: fileSymbol(file))
+                                    Text(verbatim: path).font(.caption).foregroundStyle(.secondary)
+                                }
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .tag(path)
+                        }
+                        .listStyle(.inset)
+                        .onChange(of: highlighted) {
+                            if let highlighted { proxy.scrollTo(highlighted) }
+                        }
+                    }
+                }
+                if results.partial || results.hasMore {
+                    Text(results.partial ? String(localized: "Only part of this project could be searched.")
+                         : String(localized: "Showing the first 100 matches. Refine your search."))
+                        .font(.caption).foregroundStyle(.secondary).padding(8)
+                }
+            } else {
+                ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
+        }
+        .task(id: query) {
+            let term = query
+            let id = refreshID
+            do {
+                try await Task.sleep(for: .milliseconds(120))
+                let found = try await search.results(in: root, matching: term)
+                guard !Task.isCancelled, id == refreshID, term == query else { return }
+                results = found
+                highlighted = found.paths.first
+            } catch {
+                guard !Task.isCancelled, id == refreshID, term == query else { return }
+                results = .init(paths: [], partial: true, hasMore: false)
+            }
+        }
+        .id(refreshID)
+    }
+
+    private func setQuery(_ term: String) {
+        guard term != query else { return }
+        query = term
+        results = nil
+        selected = nil
+        highlighted = nil
+        unavailable = false
+    }
+
+    private func move(_ step: Int) -> KeyPress.Result {
+        guard let paths = results?.paths, !paths.isEmpty else { return .ignored }
+        highlighted = ResultSelection.move(highlighted, by: step, in: paths)
+        selected = nil
+        return .handled
+    }
+
+    private func insertPath() {
+        guard let sessionID, model.selected?.id == sessionID, let candidate else { return }
+        let draft = draftForSession(sessionID)
+        guard let text = ProjectFileTree.insertingReference(to: candidate, in: root, draft: draft.wrappedValue) else {
+            unavailable = true
+            return
+        }
+        draft.wrappedValue = text
+        dismiss()
+    }
+
     private func refresh() {
+        search = ProjectFileSearch()
+        results = nil
+        highlighted = nil
+        unavailable = false
         loading = true
         let id = UUID()
         refreshID = id

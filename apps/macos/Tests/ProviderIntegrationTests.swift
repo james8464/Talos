@@ -101,6 +101,20 @@ private final class ProviderFixture {
 }
 
 final class ProviderIntegrationTests: XCTestCase {
+    func testSmallModelHintPrefersMetadataAndRequiresAnExplicitSize() {
+        XCTAssertTrue(ModelSizeHint.isSmall(id: "private", reported: "  8000 M "))
+        XCTAssertTrue(ModelSizeHint.isSmall(id: "private", reported: "", catalog: "1.9B"))
+        XCTAssertFalse(ModelSizeHint.isSmall(id: "test:4b", reported: "8.1B", catalog: "4B"))
+        XCTAssertFalse(ModelSizeHint.isSmall(id: "test:4b", catalog: "0.12T"))
+        for id in ["test:4b-q4_K_M", "org/model-8B-instruct", "model_350M", "test:0.5b"] {
+            XCTAssertTrue(ModelSizeHint.isSmall(id: id), id)
+        }
+        for id in ["", "4b/large", "mini-4", "7B-12B", "test:0B", "model-12b", "q4_K_M",
+                   "model-8x7B", "model-30B-A3B", "model-4bit", "v3.4b", "foo-4GB"] {
+            XCTAssertFalse(ModelSizeHint.isSmall(id: id), id)
+        }
+    }
+
     private enum API: String, CaseIterable {
         case chat = "/chat/completions"
         case responses = "/responses"

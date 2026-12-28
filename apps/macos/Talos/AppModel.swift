@@ -61,10 +61,14 @@ final class AppModel: ObservableObject {
             guard oldValue != selectedID else { return }
             undoPreview = nil
             let selection = selectedID
+            let wasUnread = selected?.isUnread == true
             // List may write selection during a SwiftUI update. Defer dependent
             // published state until that update completes, and ignore old selections.
             Task { @MainActor [weak self] in
                 guard let self, self.selectedID == selection else { return }
+                if let terminal = self.projectTerminal, terminal.chatID != selection { self.closeProjectTerminal() }
+                if let sideChat = self.sideChat, sideChat.sessionID != selection { self.closeSideChat() }
+                if wasUnread, let selection { self.setUnread(false, for: selection) }
                 self.activateProject(for: selection)
                 self.scheduleProviderContextCount()
             }
@@ -139,6 +143,7 @@ final class AppModel: ObservableObject {
                                         budget: budget, task: task)
     }
     @Published var error: String?
+    @Published private(set) var sideChat: SideChat?
     @Published var search = ""
     @Published var columnVisibility: NavigationSplitViewVisibility = .all
     @Published var showInspector = UserDefaults.standard.bool(forKey: "showInspector") {
@@ -148,6 +153,17 @@ final class AppModel: ObservableObject {
     @Published var modelCapabilities = ModelCapabilities.none
     @Published var reasoningSelection: String?
     @Published private var localMetadata: (choice: ModelChoice, endpoint: String, info: OllamaModelInfo)?
+
+    private var localCatalogEndpoint: String?
+
+    func isSmallModel(_ target: ModelChoice) -> Bool {
+        guard target.provider == .local else { return ModelSizeHint.isSmall(id: target.id) }
+        let reported = localMetadata?.choice == target && localMetadata?.endpoint == settings.localURL
+            ? localMetadata?.info.parameterSize : nil
+        let catalog = localCatalogEndpoint == settings.localURL
+            ? localModels.first { $0.name == target.id }?.parameterSize : nil
+        return ModelSizeHint.isSmall(id: target.id, reported: reported, catalog: catalog)
+    }
 
     var localAgentNotice: LocalAgentNotice? {
         let matching = localMetadata?.choice == choice && localMetadata?.endpoint == settings.localURL
@@ -161,6 +177,8 @@ final class AppModel: ObservableObject {
     @Published var resumeQuery: String?
     private var mcpRevision = UUID()
     @Published var showModelPicker = false
+    @Published var showReasoningPicker = false
+    @Published private(set) var projectTerminal: ProjectTerminal?
     @Published var showProjectBrowser = false
     @Published var currentProject: Project?
     @Published var mcpTools: [MCPTool] = []
@@ -239,6 +257,12 @@ final class AppModel: ObservableObject {
             publisher.sink { [weak self] _ in self?.objectWillChange.send() }
                 .store(in: &cancellables)
         }
+        // An existing shell must never survive a change of sandbox permissions.
+        Publishers.CombineLatest3(settings.$enableShell, settings.$sandboxMode, settings.$networkAccess)
+            .sink { [weak self] enabled, sandbox, network in
+                guard let self, let terminal = self.projectTerminal else { return }
+                if !enabled || terminal.network != network || terminal.sandbox != sandbox { self.closeProjectTerminal() }
+            }.store(in: &cancellables)
         let loadedPolicy = ManagedPolicyLoader.load()
         managedPolicy = loadedPolicy.policy
         policySource = loadedPolicy.sourcePath
@@ -693,6 +717,33 @@ final class AppModel: ObservableObject {
         saveSessions()
     }
 
+    func setUnread(_ unread: Bool, for id: UUID) {
+        guard let index = sessions.firstIndex(where: { $0.id == id }),
+              !sessions[index].archived, sessions[index].isUnread != unread else { return }
+        sessions[index].isUnread = unread
+        saveSessions()
+    }
+
+    var hasUnread: Bool { sessions.contains(where: \.isUnread) }
+
+    func clearUnread() {
+        guard hasUnread else { return }
+        var updated = sessions
+        for index in updated.indices where updated[index].isUnread {
+            updated[index].isUnread = false
+        }
+        sessions = updated
+        saveSessions()
+    }
+
+    var nextAttentionID: UUID? { Session.nextAttentionID(in: sessions, after: selectedID) }
+
+    func selectNextAttention() {
+        guard let id = nextAttentionID else { return }
+        search = ""
+        selectedID = id
+    }
+
     func moveChat(_ id: UUID, to project: Project) {
         guard !busy(id),
               let index = sessions.firstIndex(where: { $0.id == id }),
@@ -1004,6 +1055,7 @@ final class AppModel: ObservableObject {
         guard candidate.mode != mode else { return true }
         candidate.mode = mode
         guard commitSession(candidate, at: index) else { return false }
+        if mode != .agent { closeProjectTerminal() }
         scheduleProviderContextCount()
         return true
     }
@@ -1094,6 +1146,7 @@ final class AppModel: ObservableObject {
         guard let index = sessions.firstIndex(where: { $0.id == id }) else { return }
         Task { await runSessionHooks(.sessionEnd, sessionID: id) }
         sessions[index].archived = true
+        sessions[index].isUnread = false
         sessions[index].updatedAt = Date()
         if selectedID == id {
             selectedID = filteredSessions.first?.id
@@ -1432,13 +1485,14 @@ final class AppModel: ObservableObject {
         _ event: HookEvent,
         tool: ToolCall? = nil,
         toolResult: ToolResult? = nil,
+        interactionID: UUID? = nil,
         sessionID: UUID
     ) async -> HookSummary {
         var summary = HookSummary()
         for hook in hooks.matching(event: event, toolName: tool?.name) {
             if Task.isCancelled { break }
             if !hook.trusted {
-                let owner = runs[sessionID]?.id ?? UUID()
+                let owner = interactionID ?? runs[sessionID]?.id ?? UUID()
                 guard await interactionGate.acquire(owner) else { break }
                 let decision: HookTrustDecision = Task.isCancelled ? .skip : await requestHookTrust(hook, event: event)
                 interactionGate.release(owner)
@@ -1574,11 +1628,13 @@ final class AppModel: ObservableObject {
         let revision = catalogRevision
         var next: [ModelChoice] = []
         var localError: String?
+        let catalogEndpoint = settings.localURL
 
         do {
             let client = OllamaClient(baseURL: URL(string: settings.localURL) ?? URL(string: Provider.local.defaultBaseURL)!)
             let models = try await client.models()
             guard revision == catalogRevision else { return }
+            localCatalogEndpoint = catalogEndpoint
             localModels = models.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
             next += localModels.map { ModelChoice(provider: .local, id: $0.name) }
         } catch {
@@ -1764,6 +1820,7 @@ final class AppModel: ObservableObject {
             if !attachments.isEmpty { message.mediaFingerprints = ImageLoader.fingerprints(attachments) }
         }
         candidate.messages.append(message)
+        if selectedID == sessionID { candidate.isUnread = false }
         candidate.updatedAt = Date()
         let runChoice = choice
         let runID = UUID()
@@ -1786,6 +1843,7 @@ final class AppModel: ObservableObject {
             }
             checkpoint.goalProvider = runChoice.provider.rawValue
             checkpoint.goalModel = runChoice.id
+            checkpoint.goalRequestID = continuingGoal ? candidate.runCheckpoint?.goalRequestID : message.id
             checkpoint.goalRounds = 0
             if !continuingGoal || candidate.compactionAnchor == nil {
                 candidate.compactionAnchor = String(trimmed.prefix(8_000))
@@ -1845,6 +1903,38 @@ final class AppModel: ObservableObject {
             let parts = trimmed.split(maxSplits: 1, whereSeparator: { $0.isWhitespace })
             let command = parts[0].lowercased()
             let body = parts.count > 1 ? String(parts[1]).trimmingCharacters(in: .whitespacesAndNewlines) : ""
+            if command == "/terminal" {
+                guard attachments.isEmpty, body.isEmpty else {
+                    error = String(localized: "Use /terminal alone, then type the command in the terminal.")
+                    return .handled(false)
+                }
+                return .handled(toggleProjectTerminal())
+            }
+            if command == "/side" {
+                guard attachments.isEmpty else {
+                    error = String(localized: "Remove attachments before starting a text-only side chat.")
+                    return .handled(false)
+                }
+                return .handled(openSideChat(question: body))
+            }
+            if command == "/reasoning" {
+                let options = modelCapabilities.reasoningOptions
+                guard !options.isEmpty else {
+                    error = String(localized: "This model has no reasoning controls.")
+                    return .handled(false)
+                }
+                guard !body.isEmpty else {
+                    showReasoningPicker = true
+                    return .handled(true)
+                }
+                guard let option = options.first(where: { $0.id.caseInsensitiveCompare(body) == .orderedSame }),
+                      managedPolicy?.reasoning == nil else {
+                    error = String(localized: "That reasoning level is unavailable. Use /reasoning to see the options.")
+                    return .handled(false)
+                }
+                setReasoning(option.id)
+                return .handled(true)
+            }
             if command == "/queue", !body.isEmpty { return .handled(enqueue(body, attachments: attachments)) }
             if command == "/retry" { return .handled(retryLastTurn()) }
             if command == "/steer" {
@@ -2022,6 +2112,10 @@ final class AppModel: ObservableObject {
             appendCommandMessage(queueSummary())
         case "/fork", "/branch":
             if let id = selectedID { fork(id) }
+        case "/pin":
+            if let selectedID { togglePin(selectedID) }
+        case "/project":
+            chooseProject()
         case "/archive":
             if let id = selectedID { archive(id) }
         case "/rename", "/title":
@@ -2128,7 +2222,7 @@ final class AppModel: ObservableObject {
         case "/resume":
             resumeQuery = remainder
             showQuickSwitcher = true
-        case "/memory":
+        case "/memory", "/memories":
             openSettings(.memory)
         case "/chronicle", "/suggestions":
             openSettings(.chronicle)
@@ -2245,6 +2339,7 @@ final class AppModel: ObservableObject {
 
 
             This is a goal run. Keep using available tools while there is meaningful work to do.
+            Check the supplied files and tool results before asking the user for missing information.
             Check the outcome using a tool after making changes. Never repeat a completed action just to verify it.
             \(checkpoint.verificationGap ?? "Assess whether the recorded results satisfy the entire request.")
             When the requested outcome has been verified, report the concrete checks and put \(GoalRunReply.completionMarker) alone on the final line.
@@ -2609,6 +2704,7 @@ final class AppModel: ObservableObject {
     private func statusSummary() -> String {
         let queue = selected?.queue.count ?? 0
         return """
+        Chat ID: \(selectedID?.uuidString ?? "—")
         Model: \(choice.display)
         Mode: \(selected?.mode.title ?? "—")
         Reasoning: \(reasoningTitle)
@@ -2653,6 +2749,7 @@ final class AppModel: ObservableObject {
                 parentID: sessions[index].messages.last?.id
             )
         )
+        if id != selectedID, !sessions[index].archived { sessions[index].isUnread = true }
         sessions[index].updatedAt = Date()
         saveSessions()
     }
@@ -2708,6 +2805,21 @@ final class AppModel: ObservableObject {
     /// Deterministic presentation seams for the live localization traversal.
     func presentDebugSurface(_ name: String) {
         switch name {
+        case "projectfiles":
+            guard Bundle.main.bundleIdentifier?.hasPrefix("app.talos.localization.") == true else { return }
+            showProjectBrowser = true
+        case "terminal":
+            guard Bundle.main.bundleIdentifier?.hasPrefix("app.talos.localization.") == true else { return }
+            settings.enableShell = true
+            toggleProjectTerminal()
+        case "smallmodel", "sidechat":
+            guard Bundle.main.bundleIdentifier?.hasPrefix("app.talos.localization.") == true else { return }
+            if name == "smallmodel" {
+                choice = ModelChoice(provider: .local, id: "fixture:4b")
+                _ = setMode(.chat)
+            } else {
+                openSideChat()
+            }
         case "transcript":
             guard Bundle.main.bundleIdentifier?.hasPrefix("app.talos.localization.") == true,
                   let index = sessions.firstIndex(where: { $0.id == selectedID && $0.messages.isEmpty }) else { return }
@@ -2880,9 +2992,13 @@ final class AppModel: ObservableObject {
                 runs[sessionID] = nil
                 let wasCancelled = Task.isCancelled
                 if let index = sessions.firstIndex(where: { $0.id == sessionID }),
-                   sessions[index].runCheckpoint?.id == runID,
-                   sessions[index].runCheckpoint?.status.isActive == true {
-                    sessions[index].runCheckpoint?.transition(to: wasCancelled ? .cancelled : (runFailed ? .failed : .completed), detail: runError)
+                   sessions[index].runCheckpoint?.id == runID {
+                    if sessions[index].runCheckpoint?.status.isActive == true {
+                        sessions[index].runCheckpoint?.transition(to: wasCancelled ? .cancelled : (runFailed ? .failed : .completed), detail: runError)
+                    }
+                    if !wasCancelled, sessionID != selectedID, !sessions[index].archived {
+                        sessions[index].isUnread = true
+                    }
                 }
                 let saved = saveSessions()
                 let checkpoint = sessions.first(where: { $0.id == sessionID })?.runCheckpoint
@@ -3278,6 +3394,31 @@ final class AppModel: ObservableObject {
         }
     }
 
+    func pauseGoal(_ checkpointID: UUID) {
+        guard let session = selected, let checkpoint = session.runCheckpoint,
+              checkpoint.id == checkpointID, checkpoint.goalModel != nil, checkpoint.status.isActive,
+              runs[session.id]?.id == checkpointID else { return }
+        stop()
+        guard let index = sessions.firstIndex(where: { $0.id == session.id }),
+              var stopped = sessions[index].runCheckpoint, stopped.id == checkpointID,
+              stopped.status == .cancelled else { return }
+        stopped.transition(to: .paused, tool: stopped.pendingTool)
+        var candidate = sessions[index]
+        candidate.runCheckpoint = stopped
+        _ = commitSession(candidate, at: index)
+    }
+
+    @discardableResult
+    func clearGoal(_ checkpointID: UUID) -> Bool {
+        guard let index = sessions.firstIndex(where: { $0.id == selectedID }),
+              !busy(sessions[index].id), let checkpoint = sessions[index].runCheckpoint,
+              checkpoint.id == checkpointID, checkpoint.goalModel != nil, checkpoint.status.canContinue,
+              checkpoint.pendingTool == nil else { return false }
+        var candidate = sessions[index]
+        candidate.runCheckpoint = nil
+        return commitSession(candidate, at: index)
+    }
+
     func continueRun(_ sessionID: UUID) {
         guard available(sessionID),
               let checkpoint = sessions.first(where: { $0.id == sessionID })?.runCheckpoint,
@@ -3383,6 +3524,57 @@ final class AppModel: ObservableObject {
             sessionID: sessionID
         )
         return raw
+    }
+
+    @discardableResult
+    func openSideChat(question: String = "") -> Bool {
+        guard let session = selected, let destination = destination(for: session.id, choice: choice) else { return false }
+        if let existing = sideChat, existing.sessionID == session.id { return question.isEmpty }
+        closeSideChat()
+        let chat = SideChat(session: session, choice: choice, destination: destination)
+        sideChat = chat
+        guard !question.isEmpty else { return true }
+        chat.draft = question
+        return chat.send(using: self)
+    }
+
+    func closeSideChat() {
+        sideChat?.stop()
+        sideChat = nil
+    }
+
+    /// No main run, queue, executor, transcript persistence or implicit project context.
+    func answerSideChat(_ chat: SideChat, messages: [ChatMessage],
+                        onChunk: @escaping (String) -> Void) async throws -> String {
+        let target = chat.choice
+        func checkDestination() throws {
+            try Task.checkCancellation()
+            guard chat === sideChat, selectedID == chat.sessionID, target == choice,
+                  choices.contains(target), managedPolicy?.allows(choice: target) != false,
+                  destination(for: chat.sessionID, choice: target) == chat.destination else {
+                throw ToolError.message(RunCheckpoint.PauseReason.destinationChanged.message)
+            }
+        }
+        try checkDestination()
+        let hooks = await runHooks(.userPromptSubmit, interactionID: UUID(), sessionID: chat.sessionID)
+        try checkDestination()
+        guard !hooks.blocked else { throw ToolError.message(hooks.reason ?? "Blocked by a hook.") }
+        var generation = settings.generation(reasoning: reasoningSelection)
+        let budget = ConversationBudget(window: settings.contextWindowOverride(for: target) ?? modelCapabilities.contextWindow,
+                                        requestedOutput: generation.maxTokens)
+        generation.fileTools = .disabled
+        generation.allowImages = false
+        generation.maxTokens = budget.output
+        let context = hooks.contexts.map { ChatMessage(role: .system, text: $0) }
+        let request = try budget.request(context + messages)
+        let (reply, tokens) = try await streamCompletion(choice: target, messages: request,
+                                                        generation: generation, onChunk: onChunk)
+        usage.record(tokens, provider: target.provider, model: target.id, sessionID: nil)
+        try checkDestination()
+        guard !reply.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            throw ToolError.message(String(localized: "The model returned an empty response."))
+        }
+        return reply
     }
 
     private func destination(for sessionID: UUID, choice: ModelChoice) -> Data? {
@@ -4145,6 +4337,40 @@ final class AppModel: ObservableObject {
             sessions[index].updatedAt = Date()
         }
         return .ok("Plan updated with \(steps.count) steps.")
+    }
+
+    var canOpenProjectTerminal: Bool {
+        settings.enableShell && selected?.mode == .agent && selected?.archived == false
+    }
+
+    @discardableResult
+    func toggleProjectTerminal() -> Bool {
+        if projectTerminal != nil {
+            closeProjectTerminal()
+            return true
+        }
+        guard canOpenProjectTerminal, let id = selectedID, WorkspacePath.isAvailable(workspaceURL(for: id)) else {
+            error = String(localized: "The terminal needs an available project in Agent mode with shell commands enabled.")
+            return false
+        }
+        projectTerminal = ProjectTerminal(chatID: id, context: toolContext(sessionID: id))
+        return true
+    }
+
+    func runProjectCommand(_ terminal: ProjectTerminal) {
+        guard terminal === projectTerminal, canOpenProjectTerminal, terminal.chatID == selectedID,
+              terminal.workspace.standardizedFileURL == workspaceURL(for: selectedID).standardizedFileURL,
+              terminal.sandbox == settings.sandboxMode, terminal.network == settings.networkAccess,
+              WorkspacePath.isAvailable(terminal.workspace) else {
+            if terminal === projectTerminal { closeProjectTerminal() }
+            return
+        }
+        terminal.run()
+    }
+
+    func closeProjectTerminal() {
+        projectTerminal?.shutdown()
+        projectTerminal = nil
     }
 
     private func toolContext(sessionID: UUID? = nil) -> ToolContext {

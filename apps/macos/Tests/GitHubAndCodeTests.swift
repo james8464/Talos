@@ -1,6 +1,179 @@
 import XCTest
 
 final class GitHubAndCodeTests: XCTestCase {
+    func testHunksStageAndUnstageOnlySelectedLinesInNestedWorkspace() async throws {
+        let repo = try TestWorkspace()
+        defer { repo.remove() }
+        _ = try repo.git(["init", "-b", "main"])
+        let root = repo.root.appendingPathComponent("nested project")
+        let path = "nested project/src/[name]\nfile.txt"
+        // The lines around the second hunk repeat. A preceding insertion
+        // must not shift the target or make Git choose another matching line.
+        let base = Array(repeating: "same\n", count: 44)
+        var secondOnly = base
+        secondOnly[25] = "edited\n"
+        let firstOnly = ["new\n"] + base
+        let both = ["new\n"] + secondOnly
+        try repo.write(path, base.joined())
+        try repo.write("sibling.txt", "before\n")
+        _ = try repo.git(["add", "."])
+        _ = try repo.git(["-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-m", "Initial"])
+        try repo.write("sibling.txt", "unrelated\n")
+        _ = try repo.git(["add", "sibling.txt"])
+        try repo.write(path, both.joined())
+
+        func review(staged: Bool) async throws -> GitFileReview {
+            let status = await GitService.status(in: root)
+            let selection = try XCTUnwrap(status.reviewFiles(staged: staged).first)
+            return try await GitService.fileReview(in: root, selection: selection)
+        }
+        let working = try await review(staged: false)
+        XCTAssertEqual(working.hunkHeaders.count, 2)
+        try await GitService.toggleHunk(in: root, review: working, header: XCTUnwrap(working.hunkHeaders.max())).get()
+        XCTAssertEqual(try repo.git(["show", ":" + path]), secondOnly.joined())
+
+        let remaining = try await review(staged: false)
+        XCTAssertEqual(remaining.hunkHeaders.count, 1)
+        try await GitService.toggleHunk(in: root, review: remaining, header: XCTUnwrap(remaining.hunkHeaders.first)).get()
+        XCTAssertEqual(try repo.git(["show", ":" + path]), both.joined())
+
+        let index = try await review(staged: true)
+        XCTAssertEqual(index.hunkHeaders.count, 2)
+        try await GitService.toggleHunk(in: root, review: index, header: XCTUnwrap(index.hunkHeaders.max())).get()
+        XCTAssertEqual(try repo.git(["show", ":" + path]), firstOnly.joined())
+        XCTAssertEqual(try repo.git(["show", ":sibling.txt"]), "unrelated\n")
+        XCTAssertEqual(try String(contentsOf: repo.root.appendingPathComponent(path), encoding: .utf8), both.joined())
+    }
+
+    func testHunksRejectStaleOrTruncatedDiffAndPreserveLineEndings() async throws {
+        let repo = try TestWorkspace()
+        defer { repo.remove() }
+        _ = try repo.git(["init", "-b", "main"])
+        _ = try repo.git(["config", "core.autocrlf", "false"])
+        try repo.write("sample.txt", "one\r\ntwo")
+        _ = try repo.git(["add", "."])
+        _ = try repo.git(["-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-m", "Initial"])
+        try repo.write("sample.txt", "edited\r\ntwo")
+        let status = await GitService.status(in: repo.root)
+        let selected = try XCTUnwrap(status.reviewFiles(staged: false).first)
+        let initial = try await GitService.fileReview(in: repo.root, selection: selected)
+        let header = try XCTUnwrap(initial.hunkHeaders.first)
+        let invalid = await GitService.toggleHunk(in: repo.root, review: initial, header: header + 1)
+        XCTAssertThrowsError(try invalid.get())
+        try repo.write("sample.txt", "later\r\nnew end")
+        let stale = await GitService.toggleHunk(in: repo.root, review: initial, header: header)
+        XCTAssertThrowsError(try stale.get())
+        XCTAssertTrue(try repo.git(["diff", "--cached", "--name-only"]).isEmpty)
+        let later = try await GitService.fileReview(in: repo.root, selection: selected)
+        try await GitService.toggleHunk(in: repo.root, review: later, header: XCTUnwrap(later.hunkHeaders.first)).get()
+        XCTAssertEqual(try repo.git(["show", ":sample.txt"]), "later\r\nnew end")
+        try repo.write("sample.txt", String(repeating: "text\n", count: 8_000))
+        let truncated = try await GitService.fileReview(in: repo.root, selection: selected)
+        XCTAssertTrue(truncated.hunkHeaders.isEmpty)
+    }
+
+    func testPerFileReviewSeparatesIndexAndWorkingTreeAndUsesLiteralPaths() async throws {
+        let repo = try TestWorkspace()
+        defer { repo.remove() }
+        _ = try repo.git(["init", "-b", "main"])
+        let path = ":(glob)*.txt"
+        try repo.write(path, "initial\n")
+        try repo.write("sibling.txt", "unrelated\n")
+        _ = try repo.git(["add", "."])
+        _ = try repo.git(["-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-m", "Initial"])
+        try repo.write(path, "for-index\n")
+        try repo.write("sibling.txt", "other-change\n")
+        let first = await GitService.status(in: repo.root)
+        let change = try XCTUnwrap(first.reviewFiles(staged: false).first { $0.path == path })
+        try await GitService.toggleStage(in: repo.root, selection: change).get()
+        XCTAssertEqual(try repo.git(["diff", "--cached", "--name-only"]), path + "\n")
+
+        try repo.write(path, "working-only\n")
+        let partial = await GitService.status(in: repo.root)
+        let staged = try XCTUnwrap(partial.reviewFiles(staged: true).first)
+        let working = try XCTUnwrap(partial.reviewFiles(staged: false).first { $0.path == path })
+        XCTAssertEqual(staged.code, "M")
+        XCTAssertEqual(working.code, "M")
+        let indexDiff = try await GitService.reviewFileDiff(in: repo.root, selection: staged)
+        let workDiff = try await GitService.reviewFileDiff(in: repo.root, selection: working)
+        XCTAssertTrue(indexDiff.contains("+for-index") && indexDiff.contains("-initial"))
+        XCTAssertTrue(workDiff.contains("+working-only") && workDiff.contains("-for-index"))
+        XCTAssertFalse(indexDiff.contains("working-only") || workDiff.contains("other-change"))
+        try await GitService.toggleStage(in: repo.root, selection: staged).get()
+        XCTAssertEqual(try repo.git(["diff", "--cached", "--name-only"]), "")
+        XCTAssertEqual(try String(contentsOf: repo.root.appendingPathComponent(path), encoding: .utf8), "working-only\n")
+        let stale = await GitService.toggleStage(in: repo.root, selection: staged)
+        XCTAssertThrowsError(try stale.get())
+    }
+
+    func testNestedReviewProtectsSiblingsAndPreviewsUntrackedFilesOnUnbornBranch() async throws {
+        let repo = try TestWorkspace()
+        defer { repo.remove() }
+        _ = try repo.git(["init", "-b", "main"])
+        let root = repo.root.appendingPathComponent("project")
+        try repo.write("project/src/a.txt", "preview me\n")
+        try repo.write("outside.txt", "sibling\n")
+        let status = await GitService.status(in: root)
+        XCTAssertEqual(status.files.map(\.path), ["src/a.txt"])
+        XCTAssertEqual(status.repositoryPath(for: nil), "project/src/a.txt")
+        let file = try XCTUnwrap(status.reviewFiles(staged: false).first)
+        let diff = try await GitService.reviewFileDiff(in: root, selection: file)
+        XCTAssertTrue(diff.contains("+preview me"), diff)
+        XCTAssertEqual(try repo.git(["diff", "--cached", "--name-only"]), "")
+        try await GitService.stageAll(in: root).get()
+        XCTAssertEqual(try repo.git(["diff", "--cached", "--name-only"]), "project/src/a.txt\n")
+        _ = try repo.git(["add", "outside.txt"])
+        let blocked = await GitService.commit(in: root, message: "Must exclude staged sibling")
+        XCTAssertThrowsError(try blocked.get())
+        try await GitService.unstageAll(in: root).get()
+        XCTAssertEqual(try repo.git(["diff", "--cached", "--name-only"]), "outside.txt\n")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: root.appendingPathComponent("src/a.txt").path))
+    }
+
+    func testPerFileStagingDoesNotIncludeReplacedDirectory() async throws {
+        let repo = try TestWorkspace()
+        defer { repo.remove() }
+        _ = try repo.git(["init", "-b", "main"])
+        try repo.write("item", "file\n")
+        let status = await GitService.status(in: repo.root)
+        let original = try XCTUnwrap(status.reviewFiles(staged: false).first)
+        try FileManager.default.removeItem(at: repo.root.appendingPathComponent("item"))
+        try repo.write("item/other.txt", "unrelated\n")
+        let stale = await GitService.toggleStage(in: repo.root, selection: original)
+        XCTAssertThrowsError(try stale.get())
+        XCTAssertTrue(try repo.git(["diff", "--cached", "--name-only"]).isEmpty)
+    }
+
+    func testReviewLineReferencesUseTheCorrectSideAndPreserveDraft() throws {
+        let lines = GitReviewLine.parse("""
+        diff --git a/a b/a
+        --- a/a
+        +++ b/a
+        @@ -8,2 +12,2 @@
+         shared
+        ---deleted
+        +++added
+        \\ No newline at end of file
+        @@ -25 +30 @@
+        -last
+        +replacement
+        """)
+        let file = GitChangedFile(path: "a\nb", status: "MM", staged: true)
+        let index = GitReviewFile(file: file, staged: true)
+        let work = GitReviewFile(file: file, staged: false)
+        XCTAssertNil(lines[2].reference(for: index))
+        XCTAssertEqual(lines[4].oldNumber, 8)
+        XCTAssertEqual(lines[4].newNumber, 12)
+        XCTAssertEqual(lines[5].reference(for: index), "\"a\\nb\":9 (HEAD)")
+        XCTAssertEqual(lines[5].reference(for: work), "\"a\\nb\":9 (index)")
+        XCTAssertEqual(lines[6].reference(for: index), "\"a\\nb\":13 (index)")
+        XCTAssertNil(lines[7].reference(for: work))
+        let reference = try XCTUnwrap(lines.last?.reference(for: work))
+        XCTAssertEqual(reference, "\"a\\nb\":30 (working tree)")
+        let comment = GitDraftComment(sessionID: UUID(), root: URL(fileURLWithPath: "/"), reference: reference)
+        XCTAssertEqual(comment.appending(" Check this. ", to: "Earlier note"), "Earlier note\n\n\(reference)\nCheck this.")
+    }
+
     func testReviewScopesAreReadOnlyAndConfinedToSelectedFolder() async throws {
         let repo = try TestWorkspace()
         defer { repo.remove() }
@@ -53,6 +226,11 @@ final class GitHubAndCodeTests: XCTestCase {
         XCTAssertEqual(status.files.first?.status, "R")
         let content = await GitService.diff(in: fixture.root, path: destination)
         XCTAssertTrue(content.contains("original content"), content)
+        let rename = try XCTUnwrap(status.reviewFiles(staged: true).first)
+        XCTAssertEqual(rename.paths, [original, destination])
+        try await GitService.toggleStage(in: fixture.root, selection: rename).get()
+        XCTAssertTrue(try fixture.git(["diff", "--cached", "--name-only"]).isEmpty)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: fixture.root.appendingPathComponent(destination).path))
     }
 
     func testWorktreeRemovalHonorsKeepBranchAndRejectsMismatchedSelection() async throws {
@@ -274,6 +452,35 @@ final class GitHubAndCodeTests: XCTestCase {
         XCTAssertTrue(SemanticIndex.tokens("adds").contains("add"))
         XCTAssertTrue(SemanticIndex.tokens("log").isSubset(of: SemanticIndex.tokens("logs")))
         XCTAssertFalse(SemanticIndex.tokens("pass").contains("pas"))
+    }
+
+    func testSemanticWindowsCoverLongFilesWithinTheIndexBudget() {
+        let line = "let value = readNextRecord()"
+        XCTAssertEqual(SemanticIndex.chunkRanges(Array(repeating: line, count: 71)),
+                       [0..<40, 30..<70, 60..<71])
+
+        for length in [4_500, 9_000] {
+            var lines = Array(repeating: line, count: length)
+            // Force short windows around long lines, then check coverage past them.
+            for index in 300..<320 { lines[index] = String(repeating: "x", count: 1_900) }
+            let ranges = SemanticIndex.chunkRanges(lines)
+            XCTAssertLessThanOrEqual(ranges.count, 160)
+            XCTAssertEqual(ranges.first?.lowerBound, 0)
+            XCTAssertEqual(ranges.last?.upperBound, length)
+            for (left, right) in zip(ranges, ranges.dropFirst()) {
+                XCTAssertLessThanOrEqual(right.lowerBound, left.upperBound)
+                XCTAssertGreaterThan(right.upperBound, left.upperBound)
+            }
+            for range in ranges {
+                XCTAssertLessThanOrEqual(lines[range].joined(separator: "\n").count, 4_000)
+            }
+        }
+    }
+
+    func testSemanticWindowsIsolateAnOversizedLineWithoutDroppingItsNeighbors() {
+        let limit = String(repeating: "a", count: 4_000)
+        XCTAssertEqual(SemanticIndex.chunkRanges([limit, limit + "b", limit]), [0..<1, 2..<3])
+        XCTAssertTrue(SemanticIndex.chunkRanges([]).isEmpty)
     }
 
     func testSemanticIndexRespectsGitIgnoresAndDropsNewlyIgnoredContents() async throws {

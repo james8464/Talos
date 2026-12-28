@@ -144,9 +144,11 @@
 		E07E7792E08FBBF1EA778B1B /* SemanticIndex.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6B59F37CA3AD3F5ECB4997C3 /* SemanticIndex.swift */; };
 		E1E61F33240469D831267B5C /* UsageStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = BDE40BA2F2E62D3115E531DD /* UsageStore.swift */; };
 		E2F0B240A5B2BEDDA2A0A239 /* Git.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5952B2988ACA2B10007C9244 /* Git.swift */; };
+		E31772B1A34E89481488C74F /* SideChat.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9517FC829075EC169AE11FFC /* SideChat.swift */; };
 		E4A7FEF35B84E79749C70287 /* MessageRow.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1DF028BB68DAA4ADAD16D9C5 /* MessageRow.swift */; };
 		E4D0982FCD8C74DB5D2AD20C /* Specialist.swift in Sources */ = {isa = PBXBuildFile; fileRef = 13E1D1D35D5F7E62651000C2 /* Specialist.swift */; };
 		E5879A7092FDF72C69872296 /* ProviderEditor.swift in Sources */ = {isa = PBXBuildFile; fileRef = F062B95637FEC6883E592D35 /* ProviderEditor.swift */; };
+		E82EA3C5232C203A333E4D53 /* ProjectTerminal.swift in Sources */ = {isa = PBXBuildFile; fileRef = 991C6D6ACD64F17EA632ECC9 /* ProjectTerminal.swift */; };
 		E969804526DB9434B89E8F5B /* ChronicleUI.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7E5C48D6CA06EC216DEF823B /* ChronicleUI.swift */; };
 		ED05D9073E617CA8416A5E0E /* LSPService.swift in Sources */ = {isa = PBXBuildFile; fileRef = 761A8AA8BA11DD8257D24497 /* LSPService.swift */; };
 		EE636D85A661BAC64064BAFD /* MCP.swift in Sources */ = {isa = PBXBuildFile; fileRef = 847BD0AAE243B78A20C79D30 /* MCP.swift */; };
@@ -255,7 +257,9 @@
 		8DD55C297F15B2D8DDFFDF4D /* WorkspacePath.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WorkspacePath.swift; sourceTree = "<group>"; };
 		93A2EC1118F5104E0CA50DAA /* OpenCodeAuth.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OpenCodeAuth.swift; sourceTree = "<group>"; };
 		94F3AE842BE8AD4A8BA63041 /* RunCheckpoint.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RunCheckpoint.swift; sourceTree = "<group>"; };
+		9517FC829075EC169AE11FFC /* SideChat.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SideChat.swift; sourceTree = "<group>"; };
 		98CBD9250FD131F3819D00D0 /* ModelCatalog.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ModelCatalog.swift; sourceTree = "<group>"; };
+		991C6D6ACD64F17EA632ECC9 /* ProjectTerminal.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ProjectTerminal.swift; sourceTree = "<group>"; };
 		9AD7B1C72AEDA1662CD00EAA /* GitPanel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GitPanel.swift; sourceTree = "<group>"; };
 		9BE7EF9CF0A2D361264A1F30 /* PolicySettings.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PolicySettings.swift; sourceTree = "<group>"; };
 		9D9784645BDBB224D609D9B8 /* ComputerActivity.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ComputerActivity.swift; sourceTree = "<group>"; };
@@ -466,7 +470,9 @@
 				1DF028BB68DAA4ADAD16D9C5 /* MessageRow.swift */,
 				18B7BFA8E713D7A867DA4FA5 /* ModelPicker.swift */,
 				BD87A8D141E5519957DF9799 /* ProjectSidebar.swift */,
+				991C6D6ACD64F17EA632ECC9 /* ProjectTerminal.swift */,
 				25687B80BE651ADCE18E9336 /* RunRecoveryBar.swift */,
+				9517FC829075EC169AE11FFC /* SideChat.swift */,
 				16A08250F14C8D0E7F05EBAD /* TranscriptComponents.swift */,
 			);
 			path = Interaction;
@@ -782,6 +788,7 @@
 				9CF6C98E315061606477AAFD /* ProjectInstructions.swift in Sources */,
 				71BB923FFB7B583088246A2B /* ProjectSidebar.swift in Sources */,
 				673DF6C7A2C3C9B4FC651003 /* ProjectStore.swift in Sources */,
+				E82EA3C5232C203A333E4D53 /* ProjectTerminal.swift in Sources */,
 				A0133D6A90B5E935862B6DF9 /* Projects.swift in Sources */,
 				E5879A7092FDF72C69872296 /* ProviderEditor.swift in Sources */,
 				83E884CA68D2B9D51226A3C2 /* ProviderTokenCounter.swift in Sources */,
@@ -797,6 +804,7 @@
 				DFD459169FB1E0015C0D0ABB /* SessionPersistence.swift in Sources */,
 				B6B2FE84EF1526A5A68B0F45 /* SettingsStore.swift in Sources */,
 				8861FD006DDE302ADA5C69BB /* SettingsView.swift in Sources */,
+				E31772B1A34E89481488C74F /* SideChat.swift in Sources */,
 				2AA6E448839AB7AF61F37FFD /* Skills.swift in Sources */,
 				E4D0982FCD8C74DB5D2AD20C /* Specialist.swift in Sources */,
 				4DC5F71A4B9EEA16C3F3BC19 /* Subagent.swift in Sources */,

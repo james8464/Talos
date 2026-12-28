@@ -303,8 +303,9 @@ actor SemanticIndex {
         return (hits, index.status(workspace: key, embedding: Self.embeddingName(embedding)))
     }
 
-    private static let cacheVersion = 3
+    private static let cacheVersion = 4
     private static let maximumFileSize = 300_000
+    private static let maximumChunksPerFile = 160
 
     private func build(root: URL, force: Bool) throws -> WorkspaceIndex {
         guard let embedding else {
@@ -526,27 +527,53 @@ actor SemanticIndex {
         return files
     }
 
+    /// Plan the full file before embedding so the chunk budget never silently
+    /// discards the tail of a long source file. Normal windows are 40 lines.
+    static func chunkRanges(_ lines: [String]) -> [Range<Int>] {
+        let lengths = lines.map { $0.count + 1 } // Include the separator between lines.
+        let overlap = 10
+        var step = max(30, (lines.count + maximumChunksPerFile - 1) / maximumChunksPerFile)
+        while true {
+            var ranges: [Range<Int>] = []
+            var start = 0
+            while start < lines.count, ranges.count < maximumChunksPerFile {
+                let limit = min(start + step + overlap, lines.count)
+                var end = start
+                var remaining = 4_000 + 1 // The final line has no separator.
+                while end < limit, lengths[end] <= remaining {
+                    remaining -= lengths[end]
+                    end += 1
+                }
+                if end == start {
+                    start += 1 // A single oversized line cannot fit.
+                    continue
+                }
+                ranges.append(start..<end)
+                if end == lines.count { return ranges }
+                start = min(start + step, end)
+            }
+            if start == lines.count || step >= lines.count { return ranges }
+            // Dense regions shortened some windows. Widen the others and retry.
+            step *= 2
+        }
+    }
+
     private func chunk(text: String, path: String, embedding: NLEmbedding) -> [SemanticChunk] {
         let lines = text.components(separatedBy: "\n")
         let pathTokens = Self.tokens(path)
         let basenameTokens = Self.tokens(URL(fileURLWithPath: path).deletingPathExtension().lastPathComponent)
-        let window = 40
-        let overlap = 10
         var chunks: [SemanticChunk] = []
-        var start = 0
-        while start < lines.count, chunks.count < 90 {
-            let end = min(start + window, lines.count)
-            let slice = lines[start..<end]
-            let body = slice.joined(separator: "\n")
-            if body.count >= 80, body.count <= 4_000 {
+        for range in Self.chunkRanges(lines) {
+            let body = lines[range].joined(separator: "\n")
+            if body.count >= 80 {
                 let meaningful = body.trimmingCharacters(in: .whitespacesAndNewlines)
                 if meaningful.count >= 40,
                    meaningful.contains(where: { $0.isLetter }),
                    let vector = Self.embeddingVector(for: path + "\n" + String(body.prefix(1_500)), embedding: embedding) {
                     chunks.append(SemanticChunk(
                         path: path,
-                        startLine: start + 1,
-                        endLine: end,
+                        startLine: range.lowerBound + 1,
+                        endLine: range.upperBound,
                         text: meaningful,
                         vector: vector,
                         tokens: Self.tokens(path + "\n" + meaningful),
@@ -556,8 +583,6 @@ actor SemanticIndex {
                     ))
                 }
             }
-            if end >= lines.count { break }
-            start += max(window - overlap, 1)
         }
         return chunks
     }

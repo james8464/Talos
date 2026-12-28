@@ -2,6 +2,38 @@ import XCTest
 import TalosToolParser
 
 final class LongRunningStateTests: XCTestCase {
+    func testUnreadStatusSurvivesHistoryRoundTripAndClearsWithConversation() throws {
+        var chat = try JSONDecoder().decode(Session.self, from: Data(#"{"title":"Legacy"}"#.utf8))
+        XCTAssertFalse(chat.isUnread)
+        chat.isUnread = true
+        var restored = try JSONDecoder().decode(Session.self, from: JSONEncoder().encode(chat))
+        XCTAssertEqual(restored, chat)
+        XCTAssertTrue(restored.needsAttention)
+        restored.clearConversation()
+        XCTAssertFalse(restored.needsAttention)
+    }
+
+    func testAttentionCyclesAcrossProjectsIgnoringCurrentAndArchivedChats() {
+        var unread = Session(title: "New reply", projectPath: "/a")
+        unread.isUnread = true
+        var archived = Session(title: "Archived", archived: true)
+        archived.isUnread = true
+        var waiting = Session(title: "Approval", projectPath: "/b")
+        waiting.runCheckpoint = RunCheckpoint()
+        waiting.runCheckpoint?.transition(to: .waitingForApproval)
+        let chats = [unread, archived, Session(title: "Read"), waiting]
+        XCTAssertNil(Session.nextAttentionID(in: [], after: nil))
+        XCTAssertEqual(Session.nextAttentionID(in: chats, after: nil), unread.id)
+        XCTAssertEqual(Session.nextAttentionID(in: chats, after: UUID()), unread.id)
+        XCTAssertEqual(Session.nextAttentionID(in: chats, after: unread.id), waiting.id)
+        XCTAssertEqual(Session.nextAttentionID(in: chats, after: waiting.id), unread.id)
+        XCTAssertNil(Session.nextAttentionID(in: [archived, waiting], after: waiting.id))
+        waiting.runCheckpoint?.transition(to: .waitingForInput)
+        XCTAssertTrue(waiting.needsAttention)
+        waiting.runCheckpoint?.transition(to: .executingTool)
+        XCTAssertFalse(waiting.needsAttention)
+    }
+
     func testCuttingAConversationRestoresOnlyTheLastRetainedPlan() throws {
         let original = [PlanStep(title: "Inspect", status: .completed), PlanStep(title: "Verify", status: .inProgress)]
         let replacement = [PlanStep(title: "Later work")]
@@ -558,5 +590,73 @@ extension LongRunningStateTests {
         let local = ManagedPolicyLoader.load(url: url)
         XCTAssertEqual(local.policy?.network, false)
         XCTAssertFalse(local.verifiedSignature)
+    }
+}
+
+extension LongRunningStateTests {
+    func testPromptRecallUsesOnlyUserTextAndPreservesMultilineDraft() {
+        let first = ChatMessage(role: .user, text: "first")
+        let latest = ChatMessage(role: .user, text: "second\nline", attachments: ["/fixture/attachment"])
+        let messages = [first, ChatMessage(role: .assistant, text: "reply"), latest,
+                        ChatMessage(role: .tool, text: "receipt"), ChatMessage(role: .user, text: "  \n")]
+        var history = ComposerPromptHistory()
+        let draft = "  unfinished\nwork  "
+        XCTAssertNil(history.move(.next, draft: draft, messages: messages))
+        XCTAssertEqual(history.move(.previous, draft: draft, messages: messages), latest.text)
+        XCTAssertEqual(history.unsentDraft(replacing: latest.text), draft)
+        XCTAssertNil(history.unsentDraft(replacing: "edited"))
+        XCTAssertEqual(history.move(.previous, draft: "edited", messages: messages), first.text)
+        XCTAssertNil(history.move(.previous, draft: first.text, messages: messages))
+        XCTAssertEqual(history.move(.next, draft: first.text, messages: messages), "edited")
+        XCTAssertEqual(history.move(.next, draft: "edited", messages: messages), draft)
+        XCTAssertNil(history.move(.next, draft: draft, messages: messages))
+        XCTAssertEqual(history.move(.previous, draft: "", messages: messages), latest.text)
+        XCTAssertEqual(history.move(.next, draft: latest.text, messages: messages), "")
+    }
+
+    func testPromptHistoryTracksDuplicateTurnsAndRestoresDraftIfHistoryChanges() {
+        var history = ComposerPromptHistory()
+        let messages = [ChatMessage(role: .user, text: "same"), ChatMessage(role: .user, text: "same")]
+        XCTAssertNil(history.move(.previous, draft: "draft", messages: []))
+        XCTAssertEqual(history.move(.previous, draft: "draft", messages: messages), "same")
+        XCTAssertEqual(history.move(.previous, draft: "same", messages: messages), "same")
+        XCTAssertNil(history.move(.previous, draft: "same", messages: messages))
+        XCTAssertEqual(history.move(.next, draft: "same", messages: []), "draft")
+    }
+}
+
+extension LongRunningStateTests {
+    func testChatShortcutsUseSidebarOrderAndRecentActivityAcrossProjects() {
+        let projects = [Project(path: "/a", name: "Alpha"), Project(path: "/b", name: "Beta")]
+        func chat(_ title: String, _ path: String, _ time: Double) -> Session {
+            Session(title: title, projectPath: path, updatedAt: Date(timeIntervalSince1970: time))
+        }
+        var pin = chat("pinned", "/b", 2)
+        pin.isPinned = true
+        var archived = chat("archived", "/a", 20)
+        archived.archived = true
+        let older = (3...8).map { chat(String($0), "/a", Double($0)) }
+        let beta = chat("latest", "/b", 10)
+        let other = chat("other", "/unknown", 9)
+        let sessions = older + [beta, other, pin, archived]
+        let menu = SidebarChats(sessions: sessions, projects: projects, search: "", showArchived: true,
+                                expanded: ["/a"], showingAll: []).navigation
+        XCTAssertEqual(menu.visible.map(\.title), ["pinned", "8", "7", "6", "5", "4", "other", "archived"])
+        XCTAssertEqual(menu.recent.map(\.title), ["latest", "other", "8", "7", "6", "5"])
+        XCTAssertEqual(menu.adjacent(to: archived.id, forward: true), pin.id)
+        XCTAssertEqual(menu.adjacent(to: pin.id, forward: false), archived.id)
+        XCTAssertEqual(menu.adjacent(to: beta.id, forward: true), pin.id)
+        XCTAssertEqual(menu.adjacent(to: nil, forward: false), archived.id)
+
+        let expanded = SidebarChats(sessions: sessions, projects: projects, search: "", showArchived: false,
+                                    expanded: ["/a", "/b"], showingAll: ["/a"]).navigation
+        XCTAssertEqual(expanded.visible.map(\.title), ["pinned", "8", "7", "6", "5", "4", "3", "latest", "other"])
+        let search = SidebarChats(sessions: sessions, projects: projects, search: "alpha", showArchived: false,
+                                  expanded: [], showingAll: []).navigation
+        XCTAssertEqual(search.visible.map(\.title), ["8", "7", "6", "5", "4", "3"])
+        let empty = SidebarChats(sessions: sessions, projects: projects, search: "missing", showArchived: true,
+                                 expanded: [], showingAll: []).navigation
+        XCTAssertNil(empty.adjacent(to: nil, forward: true))
+        XCTAssertTrue(empty.recent.isEmpty)
     }
 }

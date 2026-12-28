@@ -2,6 +2,15 @@ import SwiftUI
 import AppKit
 import UniformTypeIdentifiers
 
+struct SmallModelWarning: View {
+    var body: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text("Small model").fontWeight(.semibold)
+            Text("The model’s performance is separate from Talos. Smaller models may miss steps, make mistakes or skip tools.")
+        }
+    }
+}
+
 struct ComposerView: View {
     @EnvironmentObject private var model: AppModel
     @Binding var draft: String
@@ -10,7 +19,8 @@ struct ComposerView: View {
     @Environment(\.scenePhase) private var phase
     @State private var unavailable = false
     @State private var importing = false
-    @State private var dismissedNotice: ModelChoice?
+    @State private var dismissedNotice = false
+    @State private var promptHistory = ComposerPromptHistory()
     @StateObject private var dictation = DictationController()
     @State private var dictationBase = ""
     @State private var dropTargeted = false
@@ -25,6 +35,14 @@ struct ComposerView: View {
     }
 
     var body: some View {
+        if let side = model.sideChat, side.sessionID == model.selectedID {
+            SideChatView(chat: side).id(side.id)
+        } else {
+            mainComposer
+        }
+    }
+
+    @ViewBuilder private var mainComposer: some View {
         let context = model.contextUsage
         let contextColor = Self.contextColor(fraction: context.fraction)
         VStack(spacing: 0) {
@@ -57,21 +75,30 @@ struct ComposerView: View {
                     .font(.caption)
                     .foregroundStyle(.secondary)
                 }
-                if let notice = model.localAgentNotice, dismissedNotice != model.choice, !model.isStreaming,
+                let small = model.isSmallModel(model.choice)
+                let notice = model.localAgentNotice
+                if (small || notice != nil), !dismissedNotice, !model.isStreaming,
                    model.selected?.runCheckpoint?.pauseReason != .missingFileAction {
                     HStack(alignment: .firstTextBaseline, spacing: 8) {
                         Image(systemName: "exclamationmark.triangle")
                             .foregroundStyle(.orange)
                             .accessibilityHidden(true)
-                        Text(notice.message)
-                            .fixedSize(horizontal: false, vertical: true)
+                        VStack(alignment: .leading, spacing: 2) {
+                            if small {
+                                SmallModelWarning()
+                            }
+                            if let notice, !small || notice == .unadvertised {
+                                Text(notice.message)
+                            }
+                        }
+                        .fixedSize(horizontal: false, vertical: true)
                         Spacer(minLength: 0)
                         Button("Change model") { model.showModelPicker = true }
-                        Button { dismissedNotice = model.choice } label: {
+                        Button { dismissedNotice = true } label: {
                             Image(systemName: "xmark")
                         }
-                        .accessibilityLabel("Dismiss local model warning")
-                        .help("Dismiss local model warning")
+                        .accessibilityLabel("Dismiss model warning")
+                        .help("Dismiss model warning")
                     }
                     .buttonStyle(.borderless)
                     .font(.caption)
@@ -135,9 +162,31 @@ struct ComposerView: View {
                     .font(.body)
                     .lineLimit(2...12)
                     .focused(composerFocused)
+                    .onKeyPress(keys: [.upArrow, .downArrow], phases: .down) { press in
+                        let modifiers = press.modifiers.intersection([.command, .option, .control, .shift])
+                        let previous = press.key == .upArrow
+                        guard modifiers == [.command, .option] || (modifiers.isEmpty && previous && draft.isEmpty),
+                              !dictation.isRecording, !model.submitting,
+                              (NSApp.keyWindow?.firstResponder as? NSTextView)?.hasMarkedText() != true,
+                              let session = model.selected,
+                              let text = promptHistory.move(previous ? .previous : .next, draft: draft,
+                                                            messages: session.messages) else { return .ignored }
+                        draft = text
+                        return .handled
+                    }
+                    .help("Press ↑ when empty to recall the last prompt. Use ⌥⌘↑ and ⌥⌘↓ to browse prompts.")
+                    .onChange(of: draft.isEmpty) {
+                        if draft.isEmpty { promptHistory = ComposerPromptHistory() }
+                    }
+                    .onDisappear {
+                        if model.sideChat == nil, let saved = promptHistory.unsentDraft(replacing: draft) { draft = saved }
+                    }
                     .onSubmit(send)
-                    .onChange(of: model.choice) { dismissedNotice = nil }
-                    .onChange(of: model.selectedID) { dismissedNotice = nil }
+                    .onChange(of: model.choice) { dismissedNotice = false }
+                    .onChange(of: model.selectedID) { dismissedNotice = false }
+                    .onChange(of: model.settings.localURL) { dismissedNotice = false }
+                    .onChange(of: small) { dismissedNotice = false }
+                    .onChange(of: notice == .unadvertised) { dismissedNotice = false }
                     .accessibilityLabel("Message")
 
                 if let error = dictation.error {

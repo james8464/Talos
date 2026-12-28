@@ -4,6 +4,7 @@ import AppKit
 struct MessageRow: View {
     @EnvironmentObject private var settings: SettingsStore
     let message: ChatMessage
+    var match: TranscriptMatch? = nil
     var onEdit: (() -> Void)? = nil
     var onRetry: (() -> Void)? = nil
     var onFork: (() -> Void)? = nil
@@ -12,7 +13,7 @@ struct MessageRow: View {
     var body: some View {
         Group {
             if message.role == .tool {
-                ToolCard(message: message)
+                ToolCard(message: message, match: match)
             } else if message.role == .user {
                 userRow
             } else {
@@ -97,7 +98,7 @@ struct MessageRow: View {
 
     private var messageText: some View {
         TranscriptMessageText(text: message.text, fontSize: settings.transcriptFontSize,
-                              speaker: roleTitle, rendersMarkdown: message.role == .assistant)
+                              speaker: roleTitle, rendersMarkdown: message.role == .assistant, match: match)
             .equatable()
     }
 
@@ -126,6 +127,7 @@ private struct ToolCard: View {
     @EnvironmentObject private var settings: SettingsStore
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let message: ChatMessage
+    let match: TranscriptMatch?
     @State private var expanded = false
 
     var body: some View {
@@ -136,7 +138,7 @@ private struct ToolCard: View {
                 }
                 if !message.text.isEmpty {
                     ScrollView([.horizontal, .vertical]) {
-                        Text(verbatim: message.text)
+                        (match?.highlighted(AttributedString(message.text)) ?? Text(verbatim: message.text))
                             .font(.system(size: max(11, settings.transcriptFontSize - 1), design: .monospaced))
                             .textSelection(.enabled)
                             .fixedSize(horizontal: true, vertical: true)
@@ -169,7 +171,9 @@ private struct ToolCard: View {
                 .font(.callout)
                 .foregroundStyle(.secondary)
                 .padding(.vertical, 4)
-                if !expanded, status != .succeeded, !message.text.isEmpty {
+                if !expanded, let match {
+                    match.preview.font(.callout.monospaced()).lineLimit(2).padding(.leading, 24)
+                } else if !expanded, status != .succeeded, !message.text.isEmpty {
                     Text(verbatim: String(message.text.prefix(240)))
                         .font(.callout)
                         .foregroundStyle(.secondary)

@@ -16,9 +16,13 @@ performance, fallback behavior, and limitations.
    scopes are matched at component boundaries.
 2. **Read and filter.** Files larger than 300 KB, binary files containing NUL
    bytes, non-UTF-8 files, and empty files are skipped.
-3. **Chunking.** Text is split into 40-line windows with a 10-line overlap, up
-   to 90 chunks per file. Chunks shorter than 40 meaningful characters or
-   without a letter are skipped. Each chunk keeps its path and start/end line.
+3. **Chunking.** The index plans windows across the file before generating
+   embeddings. A typical window spans 40 lines and overlaps the next by 10.
+   Longer files use wider windows to keep the final lines searchable within
+   the 160-chunk budget. Dense text can shorten a window or reduce its overlap
+   to stay within 4,000 characters. A line longer than that is skipped.
+   Windows need at least 80 characters, 40 after trimming whitespace, and a
+   letter. Each chunk keeps its path and start/end line.
 4. **Embedding.** The chunk is embedded locally with
    `NLEmbedding.wordEmbedding(for: .english)` (300 dimensions). Tokens are
    camel-case split, lowercased, looked up individually, and averaged into one
@@ -28,8 +32,8 @@ performance, fallback behavior, and limitations.
 5. **Caching.** Vectors live in an actor-isolated, in-memory index keyed by the
    resolved workspace path. Talos also stores them per file in a binary plist
    at `~/Library/Application Support/Talos/semantic-index/<sha256>.plist`, where
-   the hash is derived from the workspace path. File size and modification time
-   validate each entry on the next launch. Empty and binary files can have
+   the hash is derived from the workspace path. File size, inode and change
+   time validate each entry on the next launch. Empty and binary files can have
    zero-chunk entries so they do not force repeated indexing.
 6. **Query.** Talos embeds the query with the same model and ranks each
    matching chunk using the following signals.
@@ -167,17 +171,18 @@ specific file separately.
   the test suite.
 - Word lookups cover vocabulary that exists in the model; unknown identifiers
   still contribute through the lexical score.
-- Fixed 40-line windows can split functions, types, or markdown sections. The
-  embedded text is truncated to 1,500 characters.
-- Caps: 700 files, 300 KB per file, 90 chunks per file. Very large monorepos are
-  sampled, not fully indexed.
+- Windows can split functions, types, or markdown sections. Only the first
+  1,500 characters of each window contribute to its embedding. Lexical matching
+  and declaration extraction use the full window.
+- The index covers up to 700 files, 300 KB per file and 160 chunks per file.
+  Larger repositories may have files outside the index. Use `search_files` for
+  skipped lines, including minified code on lines over 4,000 characters.
 - The first-ever index for a workspace still costs the full build (7.3 s for
   the Talos corpus); persistence accelerates later launches and changed-file
   updates only.
 - The cache is local per workspace, not shared across workspaces, and grows
   with the indexed text. It is not compressed.
-- Stale detection compares file count, size and modification time. A
-  same-size edit that preserves the original timestamp can go undetected.
+- Stale detection compares file paths, sizes, inodes and nanosecond change times.
 - Cache format changes require a version bump; older caches are discarded.
 - Scores are relative ranking values, not calibrated confidence. A “no match”
   threshold is not applied; the top hits are always returned.

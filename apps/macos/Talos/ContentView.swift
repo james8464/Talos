@@ -178,6 +178,11 @@ struct ContentView: View {
                 .environmentObject(model)
                 .environment(\.layoutDirection, resolvedLayoutDirection)
         }
+        .sheet(isPresented: $model.showReasoningPicker) {
+            ReasoningPicker()
+                .environmentObject(model)
+                .environment(\.layoutDirection, resolvedLayoutDirection)
+        }
         .sheet(isPresented: $model.showHelp) {
             HelpView()
                 .environmentObject(model)
@@ -190,7 +195,7 @@ struct ContentView: View {
                 .environment(\.layoutDirection, resolvedLayoutDirection)
         }
         .sheet(isPresented: $model.showProjectBrowser) {
-            ProjectBrowserView()
+            ProjectBrowserView(draftForSession: { draft(for: $0).text })
                 .environmentObject(model)
                 .environmentObject(model.settings)
                 .environmentObject(model.usage)
@@ -209,7 +214,7 @@ struct ContentView: View {
             #endif
         }
         .sheet(isPresented: $model.showGitPanel) {
-            GitPanelView()
+            GitPanelView(draftForSession: { draft(for: $0).text })
                 .environmentObject(model)
                 .environmentObject(model.settings)
         }
@@ -294,6 +299,10 @@ private struct ProjectMenu: View {
             Divider()
             Button("Open Folder…") { model.chooseProject() }
             Button("Browse Files…") { model.showProjectBrowser = true }
+            Button(LocalizedStringKey(model.projectTerminal == nil ? "Project terminal" : "Close terminal")) {
+                model.toggleProjectTerminal()
+            }
+            .disabled(model.projectTerminal == nil && !model.canOpenProjectTerminal)
             Button("New Worktree…") { model.showWorktreeSheet = true }
             Button("Manage Worktrees…") { model.showWorktrees = true }
             Button("Review Changes…") { model.showGitPanel = true }
@@ -328,16 +337,42 @@ private struct HelpView: View {
     @Environment(\.openSettings) private var openSettings
 
     private let shortcuts: [(String, String)] = [
-        (String(localized: "New task"), "⌘N"),
-        (String(localized: "Quick switch"), "⌘K"),
-        (String(localized: "Next / previous task"), "⌘] / ⌘["),
-        (String(localized: "Send message"), "Return"),
+        (String(localized: "New chat"), "⌘N"),
+        (String(localized: "New Window"), "⇧⌘N"),
+        (String(localized: "Quick switch"), "⌘K / ⇧⌘P"),
+        (String(localized: "Side Chat…"), "⌥⌘S"),
+        (String(localized: "Next / previous chat in project"), "⌘] / ⌘["),
+        (String(localized: "Next / previous chat in sidebar"), "⌥⌘→ / ⌥⌘←"),
+        (String(localized: "Sidebar Chats"), "⌘1–9"),
+        (String(localized: "Recent Chats"), "⌥⌘1–6"),
+        (String(localized: "Next chat needing attention"), "⌥⌘A"),
+        (String(localized: "Mark as read / unread"), "⇧⌘U"),
+        (String(localized: "Clear all unread indicators"), "⇧Esc"),
+        (String(localized: "Pin / unpin chat"), "⌥⌘P"),
+        (String(localized: "Rename chat"), "⌥⌘R"),
+        (String(localized: "Archive chat"), "⇧⌘A"),
+        (String(localized: "Find in chat"), "⌘F"),
+        (String(localized: "Find Next"), "⌘G"),
+        (String(localized: "Find Previous"), "⌥⌘G"),
+        (String(localized: "Send message"), "↩"),
+        (String(localized: "Recall last prompt when empty"), "↑"),
+        (String(localized: "Previous / next prompt"), "⌥⌘↑ / ⌥⌘↓"),
         (String(localized: "Stop response"), "⌘."),
-        (String(localized: "Compact conversation"), "⌘⇧K"),
-        (String(localized: "Review changes"), "⌘⇧G"),
-        (String(localized: "Choose model"), "⌘⇧M"),
-        (String(localized: "Show / hide inspector"), "⌘⌥I"),
+        (String(localized: "Compact conversation"), "⇧⌘K"),
+        (String(localized: "Choose model"), "⇧⌘M"),
+        (String(localized: "Reasoning effort"), "⌃⇧M"),
+        (String(localized: "Open folder"), "⌘O"),
+        (String(localized: "Search project files"), "⌘P"),
+        (String(localized: "Browse Project Files…"), "⇧⌘O"),
+        (String(localized: "Copy Working Directory"), "⇧⌘C"),
+        (String(localized: "Project terminal"), "⌃`"),
+        (String(localized: "Review changes"), "⇧⌘G"),
+        (String(localized: "Show / hide sidebar"), "⌃⌘S"),
+        (String(localized: "Show / hide inspector"), "⌥⌘I"),
+        (String(localized: "Transcript text size"), "⌘+ / ⌘−"),
+        (String(localized: "Reset Transcript Text Size"), "⌘0"),
         (String(localized: "Settings"), "⌘,"),
+        (String(localized: "Talos Help"), "⌘?"),
     ]
 
     var body: some View {
@@ -706,6 +741,132 @@ private struct QuickSwitcher: View {
     }
 }
 
+// The focused window owns its search, so a command never navigates another chat.
+@MainActor
+private final class TranscriptFinder: ObservableObject {
+    @Published var focusRequest: UUID?
+    @Published var query = "" {
+        didSet { results = TranscriptFindResults() }
+    }
+    @Published var results = TranscriptFindResults()
+
+    func close() {
+        focusRequest = nil
+        query = ""
+    }
+}
+
+struct TranscriptFindCommands: Commands {
+    @FocusedObject private var finder: TranscriptFinder?
+
+    var body: some Commands {
+        CommandGroup(before: .textEditing) {
+            Button("Find in Chat…") { finder?.focusRequest = UUID() }
+                .keyboardShortcut("f", modifiers: .command)
+                .disabled(finder == nil)
+            Button("Find Next") { finder?.results.move(by: 1) }
+                .keyboardShortcut("g", modifiers: .command)
+                .disabled(finder?.results.current == nil)
+            Button("Find Previous") { finder?.results.move(by: -1) }
+                .keyboardShortcut("g", modifiers: [.command, .option])
+                .disabled(finder?.results.current == nil)
+            Divider()
+        }
+    }
+}
+
+private struct TranscriptFindBar: View {
+    @ObservedObject var finder: TranscriptFinder
+    let messages: [ChatMessage]
+    let close: () -> Void
+    @FocusState private var fieldFocused: Bool
+    @State private var searching = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 5) {
+            HStack(spacing: 10) {
+                Image(systemName: "magnifyingglass").foregroundStyle(.secondary).accessibilityHidden(true)
+                TextField("Find in chat", text: $finder.query)
+                    .accessibilityIdentifier("transcript-find")
+                    .textFieldStyle(.plain)
+                    .focused($fieldFocused)
+                    .onSubmit { finder.results.move(by: 1) }
+                    .onExitCommand(perform: close)
+                    .task(id: finder.focusRequest) { fieldFocused = true }
+                if let _ = finder.results.current {
+                    Text(verbatim: "\(finder.results.index + 1) / \(finder.results.count)\(finder.results.truncated ? "+" : "")")
+                        .monospacedDigit()
+                        .foregroundStyle(.secondary)
+                } else if searching {
+                    ProgressView().controlSize(.mini)
+                } else if !finder.query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    Text("No matches").foregroundStyle(.secondary)
+                }
+                Group {
+                    Button { finder.results.move(by: -1) } label: {
+                        Label("Find Previous", systemImage: "chevron.up")
+                    }
+                    .help("Find Previous")
+                    Button { finder.results.move(by: 1) } label: {
+                        Label("Find Next", systemImage: "chevron.down")
+                    }
+                    .help("Find Next")
+                }
+                .disabled(finder.results.current == nil)
+                Button(action: close) {
+                    Label("Close Find", systemImage: "xmark")
+                }
+                .help("Close Find")
+                .keyboardShortcut(.cancelAction)
+            }
+            .buttonStyle(.borderless)
+            .labelStyle(.iconOnly)
+            if let match = finder.results.current {
+                match.preview.font(.callout).lineLimit(1).foregroundStyle(.secondary)
+            }
+        }
+        .padding(.horizontal, 24)
+        .padding(.vertical, 10)
+        .overlay(alignment: .bottom) { Divider() }
+        .task(id: request) { await search() }
+    }
+
+    // Recheck when a response completes instead of reparsing the whole chat for each token.
+    private struct Request: Equatable {
+        let query: String
+        let count: Int
+        let tailID: UUID?
+        let completedText: String?
+    }
+
+    private var request: Request {
+        let tail = messages.last
+        return Request(query: finder.query, count: messages.count, tailID: tail?.id,
+                       completedText: tail?.isStreaming == true ? nil : tail?.text)
+    }
+
+    private func search() async {
+        let query = finder.query
+        searching = !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        guard searching else { return }
+        try? await Task.sleep(for: .milliseconds(120))
+        guard !Task.isCancelled else { return }
+        let work = Task.detached(priority: .userInitiated) { [messages] in
+            TranscriptFindResults.search(query, in: messages)
+        }
+        var results = await withTaskCancellationHandler {
+            await work.value
+        } onCancel: {
+            work.cancel()
+        }
+        guard !Task.isCancelled, query == finder.query else { return }
+        let index = finder.results.index
+        if index < results.count { results.move(by: index) }
+        finder.results = results
+        searching = false
+    }
+}
+
 private struct TaskView: View {
     @EnvironmentObject private var model: AppModel
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -713,11 +874,18 @@ private struct TaskView: View {
     @Binding var draft: String
     @Binding var attachments: [URL]
     @State private var followsLatest = true
+    @StateObject private var finder = TranscriptFinder()
     private let bottomID = "transcript-bottom"
     var composerFocused: FocusState<Bool>.Binding
 
     var body: some View {
         VStack(spacing: 0) {
+            if finder.focusRequest != nil {
+                TranscriptFindBar(finder: finder, messages: session.messages) {
+                    finder.close()
+                    composerFocused.wrappedValue = true
+                }
+            }
             RunRecoveryBar(session: session)
             if !session.plan.isEmpty {
                 PlanStrip(plan: session.plan)
@@ -732,8 +900,14 @@ private struct TaskView: View {
                 AmbientSuggestionBar()
                 ComposerView(draft: $draft, composerFocused: composerFocused, attachments: $attachments)
             }
+            if let terminal = model.projectTerminal, terminal.chatID == session.id {
+                Divider()
+                ProjectTerminalPanel(terminal: terminal)
+                    .onChange(of: session.projectPath) { model.closeProjectTerminal() }
+            }
         }
         .background(Color(nsColor: .textBackgroundColor))
+        .focusedSceneObject(finder)
         .task(id: session.id) {
             composerFocused.wrappedValue = false
             await Task.yield()
@@ -755,6 +929,7 @@ private struct TaskView: View {
                         ForEach(visibleMessages) { message in
                             MessageRow(
                                 message: message,
+                                match: finder.results.current?.messageID == message.id ? finder.results.current : nil,
                                 onEdit: message.role == .user ? {
                                     model.editMessage(session.id, message.id)
                                 } : nil,
@@ -779,13 +954,20 @@ private struct TaskView: View {
                 })
             }
             .onAppear { proxy.scrollTo(bottomID, anchor: .bottom) }
+            .onChange(of: finder.results.current) { _, match in
+                guard let match else { return }
+                followsLatest = false
+                proxy.scrollTo(match.messageID, anchor: .center)
+            }
             .onChange(of: transcriptTail) { old, new in
+                guard finder.results.current == nil else { return }
                 if old.id != new.id && session.messages.last?.role == .user { followsLatest = true }
                 if followsLatest { proxy.scrollTo(bottomID, anchor: .bottom) }
             }
             .overlay(alignment: .bottom) {
                 if !followsLatest && !session.messages.isEmpty {
                     Button {
+                        if finder.focusRequest != nil { finder.close() }
                         followsLatest = true
                         withAnimation(reduceMotion ? nil : .easeOut(duration: 0.2)) {
                             proxy.scrollTo(bottomID, anchor: .bottom)

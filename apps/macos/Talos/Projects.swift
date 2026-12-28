@@ -29,26 +29,26 @@ enum ProjectFileTree {
         guard depth < maxDepth, count < maxEntries else { return [] }
         guard let urls = try? FileManager.default.contentsOfDirectory(
             at: directory,
-            includingPropertiesForKeys: [.isDirectoryKey],
+            includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey],
             options: []
         ) else {
             return []
         }
 
-        let sorted = urls
-            .filter { !skippedNames.contains($0.lastPathComponent) }
-            .sorted { lhs, rhs in
-                let lhsDirectory = (try? lhs.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? false
-                let rhsDirectory = (try? rhs.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? false
-                if lhsDirectory != rhsDirectory { return lhsDirectory }
-                return lhs.lastPathComponent.localizedStandardCompare(rhs.lastPathComponent) == .orderedAscending
-            }
+        let sorted = urls.compactMap { url -> (url: URL, isDirectory: Bool)? in
+            guard !skippedNames.contains(url.lastPathComponent),
+                  let info = try? url.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey]),
+                  info.isSymbolicLink == false else { return nil }
+            return (url, info.isDirectory == true)
+        }.sorted { lhs, rhs in
+            if lhs.isDirectory != rhs.isDirectory { return lhs.isDirectory }
+            return lhs.url.lastPathComponent.localizedStandardCompare(rhs.url.lastPathComponent) == .orderedAscending
+        }
 
         var nodes: [FileNode] = []
-        for url in sorted {
+        for (url, isDirectory) in sorted {
             guard count < maxEntries else { break }
             count += 1
-            let isDirectory = (try? url.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? false
             if isDirectory {
                 nodes.append(FileNode(
                     url: url,
@@ -73,6 +73,101 @@ enum ProjectFileTree {
         let path = url.standardizedFileURL.path
         guard path == rootPath || path.hasPrefix(rootPath + "/") else { return path }
         return String(path.dropFirst(rootPath.count)).trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+    }
+
+    static func insertingReference(to url: URL, in root: URL, draft: String) -> String? {
+        // Revalidate at insertion. The on-screen index can outlive a file rename or replacement.
+        let file = URL(fileURLWithPath: url.path, isDirectory: false)
+        let path = relativePath(of: file, in: root)
+        guard !path.isEmpty, !path.hasPrefix("/"), WorkspacePath.contains(file, in: root),
+              let info = try? file.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey]),
+              info.isRegularFile == true, info.isSymbolicLink == false else { return nil }
+        let separator = draft.isEmpty || draft.last?.isWhitespace == true ? "" : " "
+        return draft + separator + String(reflecting: path)
+    }
+}
+
+/// A local, names-only index scoped to one browser sheet. The outline's depth
+/// and node limits are for rendering and would silently miss deeply nested files.
+actor ProjectFileSearch {
+    struct Results: Sendable {
+        let paths: [String]
+        let partial: Bool
+        let hasMore: Bool
+    }
+
+    private let maxEntries: Int
+    private var indexedRoot: URL?
+    private var entries: [(path: String, folded: String)] = []
+    private var partial = false
+
+    init(maxEntries: Int = 100_000) {
+        self.maxEntries = maxEntries
+    }
+
+    func results(in root: URL, matching query: String, limit: Int = 100) throws -> Results {
+        let needle = Self.fold(query.trimmingCharacters(in: .whitespacesAndNewlines))
+        guard !needle.isEmpty, limit > 0 else {
+            return Results(paths: [], partial: false, hasMore: false)
+        }
+        if indexedRoot != root { try index(root) }
+        // Keep only the best matches from each rank, even for single-letter queries.
+        var buckets = Array(repeating: [String](), count: 4)
+        var count = 0
+        for (path, folded) in entries {
+            try Task.checkCancellation()
+            guard folded.contains(needle) else { continue }
+            let start = folded.lastIndex(of: "/").map { folded.index(after: $0) } ?? folded.startIndex
+            let name = folded[start...]
+            let rank: Int
+            if name == needle || folded == needle { rank = 0 }
+            else if name.hasPrefix(needle) { rank = 1 }
+            else if name.contains(needle) { rank = 2 }
+            else { rank = 3 }
+            if buckets[rank].count < limit { buckets[rank].append(path) }
+            count += 1
+        }
+        return Results(paths: Array(buckets.joined().prefix(limit)), partial: partial, hasMore: count > limit)
+    }
+
+    private static func fold(_ text: String) -> String {
+        text.folding(options: [.caseInsensitive, .diacriticInsensitive], locale: nil)
+    }
+
+    private func index(_ root: URL) throws {
+        let keys: Set<URLResourceKey> = [.isRegularFileKey, .isSymbolicLinkKey]
+        var incomplete = false
+        guard let walker = FileManager.default.enumerator(
+            at: root, includingPropertiesForKeys: Array(keys),
+            options: [.skipsHiddenFiles, .skipsPackageDescendants],
+            errorHandler: { _, _ in incomplete = true; return true }
+        ) else { throw CocoaError(.fileReadNoPermission) }
+        var files: [(path: String, folded: String)] = []
+        var visited = 0
+        for case let url as URL in walker {
+            try Task.checkCancellation()
+            guard visited < maxEntries else { incomplete = true; break }
+            visited += 1
+            if ProjectFileTree.skippedNames.contains(url.lastPathComponent) {
+                walker.skipDescendants()
+                continue
+            }
+            guard let info = try? url.resourceValues(forKeys: keys) else {
+                incomplete = true
+                walker.skipDescendants()
+                continue
+            }
+            guard info.isSymbolicLink == false else {
+                walker.skipDescendants()
+                continue
+            }
+            guard info.isRegularFile == true else { continue }
+            let path = url.pathComponents.suffix(walker.level).joined(separator: "/")
+            files.append((path, Self.fold(path)))
+        }
+        entries = files.sorted { $0.path < $1.path }
+        partial = incomplete
+        indexedRoot = root
     }
 }
 

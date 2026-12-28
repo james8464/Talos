@@ -2,7 +2,7 @@
 
 Talos is a Mac client for Ollama, OpenAI, Anthropic, Gemini and OpenCode Go. Each answer shows which model wrote it. Talos adds no persona. It supplies tool instructions, any applicable project guidance and enabled memories.
 
-[Build on macOS](#build) · [Projects and tools](#projects-and-tools) · [Privacy](#privacy)
+[Build on macOS](#build) · [Projects and tools](#projects-and-tools) · [Codex feature guide](CODEX_PARITY.md) · [Privacy](#privacy)
 
 ## Compare two models
 
@@ -173,7 +173,7 @@ settings disable background token counting and request a five-second
 model keep-alive to reduce competition for memory.
 
 `make agent-workflows` checks staged review, planning, a manual project skill,
-a question and answer, mid-run steering and goal verification. `make agent-transports`
+a question and answer, a temporary side chat, mid-run steering and goal verification. `make agent-transports`
 streams the same kind of randomized task through the Chat Completions, Responses
 and Messages interfaces exposed by local Ollama. Both use `LIVE_MODEL` and run
 in isolated temporary homes. They do not authenticate to hosted model services.
@@ -238,11 +238,20 @@ Hosted provider tests use fixtures. Check compatibility with your model.
 
 ## Local model reliability
 
-Agent mode shows a dismissible warning when you choose an Ollama model.
-The warning reflects the tool support Ollama advertises. A model can advertise
-tools and still skip a call. Use **Change model** to open the picker, or
-check the tool results and file diff before relying on an answer. Chat only
-hides the warning.
+The model writes the reply and chooses which tools to request. Talos runs
+approved actions and reports their results. A smaller model may miss a step
+or describe a change it never made. Check the tool results, diff and tests.
+
+**Small model** appears in the model picker, composer and side chat when
+Talos can identify a model with up to 8 billion parameters. The size is a
+rule of thumb, not a benchmark. Talos prefers Ollama’s reported total size,
+then its installed model catalog, then an explicit tag such as `4b` or
+`350M`. It never infers a size from download bytes, quantization or “mini.”
+
+The composer warning appears in Chat, Plan and Agent. Dismiss it or use
+**Change model** to open the picker. Talos never changes the model for you.
+Plan and Agent also report local tool support. An advertised capability
+cannot guarantee that a particular call will succeed.
 
 If a local model refuses an explicit file request or promises a pending
 read without starting a tool, Talos can ask for a corrected call once
@@ -250,6 +259,25 @@ within the current step budget. A second text-only answer pauses the run.
 Select a model and press **Continue** to resume. Talos keeps the original
 approval settings and never changes providers automatically. Detection
 covers common English phrasing and can miss other wording.
+
+## Working across chats
+
+- **⌥⌘S** or `/side` opens a temporary conversation. Use `/side <question>`
+  to ask immediately. It starts without the main transcript. To share a limited
+  snapshot, open it first and check **Include recent messages** before sending.
+  Talos includes up to eight recent completed user and assistant messages
+  within 8 KiB. It excludes tool results, attachments and command reports.
+  The selected provider receives the question. Prompt hooks apply and usage
+  counts toward totals. Closing or switching chats discards the side thread.
+- **⌘F** finds text in the current transcript, including rendered replies,
+  code and tool results. **⌘G** advances, **⌥⌘G** goes back and **Escape**
+  closes search. **⌘K** or **⇧⌘P** opens Quick Switch.
+- **⌥⌘A** moves to the next chat needing attention. **⇧⌘U** toggles unread
+  state and **⇧Escape** clears indicators. Pending requests stay pending.
+- **↑** in an empty composer recalls a prompt. **⌥⌘↑** and **⌥⌘↓** browse
+  earlier text and return to the draft. Attachments stay as they are.
+- **⌃⇧M** or `/reasoning` shows options supported by the selected model.
+  The Help menu lists chat, project and text size shortcuts.
 
 ## Concurrent chats and undo
 
@@ -325,6 +353,26 @@ because inference requests reject HTTP redirects.
 
 ## Projects and tools
 
+**⌘P** searches filenames and paths. Use the arrow keys and Return to
+preview a file, then **⌘Return** to add its quoted relative path to the
+draft. Use the attachment picker to share the actual contents. Search skips
+hidden items, symlinks, packages and selected dependency directories. It
+doesn’t parse `.gitignore`. It visits up to 100,000 entries and lists the
+best 100 matches.
+
+Open **Changes** with **⇧⌘G**. Staged and unstaged versions of a file are
+separate. Stage or unstage a file, or choose an individual hunk in an
+eligible text diff. Review comments go into the draft for you to check
+before sending. Talos won’t commit changes staged outside an open subfolder.
+
+Use **Control + grave accent** or `/terminal` in Agent mode to open the
+project shell. Commands run when you submit them, using the current shell,
+sandbox and network settings. The model has a separate terminal. This panel
+supports command output, Ctrl-L to clear it and **Interrupt** for a running
+command. Closing the panel, changing chats or changing shell permissions
+ends the session. Use a full terminal for interactive programs.
+
+
 For small edits, `write_file` accepts `old_text` and replacement `content`.
 The existing text must match exactly once in a workspace file up to 256 KiB.
 Without `old_text`, the tool writes the entire file. The approval window
@@ -355,6 +403,11 @@ Recording permissions.
 In Agent mode, enter `/goal-run` followed by the outcome and how to verify it.
 Use **Settings → Tools → Goal round limit** to choose 64, 256, 1,024 or
 4,096 rounds. A round can include multiple tools. The default is 256.
+Use **Pause goal** to stop at the current step. After pausing, **Continue**
+resumes the work. **Goal → Edit goal** starts a revised objective in the same
+conversation. **Clear goal** removes the checkpoint and keeps the transcript
+and files. If a tool’s result is uncertain, inspect its effects first.
+
 Increasing the limit can increase provider charges. The limit applies to
 new goals and manual continuations. Automatic recovery keeps the original
 limit and the number of rounds already used.

@@ -125,7 +125,9 @@ class Fixture(BaseHTTPRequestHandler):
             return self.fail_request(401)
         if self.path == "/api/show":
             capabilities = ["thinking", "tools"] if request["model"] in ("gemma4:12b", "fixture-specialist") else []
-            return self.respond({"capabilities": capabilities, "model_info": {"fixture.context_length": 65536}})
+            size = "3.8B" if request["model"] == "fixture" else "12B"
+            return self.respond({"capabilities": capabilities, "details": {"parameter_size": size},
+                                 "model_info": {"fixture.context_length": 65536}})
         if self.path != "/api/chat":
             return self.send_error(404)
         if request.get("stream") is False and request.get("options", {}).get("num_predict") == 1:
@@ -136,6 +138,25 @@ class Fixture(BaseHTTPRequestHandler):
             return self.respond({"message": {"content": ""}, "done": True, "prompt_eval_count": count})
         messages = request["messages"]
         contents = [message["content"] for message in messages]
+        if contents[-1].startswith("side fixture "):
+            assert not request.get("tools")
+            assert all(set(message) == {"role", "content"} for message in messages)
+            if contents[-1] == "side fixture one":
+                assert contents == ["side fixture one"]
+                text = "short explanation"
+            elif contents[-1] == "side fixture two":
+                assert contents == ["side fixture one", "short explanation", "side fixture two"]
+                self.server.side_done.set()
+                text = '```tool\n{"name":"write_file","arguments":{"path":"side.txt","content":"wrong"}}\n```'
+            elif contents[-1] == "side fixture context":
+                assert contents == ["main waiting", "finished main", "side fixture context"]
+                text = "saw main"
+            else:
+                raise AssertionError("Unexpected side chat request")
+            return self.respond({"message": {"content": text}, "done": True})
+        if contents[-1] == "main waiting":
+            assert self.server.side_done.wait(8)
+            return self.respond({"message": {"content": "finished main"}, "done": True})
         if contents[0].startswith("Update the running summary"):
             return self.compaction(request, contents[1])
         assert "fixture-guide" in contents[0]
@@ -169,6 +190,10 @@ class Fixture(BaseHTTPRequestHandler):
             return self.goal_response(contents)
         if contents[1].startswith("lineage source\n"):
             return self.branch_response(contents)
+        if last in ("initial objective", "revised objective"):
+            assert "This is a goal run." in contents[0]
+            text = '```tool\n{"name":"ask_user","arguments":{"question":"Continue?"}}\n```'
+            return self.respond({"message": {"content": text}, "done": True})
         if last == "counter sample":
             return self.respond({"message": {"content": "text only"}, "done": True})
         if contents[1].startswith("Use the Manual Check skill"):
@@ -327,6 +352,7 @@ if __name__ == "__main__":
                         binaries / "Talos.debug.dylib", "-Xlinker", "-rpath", "-Xlinker", binaries,
                         "-o", binary], check=True)
         server.home = Path(home)
+        server.side_done = threading.Event()
         server.events = Counter()
         server.empty_attempts = 0
         server.post_action_attempts = 0
