@@ -190,7 +190,7 @@ enum ToolPrompt {
             "",
             "Available tools:",
         ]
-        if context.enabledShell {
+        if context.enabledShell && !context.readOnly {
             lines.append("- shell: {\"command\":\"...\",\"timeout_seconds\":30} Run a zsh command in the workspace.")
             lines.append("- background_task: {\"action\":\"start\"|\"list\"|\"read\"|\"stop\", \"command\":\"...\", \"id\":\"...\", \"timeout_seconds\":3600} Start a tracked background zsh command, or inspect/stop one in this workspace. Returns a job ID immediately. Output is bounded and history persists; running commands stop on app exit.")
             lines.append("- terminal: {\"action\":\"run\"|\"send\"|\"read\"|\"interrupt\"|\"close\", ...} Use a persistent interactive zsh session. run takes command and timeout_seconds and keeps cwd, environment, and shell state between calls; send writes raw input for REPLs; read returns unread output; interrupt sends Ctrl-C; close ends the session.")
@@ -224,7 +224,9 @@ enum ToolPrompt {
             lines.append("- search_codebase: {\"query\":\"...\",\"limit\":8,\"path\":\".\"} Semantic search over the workspace using on-device embeddings. Use it to find concepts when you do not know the file or exact identifier; use search_files for exact strings. action \"status\" reports the index; action \"rebuild\" refreshes it.")
         }
         if context.enabledFileEdits && context.enabledLSP {
-            lines.append("- lsp: {\"action\":\"diagnostics\",\"path\":\".\"} Run a real language server. actions: diagnostics (file or directory), symbols (file), code_actions (file, line, character), apply_code_action (file, line, title), format (file). Use diagnostics after edits instead of guessing whether code compiles. Use code_actions at a diagnostic position to find fixes and refactors, then apply_code_action.")
+            let reads = "- lsp: {\"action\":\"diagnostics\",\"path\":\".\"} Run a language server. Actions: diagnostics (file or directory), symbols (file), code_actions (file, line, character)"
+            let edits = ", apply_code_action (file, line, character, title), format (file). Use diagnostics after edits to check for errors. Use code_actions at a diagnostic position to find fixes and refactors, then apply_code_action."
+            lines.append(reads + (context.readOnly || context.sandbox == .readOnly ? "." : edits))
         }
         if context.enabledPlan {
             lines.append("- update_plan: {\"steps\":[{\"title\":\"...\",\"status\":\"pending\"|\"in_progress\"|\"completed\"}]} Replace the task plan.")
@@ -442,6 +444,11 @@ enum DesktopPaste {
 
 struct ToolRunner: Sendable {
     let context: ToolContext
+    // Allow isolated runs without loading the user's job history or cache.
+    var backgroundCommands: BackgroundCommands?
+    var semanticIndex: SemanticIndex?
+    var webSession: URLSession?
+    var browserController: BrowserController?
     // A cooperating editor can use a private named pasteboard. This is never
     // supplied by a model or exposed as a tool argument.
     var inputPasteboardName: NSPasteboard.Name? = nil
@@ -543,7 +550,7 @@ struct ToolRunner: Sendable {
     private func runBackgroundTask(_ call: ToolCall) async -> ToolResult {
         guard context.enabledShell else { return .fail("Shell is disabled in Settings.") }
         let action = call.string("action") ?? "list"
-        let store = BackgroundCommands.shared
+        let store = backgroundCommands ?? .shared
         switch action {
         case "start":
             guard !context.readOnly, let command = call.string("command") else { return .denied("A writable task and a command are required.") }
@@ -622,10 +629,13 @@ struct ToolRunner: Sendable {
         let total = bytes.reduce(into: bytes.last == 10 || bytes.isEmpty ? 0 : 1) {
             if $1 == 10 { $0 += 1 }
         }
-        let byte = call.int("start_byte") ?? 1
-        guard byte >= 1, call.arguments["start_byte"] == nil || call.int("start_byte") != nil else {
-            return .fail("start_byte must be a positive 1-based byte offset in start_line.")
+        for key in ["start_line", "end_line", "start_byte"] where call.arguments[key] != nil {
+            guard let value = call.int(key), value > 0 else { return .fail("\(key) must be a positive integer.") }
+            if case .number(let raw) = call.arguments[key], Int(exactly: raw) == nil {
+                return .fail("\(key) must be a positive integer.")
+            }
         }
+        let byte = call.int("start_byte") ?? 1
         if total == 0 {
             guard byte == 1 else { return .fail("The file is empty.") }
             return .ok("\(url.path) (0 lines)" + guidance, attachment: url.path)
@@ -807,11 +817,9 @@ struct ToolRunner: Sendable {
             return .fail("create_document requires path and content.")
         }
         let format = call.string("format") ?? URL(fileURLWithPath: path).pathExtension
-        let relative: String
-        if path.hasPrefix("/") {
-            relative = ProjectFileTree.relativePath(of: URL(fileURLWithPath: path), in: workspaceURL)
-        } else {
-            relative = path
+        let relative = ProjectFileTree.relativePath(of: resolve(path), in: workspaceURL)
+        guard !relative.hasPrefix("/"), !relative.isEmpty, !path.hasSuffix("/") else {
+            return .fail("New files must stay inside the project folder.")
         }
         let url = resolve(relative)
         do {
@@ -1028,15 +1036,16 @@ struct ToolRunner: Sendable {
         guard context.enabledSemanticIndex, context.enabledFileEdits else {
             return .fail("Semantic codebase search is disabled in Settings.")
         }
+        let index = semanticIndex ?? .shared
         let action = (call.string("action") ?? "search").lowercased()
         switch action {
         case "status", "rebuild":
             do {
                 let status: SemanticIndexStatus
                 if action == "rebuild" {
-                    status = try await SemanticIndex.shared.rebuild(workspace: workspaceURL)
+                    status = try await index.rebuild(workspace: workspaceURL)
                 } else {
-                    status = await SemanticIndex.shared.status(workspace: workspaceURL)
+                    status = await index.status(workspace: workspaceURL)
                 }
                 var lines = [
                     "Workspace: \(status.workspace)",
@@ -1061,7 +1070,7 @@ struct ToolRunner: Sendable {
             let limit = min(max(call.int("limit") ?? 8, 1), 25)
             let prefix = call.string("path")
             do {
-                let result = try await SemanticIndex.shared.search(
+                let result = try await index.search(
                     query: query,
                     workspace: workspaceURL,
                     pathPrefix: prefix,
@@ -1092,15 +1101,17 @@ struct ToolRunner: Sendable {
         }
         let action = (call.string("action") ?? "run").lowercased()
         do {
-            let session = try await TerminalManager.shared.session(for: context.workspace, profile: sandboxProfile())
             try Task.checkCancellation()
+            func session() async throws -> TerminalSession {
+                try await TerminalManager.shared.session(for: context.workspace, profile: sandboxProfile())
+            }
             switch action {
             case "run":
                 guard let command = call.string("command"), !command.isEmpty else {
                     return .fail("terminal run requires a command.")
                 }
                 let timeout = min(max(call.int("timeout_seconds") ?? 30, 1), 120)
-                let result = try await session.run(command, timeout: TimeInterval(timeout))
+                let result = try await session().run(command, timeout: TimeInterval(timeout))
                 let body = truncate(result.output)
                 if result.timedOut {
                     return .fail(
@@ -1117,13 +1128,13 @@ struct ToolRunner: Sendable {
                 guard !text.isEmpty else {
                     return .fail("terminal send requires text.")
                 }
-                try await session.send(text)
+                try await session().send(text)
                 return .ok("Sent \(text.count) characters to the terminal.")
             case "read":
-                let text = await session.read()
+                let text = try await session().read()
                 return .ok(text.isEmpty ? "(no output)" : truncate(text))
             case "interrupt":
-                try await session.interrupt()
+                try await session().interrupt()
                 return .ok("Sent Ctrl-C to the terminal.")
             case "close":
                 await TerminalManager.shared.close(for: context.workspace)
@@ -1420,7 +1431,7 @@ struct ToolRunner: Sendable {
             guard let key = call.string("key"), !key.isEmpty else {
                 return .fail("computer key requires a key combination.")
             }
-            guard let parsed = parseKey(key) else {
+            guard let parsed = Self.parseKey(key) else {
                 return .fail("Unknown key combination '\(key)'.")
             }
             guard let focus = approvalFocus ?? DesktopApprovalFocus.capture(for: call),
@@ -1505,7 +1516,7 @@ struct ToolRunner: Sendable {
         ]
         let buttonName = call.string("button")?.lowercased() ?? "left"
         guard let (button, down, up, dragged) = buttons[buttonName],
-              let flags = modifierFlags(call.string("modifiers")?.split(separator: "+").map(String.init) ?? []) else {
+              let flags = Self.modifierFlags(call.string("modifiers")?.split(separator: "+").map(String.init) ?? []) else {
             return .fail("Use left, right or middle with valid modifier keys.")
         }
         let end = desktopPoint(call, xKey: "end_x", yKey: "end_y")
@@ -1586,9 +1597,10 @@ struct ToolRunner: Sendable {
         guard let action = call.string("action"), !action.isEmpty else {
             return .fail("browser requires an action.")
         }
+        let controller = browserController ?? .shared
         switch action {
         case "read":
-            return BrowserController.shared.read(
+            return controller.read(
                 query: call.string("query"),
                 offset: call.int("offset") ?? 0,
                 expectedURL: call.string("expected_url")
@@ -1597,20 +1609,20 @@ struct ToolRunner: Sendable {
             guard let index = call.int("index") else {
                 return .fail("browser click requires index. Run browser read first.")
             }
-            return BrowserController.shared.click(index: index, snapshot: call.string("snapshot_id"))
+            return controller.click(index: index, snapshot: call.string("snapshot_id"))
         case "type":
             guard let index = call.int("index"), let text = call.string("text") else {
                 return .fail("browser type requires index and text.")
             }
-            return await BrowserController.shared.type(index: index, text: text, snapshot: call.string("snapshot_id"))
+            return await controller.type(index: index, text: text, snapshot: call.string("snapshot_id"))
         case "navigate":
             guard let raw = call.string("url"), let url = URL(string: raw) else {
                 return .fail("browser navigate requires a URL.")
             }
-            return await BrowserController.shared.navigate(to: url)
+            return await controller.navigate(to: url)
         case "screenshot":
             ComputerActivityController.shared.hide()
-            return await BrowserController.shared.screenshot { bounds, path in
+            return await controller.screenshot { bounds, path in
                 let rectangle = "\(Int(bounds.minX)),\(Int(bounds.minY)),\(Int(bounds.width)),\(Int(bounds.height))"
                 let result = await Self.runProcessDirect(
                     "/usr/sbin/screencapture", ["-x", "-R" + rectangle, path.path],
@@ -1659,7 +1671,7 @@ struct ToolRunner: Sendable {
             var request = URLRequest(url: url)
             request.timeoutInterval = 30
             request.setValue("Talos/0.2", forHTTPHeaderField: "User-Agent")
-            let (data, response) = try await URLSession.shared.data(for: request)
+            let (data, response) = try await (webSession ?? .shared).data(for: request)
             guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
                 return .fail("The page returned an error.")
             }
@@ -1680,14 +1692,20 @@ struct ToolRunner: Sendable {
         }
         var components = URLComponents(string: "https://html.duckduckgo.com/html/")
         components?.queryItems = [URLQueryItem(name: "q", value: query)]
+        // Search providers decode a literal '+' as a space (for example C++).
+        let encodedQuery = components?.percentEncodedQuery
+        components?.percentEncodedQuery = encodedQuery?.replacingOccurrences(of: "+", with: "%2B")
         guard let url = components?.url else { return .fail("Could not build the search URL.") }
         do {
             var request = URLRequest(url: url)
             request.timeoutInterval = 30
             request.setValue("Talos/0.2", forHTTPHeaderField: "User-Agent")
-            let (data, _) = try await URLSession.shared.data(for: request)
+            let (data, response) = try await (webSession ?? .shared).data(for: request)
+            guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
+                return .fail("The search provider returned an error.")
+            }
             let html = String(decoding: data, as: UTF8.self)
-            let pattern = #"class="result__a"[^>]*href="([^"]+)"[^>]*>(.*?)</a>"#
+            let pattern = #"<a\b(?=[^>]*\bclass=["']result__a["'])[^>]*\bhref=["']([^"']+)["'][^>]*>(.*?)</a>"#
             let regex = try NSRegularExpression(pattern: pattern, options: [.dotMatchesLineSeparators, .caseInsensitive])
             let range = NSRange(html.startIndex..<html.endIndex, in: html)
             let matches = regex.matches(in: html, range: range).prefix(8)
@@ -1697,11 +1715,14 @@ struct ToolRunner: Sendable {
             let lines = matches.compactMap { match -> String? in
                 guard let linkRange = Range(match.range(at: 1), in: html),
                       let titleRange = Range(match.range(at: 2), in: html) else { return nil }
-                let link = decodeEntities(String(html[linkRange]))
+                let raw = decodeEntities(String(html[linkRange]))
+                guard let link = URL(string: raw, relativeTo: url)?.absoluteURL,
+                      ["http", "https"].contains(link.scheme?.lowercased()) else { return nil }
                 let title = stripHTML(String(html[titleRange]))
-                return "- \(title)\n  \(link)"
+                return "- \(title)\n  \(link.absoluteString)"
             }
-            return .ok(lines.joined(separator: "\n"))
+            guard !lines.isEmpty else { return .fail("No usable search results were returned.") }
+            return .ok(truncate(lines.joined(separator: "\n")))
         } catch {
             return .fail(error.localizedDescription)
         }
@@ -1868,10 +1889,8 @@ struct ToolRunner: Sendable {
 
     private func stripHTML(_ html: String) -> String {
         var text = html
-        text = text.replacingOccurrences(of: #"<script[\s\S]*?</script>"#, with: "", options: .regularExpression)
-        text = text.replacingOccurrences(of: #"<style[\s\S]*?</style>"#, with: "", options: .regularExpression)
-        text = text.replacingOccurrences(of: #"<br\s*/?>"#, with: "\n", options: .regularExpression)
-        text = text.replacingOccurrences(of: #"</p>"#, with: "\n", options: .regularExpression)
+        text = text.replacingOccurrences(of: #"(?i)<(script|style)\b[\s\S]*?</\1\s*>"#, with: "", options: .regularExpression)
+        text = text.replacingOccurrences(of: #"(?i)<br\s*/?>|</p>"#, with: "\n", options: .regularExpression)
         text = text.replacingOccurrences(of: #"<[^>]+>"#, with: " ", options: .regularExpression)
         text = decodeEntities(text)
         text = text.replacingOccurrences(of: #"[ \t]+"#, with: " ", options: .regularExpression)
@@ -1881,13 +1900,13 @@ struct ToolRunner: Sendable {
 
     private func decodeEntities(_ value: String) -> String {
         value
-            .replacingOccurrences(of: "&amp;", with: "&")
             .replacingOccurrences(of: "&lt;", with: "<")
             .replacingOccurrences(of: "&gt;", with: ">")
             .replacingOccurrences(of: "&quot;", with: "\"")
             .replacingOccurrences(of: "&#39;", with: "'")
             .replacingOccurrences(of: "&#x27;", with: "'")
             .replacingOccurrences(of: "&nbsp;", with: " ")
+            .replacingOccurrences(of: "&amp;", with: "&")
     }
 
     private func truncate(_ text: String) -> String {
@@ -1911,34 +1930,34 @@ struct ToolRunner: Sendable {
         return true
     }
 
-    private func parseKey(_ raw: String) -> (code: CGKeyCode, flags: CGEventFlags)? {
+    static func parseKey(_ raw: String) -> (code: CGKeyCode, flags: CGEventFlags)? {
         let parts = raw.lowercased()
             .replacingOccurrences(of: " ", with: "")
-            .split(separator: "+")
+            .split(separator: "+", omittingEmptySubsequences: false)
             .map(String.init)
-        guard let key = parts.last else { return nil }
-        guard let flags = modifierFlags(parts.dropLast()) else { return nil }
-        let codes: [String: CGKeyCode] = [
-            "return": 36, "enter": 36, "tab": 48, "space": 49, "escape": 53, "esc": 53,
-            "delete": 51, "backspace": 51, "left": 123, "right": 124, "down": 125, "up": 126,
-            "home": 115, "end": 119, "pageup": 116, "pagedown": 121,
-            "numpad0": 82, "numpad1": 83, "numpad2": 84, "numpad3": 85, "numpad4": 86,
-            "numpad5": 87, "numpad6": 88, "numpad7": 89, "numpad8": 91, "numpad9": 92,
-            "numpaddecimal": 65, "numpadenter": 76, "numpadplus": 69, "numpadminus": 78,
-            "f1": 122, "f2": 120, "f3": 99, "f4": 118, "f5": 96, "f6": 97, "f7": 98,
-            "f8": 100, "f9": 101, "f10": 109, "f11": 103, "f12": 111,
-            "a": 0, "s": 1, "d": 2, "f": 3, "h": 4, "g": 5, "z": 6, "x": 7, "c": 8, "v": 9,
-            "b": 11, "q": 12, "w": 13, "e": 14, "r": 15, "y": 16, "t": 17,
-            "1": 18, "2": 19, "3": 20, "4": 21, "6": 22, "5": 23, "=": 24, "9": 25,
-            "7": 26, "-": 27, "8": 28, "0": 29, "]": 30, "o": 31, "u": 32, "[": 33,
-            "i": 34, "p": 35, "l": 37, "j": 38, "'": 39, "k": 40, ";": 41, "\\": 42,
-            ",": 43, "/": 44, "n": 45, "m": 46, ".": 47, "`": 50,
-        ]
-        guard let code = codes[key] else { return nil }
+        guard let key = parts.last, let code = keyCodes[key],
+              let flags = modifierFlags(parts.dropLast()) else { return nil }
         return (code, flags)
     }
 
-    private func modifierFlags(_ modifiers: some Sequence<String>) -> CGEventFlags? {
+    private static let keyCodes: [String: CGKeyCode] = [
+        "return": 36, "enter": 36, "tab": 48, "space": 49, "escape": 53, "esc": 53,
+        "delete": 51, "backspace": 51, "left": 123, "right": 124, "down": 125, "up": 126,
+        "home": 115, "end": 119, "pageup": 116, "pagedown": 121,
+        "numpad0": 82, "numpad1": 83, "numpad2": 84, "numpad3": 85, "numpad4": 86,
+        "numpad5": 87, "numpad6": 88, "numpad7": 89, "numpad8": 91, "numpad9": 92,
+        "numpaddecimal": 65, "numpadenter": 76, "numpadplus": 69, "numpadminus": 78,
+        "f1": 122, "f2": 120, "f3": 99, "f4": 118, "f5": 96, "f6": 97, "f7": 98,
+        "f8": 100, "f9": 101, "f10": 109, "f11": 103, "f12": 111,
+        "a": 0, "s": 1, "d": 2, "f": 3, "h": 4, "g": 5, "z": 6, "x": 7, "c": 8, "v": 9,
+        "b": 11, "q": 12, "w": 13, "e": 14, "r": 15, "y": 16, "t": 17,
+        "1": 18, "2": 19, "3": 20, "4": 21, "6": 22, "5": 23, "=": 24, "9": 25,
+        "7": 26, "-": 27, "8": 28, "0": 29, "]": 30, "o": 31, "u": 32, "[": 33,
+        "i": 34, "p": 35, "l": 37, "j": 38, "'": 39, "k": 40, ";": 41, "\\": 42,
+        ",": 43, "/": 44, "n": 45, "m": 46, ".": 47, "`": 50,
+    ]
+
+    private static func modifierFlags(_ modifiers: some Sequence<String>) -> CGEventFlags? {
         var flags: CGEventFlags = []
         for modifier in modifiers {
             switch modifier.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {

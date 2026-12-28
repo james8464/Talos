@@ -850,11 +850,25 @@ final class ToolExecutionTests: XCTestCase {
             XCTAssertTrue(slow.timedOut)
             do { _ = try await session.run("printf overlap", timeout: 1); XCTFail("Must not overlap") }
             catch { XCTAssertTrue(error.localizedDescription.contains("already running")) }
-            try await Task.sleep(nanoseconds: 1_200_000_000)
-            let output = await session.read()
+            // Process scheduling and delivery of the completion marker can
+            // lag separately, especially on a busy CI worker.
+            let deadline = ContinuousClock.now + .seconds(8)
+            var output = ""
+            while ContinuousClock.now < deadline {
+                output = await session.read()
+                if output.contains("done") { break }
+                try await Task.sleep(for: .milliseconds(25))
+            }
             XCTAssertTrue(output.contains("done"), output)
-            let next = try await session.run("printf ready", timeout: 2)
-            XCTAssertEqual(next.output, "ready")
+            while true {
+                do {
+                    let next = try await session.run("printf ready", timeout: 2)
+                    XCTAssertEqual(next.output, "ready")
+                    break
+                } catch where error.localizedDescription.contains("already running") && ContinuousClock.now < deadline {
+                    try await Task.sleep(for: .milliseconds(25))
+                }
+            }
             await session.close()
         } catch { await session.close(); throw error }
     }

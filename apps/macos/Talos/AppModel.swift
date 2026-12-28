@@ -568,8 +568,19 @@ final class AppModel: ObservableObject {
     }
 
     private func handleSampling(_ request: MCPSamplingRequest) async -> MCPSamplingResult {
+        let revision = mcpRevision
+        let session = selectedID
+        let target = choice
+        let endpoint = providerEndpoint(for: target)
+        let credential = settings.key(for: target.provider)
+        func destinationIsCurrent() -> Bool {
+            !Task.isCancelled && mcpRevision == revision && managedPolicy?.allows(choice: target) != false &&
+                providerEndpoint(for: target) == endpoint && settings.key(for: target.provider) == credential
+        }
         if !samplingApprovedServers.contains(request.serverName) {
-            switch await requestSamplingApproval(request) {
+            let approval = await requestSamplingApproval(request)
+            guard destinationIsCurrent(), choice == target else { return .decline }
+            switch approval {
             case .deny:
                 return .decline
             case .once:
@@ -602,48 +613,45 @@ final class AppModel: ObservableObject {
         }
 
         var generation = settings.generation(reasoning: reasoningSelection)
+        let outputLimit = generation.maxTokens
         if let maxTokens = request.maxTokens, maxTokens > 0 {
             generation.maxTokens = min(maxTokens, generation.maxTokens)
         }
         if let temperature = request.temperature {
             generation.temperature = min(max(temperature, 0), 1.5)
         }
-        do {
-            let first = try await streamCompletion(
-                choice: choice,
-                messages: messages,
-                generation: generation
-            )
-            if let id = selectedID {
-                usage.record(first.1, provider: choice.provider, model: choice.id, sessionID: id)
+        // Empty-response retries must stay on the approved connection and model.
+        // Switching chats during generation must not transfer the usage charge.
+        func sample(_ generation: GenerationSettings) async throws -> String {
+            guard destinationIsCurrent() else {
+                throw ToolError.message(RunCheckpoint.PauseReason.destinationChanged.message)
             }
-            var text = first.0.trimmingCharacters(in: .whitespacesAndNewlines)
+            let (reply, tokens) = try await streamCompletion(choice: target, messages: messages, generation: generation)
+            if let session {
+                usage.record(tokens, provider: target.provider, model: target.id, sessionID: session)
+            }
+            return reply.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        do {
+            var text = try await sample(generation)
 
             // Small sampling budgets can be consumed entirely by reasoning on
             // modern models. Retry once with a larger budget instead of
             // returning an empty message to the server.
             if text.isEmpty,
                let requested = request.maxTokens,
-               requested < settings.speed.maxTokens {
+               requested < outputLimit {
                 var retry = generation
-                retry.maxTokens = min(settings.speed.maxTokens, max(requested * 4, 256))
+                retry.maxTokens = min(outputLimit, max(requested * 4, 256))
                 if retry.maxTokens > generation.maxTokens {
-                    let second = try await streamCompletion(
-                        choice: choice,
-                        messages: messages,
-                        generation: retry
-                    )
-                    if let id = selectedID {
-                        usage.record(second.1, provider: choice.provider, model: choice.id, sessionID: id)
-                    }
-                    text = second.0.trimmingCharacters(in: .whitespacesAndNewlines)
+                    text = try await sample(retry)
                 }
             }
 
             guard !text.isEmpty else {
                 return .failure("The model returned an empty sampling response.")
             }
-            return .accept(text: text, model: choice.id)
+            return .accept(text: text, model: target.id)
         } catch {
             return .failure("Sampling failed: \(error.localizedDescription)")
         }
@@ -1247,10 +1255,7 @@ final class AppModel: ObservableObject {
             error = message
             return .failure(ToolError.message(message))
         }
-        var prompt = trimmed
-        if !summary.contexts.isEmpty {
-            prompt += "\n\nHook context:\n" + summary.contexts.joined(separator: "\n")
-        }
+        let prompt = promptWithHooks(trimmed, summary)
 
         guard !Task.isCancelled, choice == requestedChoice, expected == destination(for: target.sessionID, choice: choice),
               sessions.first(where: { $0.id == snapshot.id }) == snapshot else {
@@ -1293,10 +1298,7 @@ final class AppModel: ObservableObject {
             error = message
             return .failure(ToolError.message(message))
         }
-        var prompt = plan.user.text
-        if !summary.contexts.isEmpty {
-            prompt += "\n\nHook context:\n" + summary.contexts.joined(separator: "\n")
-        }
+        let prompt = promptWithHooks(plan.user.text, summary)
         guard !Task.isCancelled, choice == requestedChoice, expected == destination(for: sessionID, choice: choice),
               sessions.first(where: { $0.id == snapshot.id }) == snapshot else {
             let message = String(localized: "The conversation changed. Try again.")
@@ -1550,6 +1552,13 @@ final class AppModel: ObservableObject {
         return summary
     }
 
+    private func promptWithHooks(_ text: String, _ summary: HookSummary) -> String {
+        guard !summary.contexts.isEmpty else { return text }
+        let suffix = "\n\nHook context:\n" + summary.contexts.joined(separator: "\n")
+        // Edits and retries can start from a message with the hook output already attached.
+        return text.hasSuffix(suffix) ? text : text + suffix
+    }
+
     private func runSessionHooks(_ event: HookEvent, sessionID: UUID) async {
         let summary = await runHooks(event, sessionID: sessionID)
         guard !summary.contexts.isEmpty,
@@ -1621,10 +1630,7 @@ final class AppModel: ObservableObject {
             error = String(localized: "The conversation changed. Try again.")
             return false
         }
-        var prompt = text
-        if !summary.contexts.isEmpty {
-            prompt += "\n\nHook context:\n" + summary.contexts.joined(separator: "\n")
-        }
+        let prompt = promptWithHooks(text, summary)
         submissions.remove(sessionID)
         let result = startRun(sessionID: sessionID, text: prompt, attachments: attachments, goalMode: goalMode, queued: queued)
         if case .failure(let failure) = result {
@@ -2989,10 +2995,7 @@ final class AppModel: ObservableObject {
             checkpointRun(sessionID, status: .paused, pauseReason: .destinationChanged)
             return false
         }
-        var prompt = item.text
-        if !summary.contexts.isEmpty {
-            prompt += "\n\nHook context:\n" + summary.contexts.joined(separator: "\n")
-        }
+        let prompt = promptWithHooks(item.text, summary)
         candidate.queue.removeFirst()
         candidate.messages.append(ChatMessage(role: .user, text: prompt, parentID: candidate.messages.last?.id))
         candidate.updatedAt = Date()

@@ -12,6 +12,11 @@ private struct Failure: Error {
 /// only a unique test pasteboard, and its image contains only its own NSView.
 @MainActor
 private final class Editor: NSTextView {
+    @objc func acknowledge(_ sender: NSButton) {
+        sender.title = "Acknowledged"
+        sender.isEnabled = false
+    }
+
     override func paste(_: Any?) {
         // Simulate an editor handling the queued shortcut after the caller
         // cancels. Restoring the previous pasteboard immediately is unsafe.
@@ -42,7 +47,10 @@ private final class Editor: NSTextView {
 @main
 @MainActor
 private struct DesktopSmoke {
+    static let fixtureURL = "https://desktop-fixture.invalid/editor"
+
     static func main() {
+        setbuf(stdout, nil)
         if CommandLine.arguments.last == "--editor" {
             launchEditor()
             return
@@ -58,6 +66,7 @@ private struct DesktopSmoke {
         // NSWorkspace refreshes foreground applications on the AppKit run loop.
         let app = NSApplication.shared
         app.setActivationPolicy(.prohibited)
+        print("Checking the isolated editor")
         Task {
             do {
                 try await checkEditor(identifier: CommandLine.arguments[2])
@@ -76,13 +85,27 @@ private struct DesktopSmoke {
     static func launchEditor() {
         let app = NSApplication.shared
         app.setActivationPolicy(.regular)
-        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 400, height: 100),
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 400, height: 140),
                               styleMask: [.titled], backing: .buffered, defer: false)
         window.title = "Talos desktop check"
         window.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+        let page = NSView(frame: NSRect(x: 0, y: 0, width: 400, height: 140))
+        page.setAccessibilityElement(true)
+        page.setAccessibilityRole(.init(rawValue: "AXWebArea"))
+        page.setAccessibilityDocument(fixtureURL)
+        page.setAccessibilityURL(URL(string: fixtureURL))
         let text = Editor(frame: NSRect(x: 10, y: 10, width: 380, height: 80))
         text.isRichText = false
-        window.contentView?.addSubview(text)
+        text.setAccessibilityLabel("Fixture input")
+        let title = NSTextField(labelWithString: "Isolated page text")
+        title.frame = NSRect(x: 10, y: 100, width: 175, height: 24)
+        let button = NSButton(title: "Confirm fixture", target: text, action: #selector(Editor.acknowledge(_:)))
+        button.frame = NSRect(x: 200, y: 95, width: 180, height: 36)
+        page.addSubview(title)
+        page.addSubview(text)
+        page.addSubview(button)
+        page.setAccessibilityChildren([title, text, button])
+        window.contentView?.addSubview(page)
         window.center()
         DispatchQueue.main.async {
             window.makeKeyAndOrderFront(nil)
@@ -90,7 +113,7 @@ private struct DesktopSmoke {
             app.activate()
         }
         // A crashed test runner must not leave a window alive.
-        Timer.scheduledTimer(withTimeInterval: 40, repeats: false) { _ in exit(1) }
+        Timer.scheduledTimer(withTimeInterval: 75, repeats: false) { _ in exit(1) }
         withExtendedLifetime(window) { app.run() }
     }
 
@@ -154,6 +177,7 @@ private struct DesktopSmoke {
         }
         let app = AXUIElementCreateApplication(pid)
         AXUIElementSetMessagingTimeout(app, 1)
+        print("Waiting for fixture focus")
         // AppKit may only expose a focused text area after activation.
         // Wait for launch before asking the original foreground app to yield.
         try await wait("Editor did not launch", timeoutAfter: .seconds(10)) {
@@ -305,6 +329,93 @@ private struct DesktopSmoke {
             throw Failure("A newer clipboard was overwritten")
         }
         print("PASS delayed paste leaves a newer private clipboard untouched")
+        print("Checking the fixture browser accessibility tree")
+        try await checkBrowser(editor: editor, board: board, field: field, home: home)
+    }
+
+    static func checkBrowser(editor: NSRunningApplication, board: NSPasteboard,
+                             field: AXUIElement, home: URL) async throws {
+        let browser = BrowserController(applications: { editor.isTerminated ? [] : [editor] },
+                                        inputPasteboardName: board.name)
+        let tool = ToolRunner(context: ToolContext(
+            workspace: home.path, sandbox: .readOnly, network: false, enabledShell: false,
+            enabledFileEdits: false, enabledComputerUse: false, enabledWeb: false,
+            enabledBrowser: true, enabledPlan: false, skills: [], mcpTools: []
+        ), browserController: browser)
+        func run(_ action: String, _ arguments: [String: ToolValue]) async -> ToolResult {
+            var args = arguments
+            args["action"] = .string(action)
+            return await tool.run(ToolCall(name: "browser", arguments: args))
+        }
+        func snapshot(_ read: ToolResult) throws -> String {
+            guard read.status == .succeeded,
+                  let line = read.output.split(separator: "\n").first(where: { $0.hasPrefix("Snapshot: ") }),
+                  let value = line.dropFirst("Snapshot: ".count).split(separator: ".").first,
+                  let id = UUID(uuidString: String(value)) else { throw Failure("Missing browser snapshot") }
+            return id.uuidString
+        }
+
+        let empty = BrowserController(applications: { [] }, inputPasteboardName: board.name)
+        let noWindow = await empty.navigate(to: URL(fileURLWithPath: home.path))
+        guard !empty.isRunning(), empty.read().status == .failed, noWindow.status == .failed,
+              browser.isRunning(), browser.read(expectedURL: fixtureURL + "/other").status == .failed else {
+            throw Failure("Browser accepted a missing or unexpected page")
+        }
+        let page = await run("read", ["expected_url": .string(fixtureURL)])
+        guard page.status == .succeeded, page.output.contains("Isolated page text"),
+              page.output.contains("Confirm fixture"), page.output.contains("TextArea") else {
+            throw Failure("The AX web area did not expose fixture text and controls")
+        }
+        let pastEnd = browser.read(query: "Confirm fixture", offset: 1)
+        guard pastEnd.status == .succeeded, pastEnd.output.contains("No matching controls") else {
+            throw Failure("Browser offset returned the wrong control")
+        }
+        let input = await run("read", ["query": .string("Fixture input")])
+        let inputID = try snapshot(input)
+        guard input.output.contains("[0] TextArea") else { throw Failure("Missing fixture input") }
+        let value = "Browser value Δ"
+        let typed = await run("type", ["index": .number(0), "snapshot_id": .string(inputID), "text": .string(value)])
+        guard typed.status == .succeeded, attribute(field, kAXValueAttribute) as? String == value else {
+            throw Failure("Browser typing did not update the private editor")
+        }
+        let buttons = await run("read", ["query": .string("Confirm fixture")])
+        let buttonID = try snapshot(buttons)
+        let invalidType = await browser.type(index: 0, text: "wrong", snapshot: buttonID)
+        guard buttons.output.contains("[0] Button"), invalidType.status == .failed,
+              browser.click(index: 0, snapshot: inputID).status == .failed,
+              browser.click(index: -1, snapshot: buttonID).status == .failed else {
+            throw Failure("Browser accepted the wrong control or stale snapshot")
+        }
+        let clicked = await run("click", ["index": .number(0), "snapshot_id": .string(buttonID)])
+        guard clicked.status == .succeeded else { throw Failure("AX button press failed") }
+        try await wait("The AX button action did not run") { browser.read(query: "Acknowledged").output.contains("[0] Button") }
+        guard browser.click(index: 0).status == .failed else { throw Failure("Disabled button was pressed") }
+        print("PASS isolated AX browser page, filtering, stale snapshots, typing and button actions")
+
+        // Only the editor's own backing image is used. Never capture screen pixels.
+        print("Checking browser OCR with the private editor image")
+        let screenshot = await browser.screenshot { bounds, destination in
+            guard !bounds.isEmpty else { return .fail("Missing fixture window bounds") }
+            do { try FileManager.default.copyItem(at: home.appendingPathComponent("editor.png"), to: destination) }
+            catch { return .fail("Missing editor image") }
+            return nil
+        }
+        if let path = screenshot.attachmentPath {
+            defer { try? FileManager.default.removeItem(atPath: path) }
+            guard screenshot.status == .succeeded, screenshot.output.contains("Page text from screenshot"),
+                  !screenshot.output.contains("OCR failed"), FileManager.default.fileExists(atPath: path) else {
+                throw Failure("Private editor image OCR failed")
+            }
+            if screenshot.output.contains("OCR timed out") {
+                print("PASS browser retained the private editor image after Vision timed out")
+            } else {
+                print("PASS browser OCR on private editor image")
+            }
+        } else if !ToolPermission.screenRecording && screenshot.status == .failed {
+            print("PASS browser capture refused without Screen Recording permission")
+        } else {
+            throw Failure("Private editor image was not processed")
+        }
     }
 
     static func checkCoordinates(field: AXUIElement, file: URL) throws {

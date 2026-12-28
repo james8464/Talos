@@ -13,9 +13,56 @@ struct BrowserElement {
     let element: AXUIElement
 }
 
+/// Vision may block inside the system model compiler, even after cancellation.
+/// Stop waiting for it without starting another worker until it actually exits.
+@MainActor
+final class BrowserTextRecognition {
+    static let shared = BrowserTextRecognition()
+    private(set) var inFlight = false
+
+    func read(timeout: Duration = .seconds(10),
+              operation: @escaping @Sendable () async -> String) async -> String {
+        guard !Task.isCancelled else { return "OCR cancelled." }
+        guard !inFlight else { return "OCR skipped while a previous request is still running." }
+        inFlight = true
+        let (responses, output) = AsyncStream.makeStream(of: String.self)
+        let worker = Task.detached(priority: .userInitiated, operation: operation)
+        Task { [weak self] in
+            let text = await worker.value
+            self?.inFlight = false
+            output.yield(text)
+            output.finish()
+        }
+        let timer = Task {
+            do { try await Task.sleep(for: timeout) } catch { return }
+            output.finish()
+        }
+        defer {
+            timer.cancel()
+            worker.cancel()
+        }
+        for await text in responses { return text }
+        return Task.isCancelled ? "OCR cancelled." : "OCR timed out. The screenshot is available."
+    }
+}
+
 @MainActor
 final class BrowserController {
-    static let shared = BrowserController()
+    static let shared = BrowserController(applications: {
+        BrowserController.browserBundleIDs.flatMap {
+            NSRunningApplication.runningApplications(withBundleIdentifier: $0)
+        }
+    })
+
+    private let runningBrowsers: () -> [NSRunningApplication]
+    private let inputPasteboardName: NSPasteboard.Name?
+
+    // A cooperating application can be targeted without enumerating other
+    // browsers or using the system clipboard. Neither option is a tool argument.
+    init(applications: @escaping () -> [NSRunningApplication], inputPasteboardName: NSPasteboard.Name? = nil) {
+        runningBrowsers = applications
+        self.inputPasteboardName = inputPasteboardName
+    }
 
     private var elements: [BrowserElement] = []
     private var ownerPID: pid_t = 0
@@ -161,7 +208,8 @@ final class BrowserController {
               (attribute(element, kAXFocusedAttribute) as? Bool) == true else {
             return .fail("The selected field could not be focused. Activate the browser and read the page again.")
         }
-        let sent = await DesktopPaste.send(text, on: .general) {
+        let board = inputPasteboardName.map { NSPasteboard(name: $0) } ?? .general
+        let sent = await DesktopPaste.send(text, on: board) {
             guard NSWorkspace.shared.frontmostApplication?.processIdentifier == browserPID,
                   checkedElement(index: index, snapshot: snapshot) != nil,
                   (attribute(element, kAXFocusedAttribute) as? Bool) == true else { return false }
@@ -209,7 +257,7 @@ final class BrowserController {
         let path = FileManager.default.temporaryDirectory
             .appendingPathComponent("talos-browser-\(UUID().uuidString).png")
         if let failure = await capture(frame, path) { return failure }
-        let ocr = await recognizeText(at: path)
+        let ocr = await BrowserTextRecognition.shared.read { Self.recognizeText(at: path) }
         return .ok("Browser screenshot saved to \(path.path).\n\nPage text from screenshot:\n\(ocr)", attachment: path.path)
     }
 
@@ -226,12 +274,6 @@ final class BrowserController {
 
     func isRunning() -> Bool {
         !runningBrowsers().isEmpty
-    }
-
-    private func runningBrowsers() -> [NSRunningApplication] {
-        Self.browserBundleIDs.flatMap {
-            NSRunningApplication.runningApplications(withBundleIdentifier: $0)
-        }
     }
 
     private func browserWindow() -> (NSRunningApplication, AXUIElement)? {
@@ -367,20 +409,18 @@ final class BrowserController {
         return true
     }
 
-    private func recognizeText(at url: URL) async -> String {
-        await Task.detached(priority: .userInitiated) {
-            let request = VNRecognizeTextRequest()
-            request.recognitionLevel = .accurate
-            request.usesLanguageCorrection = true
-            let handler = VNImageRequestHandler(url: url, options: [:])
-            do {
-                try handler.perform([request])
-            } catch {
-                return "OCR failed: \(error.localizedDescription)"
-            }
-            let lines = request.results?.compactMap { $0.topCandidates(1).first?.string } ?? []
-            let text = lines.joined(separator: "\n")
-            return text.count > 12_000 ? String(text.prefix(12_000)) + "\n…" : text
-        }.value
+    private nonisolated static func recognizeText(at url: URL) -> String {
+        let request = VNRecognizeTextRequest()
+        request.recognitionLevel = .accurate
+        request.usesLanguageCorrection = true
+        let handler = VNImageRequestHandler(url: url, options: [:])
+        do {
+            try handler.perform([request])
+        } catch {
+            return "OCR failed: \(error.localizedDescription)"
+        }
+        let lines = request.results?.compactMap { $0.topCandidates(1).first?.string } ?? []
+        let text = lines.joined(separator: "\n")
+        return text.count > 12_000 ? String(text.prefix(12_000)) + "\n…" : text
     }
 }

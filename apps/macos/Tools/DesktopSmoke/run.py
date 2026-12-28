@@ -39,7 +39,7 @@ def run():
                 "CFBundleVersion": "1",
             }))
             command.extend(["--live", identifier])
-        result = subprocess.run(command, env=env, cwd=home, timeout=55)
+        result = subprocess.run(command, env=env, cwd=home, timeout=90)
         return result.returncode
 
 

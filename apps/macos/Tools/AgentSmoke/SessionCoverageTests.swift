@@ -355,6 +355,8 @@ private extension SessionChecks {
         _ = try await model.retryMessage(id, reply.id).get()
         try await wait("retried reply") { !model.hasActiveRuns }
         try check(model.selected?.messages.last?.retryOf == reply.id, "Retry lost provenance")
+        try check(model.selected?.messages.first?.text.components(separatedBy: "hook marker").count == 2,
+                  "Retry repeated the same hook context")
         model.hooks.remove(extra)
         try check(model.submit("/rewind") && model.selected?.messages.last?.text == "Rewound the last turn.", "Rewind")
         if case .success = await model.commitEditMessage(edit, text: "stale") { throw AgentSmoke.Failure("Stale edit") }
@@ -426,7 +428,8 @@ private extension SessionChecks {
         try await git(location, "commit", "-qam", "Feature")
         model.openProject(project)
         try await wait("worktree list for original project") {
-            model.worktrees.contains { $0.path == project.path && $0.isCurrent }
+            model.worktrees.contains { $0.path == project.path && $0.isCurrent } &&
+                model.worktrees.contains { $0.path == worktree.path && !$0.isCurrent }
         }
         guard let tree = model.worktrees.first(where: { $0.path == worktree.path && !$0.isCurrent }) else {
             throw AgentSmoke.Failure("No linked worktree")
@@ -549,6 +552,29 @@ private extension SessionChecks {
 private extension SessionChecks {
     func steeringAndMemory() async throws {
         model.newSession()
+        let hook = HookDefinition(name: "steer", event: .userPromptSubmit,
+                                  command: #"echo '{"decision":"block","reason":"fixture rule"}'"#)
+        model.hooks.add(hook)
+        for reason in [RunCheckpoint.PauseReason.correctionChanged, .hookBlocked] {
+            model.send("SESSION_FIXTURE_47 setup")
+            try check(model.submit("/steer correction"), "Initial correction")
+            try await wait("steering hook") { model.pendingHookTrust != nil }
+            guard let request = model.pendingHookTrust, let item = try selected().queue.first else {
+                throw AgentSmoke.Failure("No correction awaiting trust")
+            }
+            if reason == .correctionChanged {
+                try check(model.updateQueued(item.id, text: "revision"), "Edit pending correction")
+                model.resolveHookTrust(.skip, for: request.id)
+            } else {
+                model.resolveHookTrust(.runOnce, for: request.id)
+            }
+            try await wait("steering pause") { !model.hasActiveRuns }
+            try check(model.selected?.runCheckpoint?.pauseReason == reason &&
+                      model.selected?.queue.map(\.text) == [reason == .correctionChanged ? "revision" : "correction"],
+                      "Lost a blocked or changed correction")
+            model.clearCurrentSession()
+        }
+        model.hooks.remove(hook)
         model.send("SESSION_FIXTURE_47 start")
         try check(model.isStreaming && model.submit("SESSION_FIXTURE_47 queued") &&
                   model.submit("/steer SESSION_FIXTURE_47 correction") && !model.submit("/steer duplicate"),
@@ -560,7 +586,16 @@ private extension SessionChecks {
         try check(messages.filter { $0.role == .user }.map(\.text) == [
             "SESSION_FIXTURE_47 start", "SESSION_FIXTURE_47 correction", "SESSION_FIXTURE_47 queued"
         ] && messages.last?.text == "session-reply", "Correction and queued prompt ordering")
+        let hooks = [HookEvent.preToolUse, .postToolUse].map {
+            HookDefinition(name: "memory", event: $0, command: #"echo '{"context":"memory hook"}'"#,
+                           matcher: "remember", trusted: true)
+        }
+        hooks.forEach { model.hooks.add($0) }
         try await runCommand("SESSION_FIXTURE_47 save", contains: "session-reply")
+        hooks.forEach { model.hooks.remove($0) }
+        try check(model.hooks.log.filter { $0.hookName == "memory" && $0.status == "OK" }.count == 2 &&
+                  model.selected?.messages.contains { $0.text.contains("memory hook") } == true,
+                  "Pre- or post-tool hook missing")
         try check(model.memories.memories.map(\.text) == ["fixture preference"] &&
                   model.memories.activeGoals.map(\.text) == ["fixture goal"], "Save preferences and goal")
         try await runCommand("SESSION_FIXTURE_47 completed", contains: "session-reply")
@@ -599,7 +634,8 @@ private extension SessionChecks {
         elif method == "resources/read":
             result = {"contents": [{"uri": uri, "mimeType": "text/html", "text": "<p>Fixture</p>"}]}
         elif method == "tools/call":
-            if request["params"]["arguments"]["operation"] == "form":
+            operation = request["params"]["arguments"]["operation"]
+            if operation == "form":
                 send(id="ask", method="elicitation/create", params={
                     "message": "Fixture form", "requestedSchema": {"type": "object",
                     "properties": {"label": {"type": "string"}}, "required": ["label"]}})
@@ -610,10 +646,12 @@ private extension SessionChecks {
                     "systemPrompt": "Sampling fixture", "maxTokens": 8, "temperature": 0.25,
                     "messages": [{"role": "assistant", "content": "prior"},
                                  {"role": "user", "content": [
-                                     {"type": "text", "text": "SESSION_FIXTURE_47 sample"},
+                                     {"type": "text", "text": "SESSION_FIXTURE_47 " + operation},
                                      {"type": "image", "mimeType": "image/png", "data": "YQ=="}]}]})
                 response = json.loads(next(sys.stdin))
                 text = response["error"]["message"] if "error" in response else response["result"]["content"]["text"]
+                if operation == "delayed" and "result" in response:
+                    text = response["result"]["model"] + ": " + text
             result = {"content": [{"type": "text", "text": text}]}
         else:
             send(id=request["id"], error={"code": -32601, "message": "Unknown method"})
@@ -625,10 +663,11 @@ private extension SessionChecks {
         let server = MCPServerConfig(name: "Fixture", command: "/usr/bin/python3", args: ["-I", "-u", "-c", Self.peer])
         model.settings.addMCPServer(server)
         await model.reloadMCP()
+        try await wait("MCP connection after policy reloads") { model.mcpTools.contains { $0.serverID == server.id } }
         await model.refreshMCPResources()
         guard let tool = model.mcpTools.first, tool.serverID == server.id,
               model.mcpResources.count == 1, model.mcpResourceTemplates.count == 1 else {
-            throw AgentSmoke.Failure("MCP fixture discovery failed")
+            throw AgentSmoke.Failure("MCP fixture discovery failed: \(model.mcpStatus)")
         }
         try command("/mcp", contains: tool.toolName)
         await model.presentMCPApp(for: tool.toolName)
@@ -656,8 +695,39 @@ private extension SessionChecks {
             default: try check(result == "sample reply", "MCP sampling failed")
             }
         }
-        let repeated = invoke("sample")
-        try check(try await repeated.value == "sample reply" && model.pendingSampling == nil, "Session approval lost")
+        // Delay the first response until a different task and model are selected.
+        // The empty-response retry and both usage entries belong to the original request.
+        let origin = try selected().id
+        let target = model.choice
+        let previous = model.usage.records.count
+        func delayedSample(change: () -> Void) async throws -> String {
+            let started = home.appendingPathComponent("sampling-started")
+            let resume = home.appendingPathComponent("sampling-resume")
+            let repeated = invoke("delayed")
+            try await wait("delayed sample with session approval") {
+                FileManager.default.fileExists(atPath: started.path)
+            }
+            change()
+            try Data().write(to: resume)
+            let result = try await repeated.value
+            try FileManager.default.removeItem(at: started)
+            try FileManager.default.removeItem(at: resume)
+            return result
+        }
+        let response = try await delayedSample {
+            model.newSession()
+            model.choose(ModelChoice(provider: .local, id: "fixture-specialist"))
+        }
+        let billed = model.usage.records.dropFirst(previous)
+        try check(response == "fixture: sample reply" && billed.count == 2 && billed.allSatisfy {
+            $0.sessionID == origin && $0.model == target.id
+        }, "MCP sampling followed a different conversation or model")
+        model.choose(target)
+        let endpoint = model.settings.localURL
+        let stale = try await delayedSample { model.settings.localURL = endpoint + "/changed" }
+        model.settings.localURL = endpoint
+        try check(stale.contains(RunCheckpoint.PauseReason.destinationChanged.message) &&
+                  model.usage.records.count == previous + 3, "Retried sampling after the endpoint changed")
         model.selected?.approvedTools = [tool.toolName, "write_file"]
         model.settings.removeMCPServer(server)
         await model.reloadMCP()

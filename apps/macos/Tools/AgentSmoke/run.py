@@ -160,9 +160,16 @@ class Fixture(BaseHTTPRequestHandler):
         if contents[0].startswith("Update the running summary"):
             return self.compaction(request, contents[1])
         if any("SESSION_FIXTURE_47" in part for part in contents):
-            if contents[-1] == "SESSION_FIXTURE_47 sample":
+            if contents[-1] in ("SESSION_FIXTURE_47 sample", "SESSION_FIXTURE_47 delayed"):
                 assert contents[0] == "Sampling fixture" and not request.get("tools")
-                text = "" if request["options"]["num_predict"] == 8 else "sample reply"
+                first = request["options"]["num_predict"] == 8
+                if first and contents[-1].endswith(" delayed"):
+                    (self.server.home / "sampling-started").touch()
+                    deadline = time.monotonic() + 10
+                    while not (self.server.home / "sampling-resume").exists():
+                        assert time.monotonic() < deadline, "Timed out switching the sampling destination"
+                        time.sleep(0.01)
+                text = "" if first else "sample reply"
             elif "Review this high-impact tool call" in contents[-1]:
                 text = json.dumps({"verdict": "caution", "summary": "Inspect the changes",
                                    "risk": "medium", "reasons": ["Writes files"]})
@@ -368,7 +375,7 @@ if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as temp, ThreadingHTTPServer(("127.0.0.1", 0), Fixture) as server:
         home = str(Path(temp).resolve())
         binary = home + "/TalosAgentSmoke-" + Path(home).name
-        subprocess.run(["swiftc", "-parse-as-library", "-I", products, *sorted(Path(__file__).parent.glob("*Tests.swift")),
+        subprocess.run(["swiftc", "-whole-module-optimization", "-parse-as-library", "-I", products, *sorted(Path(__file__).parent.glob("*Tests.swift")),
                         binaries / "Talos.debug.dylib", "-Xlinker", "-rpath", "-Xlinker", binaries,
                         "-o", binary], check=True)
         server.home = Path(home)
@@ -390,6 +397,7 @@ if __name__ == "__main__":
         for mode in ("--sessions", "--preferences"):
             with tempfile.TemporaryDirectory() as independent:
                 directory = str(Path(independent).resolve())
+                server.home = Path(directory)
                 subprocess.run([binary, directory, str(server.server_port), mode], cwd=directory, timeout=60,
                                check=True, env={**environment, "HOME": directory, "CFFIXED_USER_HOME": directory,
                                                 "TALOS_TOKENIZER_DIR": str(products / "Talos.app/Contents/Resources")})

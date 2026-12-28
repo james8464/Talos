@@ -1,5 +1,6 @@
 import Foundation
 import Darwin
+import CryptoKit
 
 struct LSPDiagnostic: Sendable {
     let path: String
@@ -137,9 +138,11 @@ actor LSPServer {
     private var pending: [Int: CheckedContinuation<Any, Error>] = [:]
     private var diagnosticsByURI: [String: [[String: Any]]] = [:]
     private var waiters: [String: [UUID: CheckedContinuation<Void, Never>]] = [:]
-    private var opened: Set<String> = []
+    // Some servers only publish diagnostics when the text changes. Keep a
+    // fingerprint of the last version sent without retaining whole documents.
+    private var opened: [String: SHA256.Digest] = [:]
     private var versions: [String: Int] = [:]
-    private var closed = false
+    private(set) var closed = false
 
     init(language: LSPLanguage, root: URL, executable: URL, arguments: [String]) {
         self.language = language
@@ -214,16 +217,17 @@ actor LSPServer {
     }
 
     func open(path: String) async throws {
+        guard !closed else { throw LSPError.message("The language server exited. \(errorText)") }
         let url = URL(fileURLWithPath: path).resolvingSymlinksInPath().standardizedFileURL
         let uri = url.absoluteString
-        if opened.contains(uri) {
+        if opened[uri] != nil {
             try refresh(path: path)
             return
         }
         guard let text = try? String(contentsOf: url, encoding: .utf8) else {
             throw LSPError.message("Could not read \(path) as UTF-8.")
         }
-        opened.insert(uri)
+        opened[uri] = SHA256.hash(data: Data(text.utf8))
         versions[uri] = 1
         notify("textDocument/didOpen", [
             "textDocument": [
@@ -238,8 +242,12 @@ actor LSPServer {
     func refresh(path: String) throws {
         let url = URL(fileURLWithPath: path).resolvingSymlinksInPath().standardizedFileURL
         let uri = url.absoluteString
-        guard opened.contains(uri) else { return }
+        guard let previous = opened[uri] else { return }
         let text = try String(contentsOf: url, encoding: .utf8)
+        let digest = SHA256.hash(data: Data(text.utf8))
+        guard digest != previous else { return }
+        opened[uri] = digest
+        diagnosticsByURI[uri] = nil
         let version = (versions[uri] ?? 1) + 1
         versions[uri] = version
         notify("textDocument/didChange", [
@@ -251,7 +259,6 @@ actor LSPServer {
     func diagnostics(path: String, timeout: Double) async throws -> [LSPDiagnostic] {
         let url = URL(fileURLWithPath: path).resolvingSymlinksInPath().standardizedFileURL
         let uri = url.absoluteString
-        diagnosticsByURI[uri] = nil
         try await open(path: url.path)
         await waitForDiagnostics(uri: uri, timeout: timeout)
         try Task.checkCancellation()
@@ -265,10 +272,10 @@ actor LSPServer {
             let end = range["end"] as? [String: Any] ?? start
             return LSPDiagnostic(
                 path: url.path,
-                line: (start["line"] as? Int ?? 0) + 1,
-                column: (start["character"] as? Int ?? 0) + 1,
-                endLine: (end["line"] as? Int ?? start["line"] as? Int ?? 0) + 1,
-                endColumn: (end["character"] as? Int ?? start["character"] as? Int ?? 0) + 1,
+                line: Self.displayPosition(start["line"]),
+                column: Self.displayPosition(start["character"]),
+                endLine: Self.displayPosition(end["line"] ?? start["line"]),
+                endColumn: Self.displayPosition(end["character"] ?? start["character"]),
                 severity: row["severity"] as? Int ?? 3,
                 message: row["message"] as? String ?? "",
                 source: row["source"] as? String,
@@ -450,17 +457,26 @@ actor LSPServer {
         return nil
     }
 
+    // LSP positions are zero-based uintegers. Avoid overflow when a broken
+    // server supplies a larger number than the protocol permits.
+    private static func displayPosition(_ raw: Any?) -> Int {
+        guard let position = raw as? Int, (0...Int(Int32.max)).contains(position) else { return 1 }
+        return position + 1
+    }
+
     private static func flattenSymbols(_ rows: [[String: Any]], depth: Int = 0) -> [LSPDocumentSymbol] {
         var output: [LSPDocumentSymbol] = []
         for row in rows {
+            let location = row["location"] as? [String: Any]
             let range = (row["selectionRange"] as? [String: Any]) ?? (row["range"] as? [String: Any])
+                ?? (location?["range"] as? [String: Any])
             let start = range?["start"] as? [String: Any]
             let name = row["name"] as? String ?? "(anonymous)"
             output.append(LSPDocumentSymbol(
                 name: String(repeating: "  ", count: depth) + name,
                 kind: symbolKind(row["kind"] as? Int ?? 0),
-                line: (start?["line"] as? Int ?? 0) + 1,
-                column: (start?["character"] as? Int ?? 0) + 1,
+                line: displayPosition(start?["line"]),
+                column: displayPosition(start?["character"]),
                 detail: row["detail"] as? String
             ))
             if let children = row["children"] as? [[String: Any]] {
@@ -685,7 +701,7 @@ actor LSPManager {
         }
         let root = try workspaceRoot(for: url)
         let key = "\(language.identifier)|\(root.path)"
-        if let existing = servers[key] { return existing }
+        if let existing = servers[key], !(await existing.closed) { return existing }
         let server = LSPServer(
             language: language,
             root: root,
