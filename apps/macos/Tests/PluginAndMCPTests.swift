@@ -333,6 +333,74 @@ for line in sys.stdin:
         for invalid in ["", "NaN", "infinity", "xyz"] { XCTAssertFalse(size.accepts(invalid)) }
     }
 
+    @MainActor
+    func testRemoteLoopbackLifecycleAcknowledgementsAndRotation() async throws {
+        let suite = "TalosTests." + UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let server = RemoteServer(defaults: defaults, loopbackOnly: true)
+        let session = URLSession(configuration: .ephemeral)
+        defer { server.stop(); session.invalidateAndCancel() }
+        var received: [String] = []
+        var stops = 0, compactions = 0
+        server.statusProvider = { ["project": "Remote fixture"] }
+        server.onText = { text in
+            guard text != "reject" else { return false }
+            received.append(text)
+            return true
+        }
+        server.onStop = { stops += 1 }
+        server.onCompact = { compactions += 1 }
+        func ready() async throws {
+            let deadline = ContinuousClock.now + .seconds(5)
+            while !server.running && ContinuousClock.now < deadline {
+                try await Task.sleep(for: .milliseconds(15))
+            }
+            XCTAssertTrue(server.running)
+        }
+        @discardableResult
+        func check(_ path: String, _ code: Int, key: String? = nil, body: String? = nil) async throws -> String {
+            let address = try XCTUnwrap(server.url.flatMap(URL.init(string:)))
+            guard address.host == "127.0.0.1", let port = address.port else { throw URLError(.badURL) }
+            let url = try XCTUnwrap(URL(string: "http://127.0.0.1:\(port)" + path))
+            var request = URLRequest(url: url, timeoutInterval: 4)
+            if let key { request.setValue("Bearer " + key, forHTTPHeaderField: "Authorization") }
+            if let body {
+                request.httpMethod = "POST"
+                request.httpBody = Data(body.utf8)
+            }
+            let (data, response) = try await session.data(for: request)
+            let http = try XCTUnwrap(response as? HTTPURLResponse)
+            XCTAssertEqual(http.statusCode, code)
+            XCTAssertEqual(http.value(forHTTPHeaderField: "Cache-Control"), "no-store")
+            return String(decoding: data, as: UTF8.self)
+        }
+        server.setEnabled(true)
+        try await ready()
+        let key = server.token
+        let page = try await check("/", 200)
+        XCTAssertFalse(page.contains(key))
+        try await check("/api/status", 401)
+        try await check("/api/send", 401, body: #"{"text":"discard"}"#)
+        let status = try await check("/api/status", 200, key: key)
+        XCTAssertTrue(status.contains("Remote fixture"))
+        try await check("/api/send", 400, key: key, body: #"{"text":"  "}"#)
+        try await check("/api/send", 409, key: key, body: #"{"text":"reject"}"#)
+        try await check("/api/send", 202, key: key, body: #"{"text":"café 🌱"}"#)
+        try await check("/api/compact", 200, key: key, body: "")
+        try await check("/api/stop", 200, key: key, body: "")
+        server.regenerateToken()
+        try await ready()
+        try await check("/api/stop", 401, key: key, body: "")
+        try await check("/api/status", 200, key: server.token)
+        XCTAssertEqual(received, ["café 🌱"])
+        XCTAssertEqual(stops, 1)
+        XCTAssertEqual(compactions, 1)
+        server.setEnabled(false)
+        XCTAssertFalse(server.running)
+        XCTAssertNil(server.url)
+    }
+
     func testRemoteFramingHandlesFragmentsAndRejectsInvalidLengths() {
         let prefix = "POST /api/send HTTP/1.1\r\nContent-Length: "
         let header = prefix + "3"

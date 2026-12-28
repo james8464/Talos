@@ -359,6 +359,57 @@ final class RecoveryAndBackgroundTests: XCTestCase {
         XCTAssertFalse(replay)
         await store.stopAll()
     }
+
+    func testBackgroundRecoveryKeepsOlderActiveJobAcrossPruningAndRestart() async throws {
+        let fixture = try TestWorkspace(); defer { fixture.remove() }
+        let root = fixture.root.path
+        let file = fixture.root.appendingPathComponent("jobs.json")
+        let active = BackgroundCommandRecord(id: UUID(), workspace: root, command: "unexpected replay",
+                                             startedAt: Date(timeIntervalSince1970: 1))
+        let completed = (0..<100).map { index in
+            BackgroundCommandRecord(id: UUID(), workspace: root, command: "done", status: .succeeded,
+                                    startedAt: Date(timeIntervalSince1970: Double(index + 2)), exitCode: 0)
+        }
+        try JSONEncoder().encode([active] + completed).write(to: file)
+        let store = BackgroundCommands(storageURL: file)
+        let recovered = await store.get(active.id, workspace: root)
+        XCTAssertEqual(recovered?.status, .interrupted)
+        XCTAssertNotNil(recovered?.endedAt)
+        XCTAssertNil(recovered?.exitCode)
+
+        let next = try await store.start(command: "true", workspace: root, executable: "/usr/bin/true", arguments: [])
+        _ = try await ended(store, next.id, root: root)
+        let reloaded = BackgroundCommands(storageURL: file)
+        let persisted = await reloaded.get(active.id, workspace: root)
+        XCTAssertEqual(persisted, recovered)
+        let recent = await reloaded.get(next.id, workspace: root)
+        XCTAssertEqual(recent?.status, .succeeded)
+    }
+
+    func testShutdownDoesNotOverwriteTimeoutWhileProcessIsTerminating() async throws {
+        let fixture = try TestWorkspace(); defer { fixture.remove() }
+        let root = fixture.root.path
+        let file = fixture.root.appendingPathComponent("jobs.json")
+        let store = BackgroundCommands(storageURL: file)
+        // Ignore TERM so the actor has time to enter stopAll while its forced
+        // termination is pending. Signal readiness only after installing the trap.
+        let command = "trap '' TERM; printf ready; exec /bin/sleep 5"
+        let job = try await store.start(command: command, workspace: root,
+                                        executable: "/bin/sh", arguments: ["-c", command])
+        for _ in 0..<150 {
+            if await store.get(job.id, workspace: root)?.output == "ready" { break }
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        let timedOut = await store.stop(job.id, workspace: root, timedOut: true)
+        await store.stopAll()
+        XCTAssertTrue(timedOut)
+        let record = try await ended(store, job.id, root: root)
+        XCTAssertEqual(record.output, "ready")
+        XCTAssertEqual(record.status, .timedOut)
+        let persisted = await BackgroundCommands(storageURL: file).get(job.id, workspace: root)
+        XCTAssertEqual(persisted, record)
+    }
+
     func testRecoveryPreservesPlanPartialTextAndUnknownToolOutcomeOnce() throws {
         var chat = Session(title: "Recovery", messages: [ChatMessage(role: .user, text: "Finish the goal"),
             ChatMessage(role: .assistant, text: "Partial output", isStreaming: true)],

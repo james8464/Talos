@@ -302,7 +302,8 @@ final class AppModel: ObservableObject {
             applyManagedSelection(policy)
         }
         remote.onText = { [weak self] text in
-            self?.submit(text)
+            guard let self, let id = self.selectedID else { return false }
+            return await self.submitFromComposer(text, attachments: [], sessionID: id)
         }
         remote.onStop = { [weak self] in
             self?.stop()

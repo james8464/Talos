@@ -57,10 +57,20 @@ actor BackgroundCommands {
         self.limit = max(1, limit)
         if let storageURL, let data = try? Data(contentsOf: storageURL),
            let saved = try? JSONDecoder().decode([BackgroundCommandRecord].self, from: data) {
-            for var record in saved.suffix(100) {
-                if record.status == .running { record.status = .interrupted; record.endedAt = Date() }
+            // Active jobs were saved alongside the last 100 completed jobs.
+            // Recover them before pruning, even if they started much earlier.
+            var recovered = false
+            let now = Date()
+            for var record in saved {
+                if record.status == .running {
+                    record.status = .interrupted
+                    record.endedAt = now
+                    recovered = true
+                }
                 records[record.id] = record
             }
+            for record in Self.expired(Array(records.values)) { records[record.id] = nil }
+            if recovered { Self.write(records, to: storageURL) }
         }
     }
     private static var defaultURL: URL {
@@ -131,7 +141,8 @@ actor BackgroundCommands {
         return true
     }
     func stopAll() async {
-        for (id, active) in running {
+        for (id, active) in running where records[id]?.status == .running && active.process.isRunning {
+            active.timer?.cancel()
             records[id]?.status = .stopped
             terminate(active.process)
         }
@@ -165,12 +176,22 @@ actor BackgroundCommands {
         prune()
         save()
     }
-    private func prune() {
-        let completed = records.values.filter { running[$0.id] == nil }.sorted { $0.startedAt > $1.startedAt }
-        for record in completed.dropFirst(100) { records[record.id] = nil }
+    private static func expired(_ completed: [BackgroundCommandRecord]) -> ArraySlice<BackgroundCommandRecord> {
+        completed.sorted { ($0.endedAt ?? $0.startedAt) > ($1.endedAt ?? $1.startedAt) }.dropFirst(100)
     }
+
+    private func prune() {
+        for record in Self.expired(records.values.filter { running[$0.id] == nil }) {
+            records[record.id] = nil
+        }
+    }
+
     private func save() {
-        guard let storageURL, let data = try? JSONEncoder().encode(records.values.sorted { $0.startedAt < $1.startedAt }) else { return }
+        if let storageURL { Self.write(records, to: storageURL) }
+    }
+
+    private static func write(_ records: [UUID: BackgroundCommandRecord], to storageURL: URL) {
+        guard let data = try? JSONEncoder().encode(records.values.sorted { $0.startedAt < $1.startedAt }) else { return }
         try? FileManager.default.createDirectory(at: storageURL.deletingLastPathComponent(), withIntermediateDirectories: true)
         try? data.write(to: storageURL, options: .atomic)
     }

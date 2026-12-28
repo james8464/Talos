@@ -17,23 +17,26 @@ final class RemoteServer: ObservableObject {
         didSet {
             port = min(max(port, 1024), 65535)
             defaults.set(port, forKey: "remotePort")
-            if running { restart() }
+            if listener != nil { restart() }
         }
     }
     @Published private(set) var token: String {
         didSet { defaults.set(token, forKey: "remoteToken") }
     }
 
-    var onText: ((String) -> Void)?
+    var onText: ((String) async -> Bool)?
     var onStop: (() -> Void)?
     var onCompact: (() -> Void)?
     var statusProvider: (() -> [String: Any])?
 
-    private let defaults = UserDefaults.standard
+    private let defaults: UserDefaults
+    private let loopbackOnly: Bool
     private var listener: NWListener?
     private let queue = DispatchQueue(label: "app.talos.remote")
 
-    init() {
+    init(defaults: UserDefaults = .standard, loopbackOnly: Bool = false) {
+        self.defaults = defaults
+        self.loopbackOnly = loopbackOnly
         let storedPort = defaults.object(forKey: "remotePort") as? Int ?? 8787
         port = min(max(storedPort, 1024), 65535)
         enabled = defaults.bool(forKey: "remoteEnabled")
@@ -57,7 +60,14 @@ final class RemoteServer: ObservableObject {
                 status = String(localized: "Invalid port")
                 return
             }
-            let listener = try NWListener(using: parameters, on: nwPort)
+            let listener: NWListener
+            if loopbackOnly {
+                // Isolated clients can request an OS-assigned loopback port.
+                parameters.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: .any)
+                listener = try NWListener(using: parameters)
+            } else {
+                listener = try NWListener(using: parameters, on: nwPort)
+            }
             listener.stateUpdateHandler = { [weak self, weak listener] state in
                 Task { @MainActor in
                     guard let self, let listener, self.listener === listener else { return }
@@ -65,7 +75,7 @@ final class RemoteServer: ObservableObject {
                     case .ready:
                         self.running = true
                         self.status = String(localized: "Serving on \(self.address)")
-                        self.url = "http://\(self.address):\(self.port)/#token=\(self.token)"
+                        self.url = "http://\(self.address):\(listener.port?.rawValue ?? nwPort.rawValue)/#token=\(self.token)"
                     case .failed(let error):
                         self.running = false
                         self.status = error.localizedDescription
@@ -121,7 +131,8 @@ final class RemoteServer: ObservableObject {
     }
 
     private var address: String {
-        Host.current().addresses.first { address in
+        if loopbackOnly { return "127.0.0.1" }
+        return Host.current().addresses.first { address in
             address.contains(".") && !address.hasPrefix("127.") && address != "0.0.0.0"
         } ?? "127.0.0.1"
     }
@@ -146,7 +157,7 @@ final class RemoteServer: ObservableObject {
                 case .invalid:
                     self.respond(connection, status: 400, contentType: "text/plain", body: "Bad request")
                 case let .request(header, body):
-                    self.route(connection: connection, header: header, body: body)
+                    await self.route(connection: connection, header: header, body: body)
                 case .incomplete:
                     if complete || error != nil { connection.cancel() }
                     else { self.receive(connection, listener: listener, buffer: buffer) }
@@ -185,7 +196,7 @@ final class RemoteServer: ObservableObject {
         return .request(header, Data(body.prefix(length ?? 0)))
     }
 
-    private func route(connection: NWConnection, header: String, body: Data) {
+    private func route(connection: NWConnection, header: String, body: Data) async {
         let lines = header.components(separatedBy: "\r\n")
         guard let requestLine = lines.first else {
             respond(connection, status: 400, contentType: "text/plain", body: "Bad request")
@@ -226,7 +237,11 @@ final class RemoteServer: ObservableObject {
                 respond(connection, status: 400, contentType: "application/json", body: "{\"error\":\"text required\"}")
                 return
             }
-            onText?(text)
+            // A rejected prompt must stay in the remote composer's draft.
+            guard await onText?(text) == true else {
+                respond(connection, status: 409, contentType: "application/json", body: #"{"error":"not accepted"}"#)
+                return
+            }
             respond(connection, status: 202, contentType: "application/json", body: "{\"ok\":true}")
         case ("POST", "/api/stop"):
             onStop?()
@@ -294,6 +309,7 @@ final class RemoteServer: ObservableObject {
           const headers = { Authorization: 'Bearer ' + token };
           if (body) headers['Content-Type'] = 'application/json';
           const r = await fetch('/api/' + path, { method: path === 'status' ? 'GET' : 'POST', headers, body });
+          if (r.status === 409) throw new Error('Message not accepted. Check the current conversation on your Mac.');
           if (!r.ok) throw new Error(r.status === 401 ? 'Invalid token. Scan the current QR code.' : 'Request failed (' + r.status + ')');
           return r.json();
         }
