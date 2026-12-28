@@ -33,6 +33,7 @@ struct AgentSmoke {
         try FileManager.default.createDirectory(at: personal, withIntermediateDirectories: true)
         try #"[{"name":"audit","description":"Test audit","instructions":"audit-marker","tools":[],"provider":"local","model":"fixture-specialist"}]"#
             .write(to: personal.appendingPathComponent("agents.json"), atomically: true, encoding: .utf8)
+        try checkTokenizer(missingResources: recovering)
         if !recovering {
             try await checkAuditAndTitles()
             try await checkOpenCodeCatalog()

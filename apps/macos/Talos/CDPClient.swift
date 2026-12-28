@@ -37,25 +37,38 @@ enum CDPError: LocalizedError {
     }
 }
 
+/// One Chrome DevTools Protocol connection to a browser tab. The debugging
+/// endpoint advertises a WebSocket URL per target. Keep request IDs unique
+/// across reconnects so a delayed reply cannot complete a newer command.
 actor CDPClient {
+    private struct Request {
+        let continuation: CheckedContinuation<[String: Any], Error>
+        let timeout: Task<Void, Never>
+    }
+
     private let webSocketURL: URL
     private let session: URLSession
+    private let waitForTimeout: @Sendable () async throws -> Void
     private var task: URLSessionWebSocketTask?
     private var receiveTask: Task<Void, Never>?
-    private var pending: [Int: CheckedContinuation<[String: Any], Error>] = [:]
+    private var pending: [Int: Request] = [:]
     private var nextID = 1
 
-    init(webSocketURL: URL, session: URLSession = .shared) {
+    init(webSocketURL: URL, session: URLSession = .shared,
+         waitForTimeout: @escaping @Sendable () async throws -> Void = { try await Task.sleep(for: .seconds(30)) }) {
         self.webSocketURL = webSocketURL
         self.session = session
+        self.waitForTimeout = waitForTimeout
     }
 
     func connect() async throws {
+        try Task.checkCancellation()
+        close()
         let task = session.webSocketTask(with: webSocketURL)
         self.task = task
         task.resume()
         receiveTask = Task { [weak self] in
-            await self?.readLoop()
+            await self?.readLoop(task)
         }
     }
 
@@ -68,6 +81,7 @@ actor CDPClient {
     }
 
     func send(_ method: String, _ params: [String: Any] = [:]) async throws -> [String: Any] {
+        try Task.checkCancellation()
         guard let task else {
             throw CDPError.message("Not connected to Chrome.")
         }
@@ -83,20 +97,25 @@ actor CDPClient {
             throw CDPError.message("Could not encode a CDP message.")
         }
 
-        return try await withCheckedThrowingContinuation { continuation in
-            pending[id] = continuation
-            Task { [weak self] in
-                do {
-                    try await task.send(.string(text))
-                } catch {
-                    await self?.fail(id: id, error: error)
+        return try await withTaskCancellationHandler {
+            try Task.checkCancellation()
+            return try await withCheckedThrowingContinuation { continuation in
+                let timeout = Task { [weak self, waitForTimeout] in
+                    do { try await waitForTimeout() } catch { return }
+                    await self?.resolve(id, .failure(CDPError.message("Chrome did not answer \(method) in time.")))
                 }
+                pending[id] = Request(continuation: continuation, timeout: timeout)
+                Task { [weak self] in await self?.write(text, id: id, to: task) }
             }
-            Task { [weak self] in
-                try? await Task.sleep(nanoseconds: 30_000_000_000)
-                await self?.fail(id: id, error: CDPError.message("Chrome did not answer \(method) in time."))
-            }
+        } onCancel: {
+            Task { await self.resolve(id, .failure(CancellationError())) }
         }
+    }
+
+    private func write(_ text: String, id: Int, to socket: URLSessionWebSocketTask) async {
+        guard pending[id] != nil, task === socket else { return }
+        do { try await socket.send(.string(text)) }
+        catch { resolve(id, .failure(error)) }
     }
 
     func evaluate(_ expression: String) async throws -> Any? {
@@ -301,11 +320,11 @@ actor CDPClient {
         return url.path
     }
 
-    private func readLoop() async {
-        guard let task else { return }
-        while !Task.isCancelled {
+    private func readLoop(_ socket: URLSessionWebSocketTask) async {
+        while !Task.isCancelled, task === socket {
             do {
-                let message = try await task.receive()
+                let message = try await socket.receive()
+                guard task === socket else { return }
                 switch message {
                 case .string(let text):
                     handle(text)
@@ -320,6 +339,10 @@ actor CDPClient {
                 break
             }
         }
+        // A receive suspended on an old socket may finish after reconnect.
+        guard task === socket else { return }
+        task = nil
+        receiveTask = nil
         failPending(CDPError.message("Chrome closed the CDP connection."))
     }
 
@@ -327,28 +350,27 @@ actor CDPClient {
         guard let data = text.data(using: .utf8),
               let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let rawID = object["id"] as? NSNumber,
-              let continuation = pending.removeValue(forKey: rawID.intValue) else {
+              CFGetTypeID(rawID) != CFBooleanGetTypeID(),
+              let id = rawID as? Int else {
             return
         }
         if let error = object["error"] as? [String: Any] {
             let message = error["message"] as? String ?? "CDP error."
-            continuation.resume(throwing: CDPError.message(message))
+            resolve(id, .failure(CDPError.message(message)))
             return
         }
-        continuation.resume(returning: object["result"] as? [String: Any] ?? [:])
+        resolve(id, .success(object["result"] as? [String: Any] ?? [:]))
     }
 
-    private func fail(id: Int, error: Error) {
-        guard let continuation = pending.removeValue(forKey: id) else { return }
-        continuation.resume(throwing: error)
+    // Only the first reply, cancellation, timeout or disconnect wins.
+    private func resolve(_ id: Int, _ result: Result<[String: Any], Error>) {
+        guard let request = pending.removeValue(forKey: id) else { return }
+        request.timeout.cancel()
+        request.continuation.resume(with: result)
     }
 
     private func failPending(_ error: Error) {
-        let continuations = pending.values
-        pending.removeAll()
-        for continuation in continuations {
-            continuation.resume(throwing: error)
-        }
+        for id in pending.keys { resolve(id, .failure(error)) }
     }
 
     private func jsonString(_ value: String) -> String {

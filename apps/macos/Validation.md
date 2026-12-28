@@ -4,6 +4,33 @@ This report separates exercised behavior from capability claims. Talos has not
 been certified equivalent to Codex, tested for uninterrupted multi-day model
 execution, or shown to control arbitrary applications perfectly.
 
+## 28 December 2026 — release verification
+
+[Distribution steps](Release.md) cover separate local and Developer ID packages. This pass used Apple silicon, macOS 27.3.1 and Xcode 27.3. It found and fixed draft loss, stale Git operations, goal recovery after compaction, side chat cancellation, replaced terminal roots, malformed stream handling, missing browser integration, slow pastes, incorrect tokenizer counts and delayed browser cancellation.
+
+### Reproduction and evidence
+
+- `make check semantic-eval` ran 302 native tests, 35 agent checks, 20 browser and phone checks, eight localization tests and 64 plural cases. Search ranked an accepted file first on all 15 held-out and 20 authored queries. The comparison worksheet passed five Node tests.
+- `make coverage-live` reached 18,625 of 28,577 mapped production Swift lines (65.17%) across all 94 files. See `apps/macos/.build/qa/coverage/lines-live.tsv` after running it. These measurements exclude live models. The run left 9,952 mapped lines unexecuted. The protocol client reached 444 of 449 lines and the tokenizer 274 of 277. Line coverage does not measure every branch.
+- The isolated interface passed 26 views and 18 Settings pages in Debug. The release driver exercised 11 views and the same 18 pages. The packaged helper saved a synthetic page and selection. The File menu added the hostname and quoted selection to a draft without sending or queuing a message.
+- The desktop fixture initially failed to confirm pasted text. Repeating the test with a 360 ms editor delay reproduced early clipboard restoration. The updated desktop and browser fallback share one paste operation. The fixture verified cancellation, overlapping requests, multiple clipboard items and a newer copy. A clipboard read does not identify the reader. If the clipboard changes after dispatch, the target can still receive that newer copy. The three-second wait is bounded and an unconfirmed operation requires checking the destination.
+- The tokenizer checks used both shipped vocabulary files, an independent merge implementation for short pieces, a 16,384-byte input, cached counts and a separate process with no vocabulary. Browser protocol tests used real loopback HTTP and WebSocket connections with scripted replies. They never opened a personal browser profile.
+- The stress run passed 200 concurrent and queued turns. Package tests covered replacement of stale files, rollback, missing credentials and simulated notarization outcomes. The local universal app and extracted ZIP passed strict signature checks. The app and helper both include arm64 and x86_64.
+
+### Real models
+
+The 15-case suite used installed Ollama models with temporary workspaces. It exercised images, PDFs, reading and editing, three compatible streaming APIs, side chat, staged review, planning, a skill, a question, steering and goal verification.
+
+| Local model | Passed | Observations |
+| --- | ---: | --- |
+| Qwen 3.5 4B Q4_K_M | 15/15 | The release UI also showed the small-model warning, completed a real Chat turn and verified the exact visible answer, local history and reported token use. |
+| Qwen 3.5 2B Q4_K_M | 10/15 | Missed the plain read, standalone edit, skill, clarification and goal. Talos paused the goal without verification. |
+| Gemma 4 12B | 15/15 | Passed the two edit checks with read-back, type-checking and undo. No small-model warning. |
+
+The model suite ran on local Debug builds during the review. The release UI check used a re-signed copy with an isolated home and bundle ID. The browser debugging query initially ranked Settings first after the connection changes. Documenting the new connection lifetime in the protocol client restored the result. The ranking rules, queries and expected files were unchanged. This is a regression check on this repository, with no claim of accuracy on unrelated codebases.
+
+Paid hosted services, physical phones, all microphone and speech permission combinations, a fresh installation on macOS 14, and Apple notarization remain unverified on this build. Gatekeeper rejected the local ad hoc signature. Public release requires a valid Developer ID Application identity, Apple acceptance, stapling and a clean-machine check.
+
 ## 28 December 2026 — desktop workflow follow-up
 
 [App revision c3545985](https://github.com/james8464/Talos/commit/c3545985ad43264b05d35b0068803502e6ed9aad)

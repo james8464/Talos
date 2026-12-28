@@ -48,10 +48,8 @@ enum TokenizerFamily: String, Sendable {
 final class BPEVocabulary: @unchecked Sendable {
     let ranks: [Data: Int]
 
-    init?(name: String) {
-        guard let directory = TokenizerRegistry.resourceDirectory else { return nil }
-        let url = directory.appendingPathComponent("\(name).tiktoken")
-        guard let text = try? String(contentsOf: url, encoding: .utf8) else { return nil }
+    init?(url: URL?) {
+        guard let url, let text = try? String(contentsOf: url, encoding: .utf8) else { return nil }
         var ranks: [Data: Int] = [:]
         ranks.reserveCapacity(200_000)
         for line in text.split(separator: "\n") {
@@ -67,16 +65,29 @@ final class BPEVocabulary: @unchecked Sendable {
 }
 
 enum TokenizerRegistry {
-    static let cl100k = BPEVocabulary(name: "cl100k_base")
-    static let o200k = BPEVocabulary(name: "o200k_base")
+    // The context meter asks for a label during view updates. Resolve each
+    // resource once, and leave decoding the rank table to the first count.
+    private static let cl100kURL = resourceURL(for: .cl100k)
+    private static let o200kURL = resourceURL(for: .o200k)
+    static let cl100k = BPEVocabulary(url: cl100kURL)
+    static let o200k = BPEVocabulary(url: o200kURL)
 
-    static var resourceDirectory: URL? {
+    private static func resourceURL(for family: TokenizerFamily) -> URL? {
+        let name = family.rawValue + "_base"
+        let url: URL?
         if let override = ProcessInfo.processInfo.environment["TALOS_TOKENIZER_DIR"],
            !override.isEmpty {
-            return URL(fileURLWithPath: override, isDirectory: true)
+            url = URL(fileURLWithPath: override, isDirectory: true).appendingPathComponent(name + ".tiktoken")
+        } else {
+            url = Bundle.main.url(forResource: name, withExtension: "tiktoken")
         }
-        return Bundle.main.url(forResource: "o200k_base", withExtension: "tiktoken")?
-            .deletingLastPathComponent()
+        guard let url, let values = try? url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey, .isReadableKey]),
+              values.isRegularFile == true, values.isReadable == true, (values.fileSize ?? 0) > 0 else { return nil }
+        return url
+    }
+
+    static func hasResource(for family: TokenizerFamily) -> Bool {
+        family == .cl100k ? cl100kURL != nil : o200kURL != nil
     }
 
     static func vocabulary(for family: TokenizerFamily) -> BPEVocabulary? {
@@ -206,11 +217,14 @@ enum TokenCounter {
     }
 
     static func label(provider: String, model: String) -> String {
-        family(provider: provider, model: model)?.title ?? "Estimate"
+        guard let family = family(provider: provider, model: model),
+              TokenizerRegistry.hasResource(for: family) else { return "Estimate" }
+        return family.title
     }
 
     static func isExact(provider: String, model: String) -> Bool {
-        family(provider: provider, model: model) != nil
+        guard let family = family(provider: provider, model: model) else { return false }
+        return TokenizerRegistry.hasResource(for: family)
     }
 
     static func count(
@@ -238,14 +252,14 @@ enum TokenCounter {
         var total = 0
         var cursor = 0
         for match in regex.matches(in: text, range: NSRange(location: 0, length: nsText.length)) {
+            // An unrecognized marker is ordinary text. Preserve its original
+            // boundaries so BPE can merge adjacent whitespace or punctuation.
+            guard family.specialTokens.contains(nsText.substring(with: match.range)) else { continue }
             if match.range.location > cursor {
                 let piece = nsText.substring(with: NSRange(location: cursor, length: match.range.location - cursor))
                 total += encodePlain(piece, family: family, vocabulary: vocabulary)
             }
-            let token = nsText.substring(with: match.range)
-            total += family.specialTokens.contains(token)
-                ? 1
-                : encodePlain(token, family: family, vocabulary: vocabulary)
+            total += 1
             cursor = match.range.location + match.range.length
         }
         if cursor < nsText.length {

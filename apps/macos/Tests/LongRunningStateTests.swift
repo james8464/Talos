@@ -643,6 +643,49 @@ extension LongRunningStateTests {
 }
 
 extension LongRunningStateTests {
+    func testManagedRestrictionsReplacePermissiveValuesAndExplicitlyClearLists() throws {
+        let hook = HookDefinition(name: "fixture", event: .preToolUse, command: "true")
+        let base = ManagedPolicy(
+            version: 1, name: "Base", message: "Local", provider: .openAI, model: "prior", reasoning: "high",
+            sandbox: .fullAccess, approval: .never, network: true, enableShell: true, enableFileEdits: true,
+            enableComputerUse: true, enableWeb: true, enableBrowser: true, enablePlan: true,
+            autoReview: true, maxToolSteps: 10, hooks: [hook], mcpServers: [MCPServerConfig(name: "fixture")]
+        )
+        let override = ManagedPolicy(
+            version: 2, name: "Offline", message: "Managed", provider: .local, model: "sample", reasoning: "low",
+            sandbox: .readOnly, approval: .onRequest, network: false, enableShell: false, enableFileEdits: false,
+            enableComputerUse: false, enableWeb: false, enableBrowser: false, enablePlan: false,
+            autoReview: false, maxToolSteps: 1, hooks: [], mcpServers: []
+        )
+        let data = try JSONEncoder().encode(override)
+        let merged = try JSONDecoder().decode(ManagedPolicy.self, from: data).merged(over: base)
+        XCTAssertEqual(merged, override)
+        XCTAssertEqual(merged.title, "Offline")
+        XCTAssertEqual(merged.lockedSummary.count, 16)
+        XCTAssertTrue(merged.isModelLocked && merged.isReasoningLocked && merged.isHooksLocked && merged.isMCPLocked)
+        XCTAssertTrue(merged.allows(choice: ModelChoice(provider: .local, id: "sample")))
+        XCTAssertFalse(merged.allows(choice: ModelChoice(provider: .openAI, id: "sample")))
+        XCTAssertFalse(merged.allows(choice: ModelChoice(provider: .local, id: "prior")))
+        XCTAssertEqual(merged.enforcedReasoning("high"), "low")
+        XCTAssertEqual(base.hooks, [hook])
+        XCTAssertEqual(base.mcpServers?.count, 1)
+    }
+
+    func testPartialPolicyRetainsOmittedControlsAndDoesNotInventLocks() throws {
+        let initial = ManagedPolicy(name: "  ", network: false, enableShell: false, maxToolSteps: 3)
+        XCTAssertEqual(initial.title, "Managed policy")
+        XCTAssertEqual(initial.merged(over: nil), initial)
+        let json = Data(#"{"enableBrowser":false}"#.utf8)
+        let merged = try JSONDecoder().decode(ManagedPolicy.self, from: json).merged(over: initial)
+        XCTAssertEqual(merged, ManagedPolicy(name: "  ", network: false, enableShell: false,
+                                             enableBrowser: false, maxToolSteps: 3))
+        XCTAssertFalse(merged.isModelLocked || merged.isReasoningLocked || merged.isHooksLocked || merged.isMCPLocked)
+        XCTAssertTrue(merged.allows(choice: ModelChoice(provider: .local, id: "fixture")))
+        XCTAssertEqual(merged.enforcedReasoning("high"), "high")
+        XCTAssertNil(merged.enforcedReasoning(nil))
+        XCTAssertThrowsError(try JSONDecoder().decode(ManagedPolicy.self, from: Data(#"{"network":"false"}"#.utf8)))
+    }
+
     func testMalformedSignedPolicyCannotFallBackToUnsignedFields() throws {
         let fixture = try TestWorkspace()
         defer { fixture.remove() }

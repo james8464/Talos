@@ -363,6 +363,8 @@ if __name__ == "__main__":
         if "LLVM_PROFILE_FILE" in os.environ:
             environment["LLVM_PROFILE_FILE"] = os.environ["LLVM_PROFILE_FILE"]
         for flags in ([], ["--recover"]):
+            resources = Path(home) / "missing-tokenizer" if flags else products / "Talos.app/Contents/Resources"
+            environment["TALOS_TOKENIZER_DIR"] = str(resources)
             subprocess.run([binary, home, str(server.server_port), *flags], cwd=home, timeout=45 + 4 * cycles,
                            check=True, env=environment)
         expected = Counter({"transient fault": 2, "long rate limit": 1, "stream disconnect": 1,
