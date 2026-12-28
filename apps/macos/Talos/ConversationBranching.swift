@@ -1,5 +1,27 @@
 import Foundation
 
+extension ChatMessage {
+    // Commands and summaries share the assistant role for display, but they
+    // never represent a model reply to retry.
+    var isRetryableReply: Bool {
+        role == .assistant && !isStreaming && model != "Command" && model != "Context summary"
+    }
+}
+
+extension Session {
+    var latestRetryableReply: ChatMessage? {
+        guard let user = messages.lastIndex(where: { $0.role == .user }) else { return nil }
+        return messages[user...].last(where: \.isRetryableReply)
+    }
+
+    /// Only the most recent retained successful update can restore a plan.
+    /// Never fall back past a legacy or oversized update without a snapshot.
+    func planForPrefix(_ count: Int) -> [PlanStep] {
+        guard messages.dropFirst(count).contains(where: \.isSuccessfulPlanUpdate) else { return plan }
+        return messages.prefix(count).last(where: \.isSuccessfulPlanUpdate)?.planSnapshot ?? []
+    }
+}
+
 struct MessageEditPlan {
     let prefix: [ChatMessage]
     let user: ChatMessage
@@ -27,7 +49,7 @@ enum ConversationBranching {
 
     static func retry(_ messages: [ChatMessage], messageID: UUID) -> MessageRetryPlan? {
         guard let index = messages.firstIndex(where: { $0.id == messageID }),
-              messages[index].role == .assistant else { return nil }
+              messages[index].isRetryableReply else { return nil }
         guard let userIndex = messages[..<index].lastIndex(where: { $0.role == .user }) else {
             return nil
         }

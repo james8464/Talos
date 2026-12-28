@@ -141,7 +141,7 @@ struct TalosApp: App {
                     .keyboardShortcut("g", modifiers: [.command, .shift])
                 Divider()
                 Button("Retry Last Turn") { model.retryLastTurn() }
-                    .disabled(model.isStreaming || model.selected?.messages.contains(where: { $0.role == .assistant }) != true)
+                    .disabled(model.isStreaming || model.selected?.latestRetryableReply == nil)
                 Button("Fork chat") {
                     if let id = model.selectedID { model.fork(id) }
                 }

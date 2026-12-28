@@ -12,7 +12,7 @@ private struct Failure: Error {
 /// only a unique test pasteboard, and its image contains only its own NSView.
 @MainActor
 private final class Editor: NSTextView {
-    override func paste(_ sender: Any?) {
+    override func paste(_: Any?) {
         // Simulate an editor handling the queued shortcut after the caller
         // cancels. Restoring the previous pasteboard immediately is unsafe.
         DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(45)) {

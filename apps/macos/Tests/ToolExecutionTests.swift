@@ -831,6 +831,69 @@ final class ToolExecutionTests: XCTestCase {
             await session.close()
         } catch { await session.close(); throw error }
     }
+
+    func testTerminalPreservesLongQuotedCommandsAndSplitUTF8Output() async throws {
+        let fixture = try TestWorkspace()
+        defer { fixture.remove() }
+        let session = TerminalSession(workspace: fixture.root)
+        do {
+            try await session.start()
+            let payload = String(repeating: "😀'α", count: 1200)
+            let long = try await session.run("printf '%s' \"\(payload)\"", timeout: 4)
+            XCTAssertEqual(long.exitCode, 0)
+            XCTAssertEqual(long.output, payload)
+            let split = try await session.run(#"printf '\360\237'; /bin/sleep 0.2; printf '\245\225'"#, timeout: 3)
+            XCTAssertEqual(split.exitCode, 0)
+            XCTAssertEqual(split.output, "🥕")
+            await session.close()
+        } catch { await session.close(); throw error }
+    }
+
+    func testTerminalPollingDoesNotStealAnActiveCommandsExitStatus() async throws {
+        let fixture = try TestWorkspace()
+        defer { fixture.remove() }
+        let session = TerminalSession(workspace: fixture.root)
+        do {
+            try await session.start()
+            let running = Task {
+                try await session.run("/bin/sleep 0.15; printf complete; false", timeout: 3)
+            }
+            for _ in 0..<40 {
+                try await Task.sleep(for: .milliseconds(10))
+                if await session.read().contains("complete") { break }
+            }
+            let result = try await running.value
+            XCTAssertEqual(result.exitCode, 1)
+            XCTAssertEqual(result.output, "complete")
+            await session.close()
+        } catch { await session.close(); throw error }
+    }
+
+    func testTerminalInterruptAfterTimeoutKeepsSessionUsable() async throws {
+        let fixture = try TestWorkspace()
+        defer { fixture.remove() }
+        let session = TerminalSession(workspace: fixture.root)
+        do {
+            try await session.start()
+            let waiting = try await session.run("export TALOS_STATE=ready; /bin/sleep 6", timeout: 0.2)
+            XCTAssertTrue(waiting.timedOut)
+            try await session.interrupt()
+            var next: TerminalResult?
+            for _ in 0..<40 {
+                try await Task.sleep(for: .milliseconds(50))
+                do {
+                    next = try await session.run("printf '%s' $TALOS_STATE", timeout: 2)
+                    break
+                } catch let error as TerminalError where error.localizedDescription.contains("already running") {
+                    continue
+                }
+            }
+            XCTAssertEqual(next?.exitCode, 0)
+            XCTAssertEqual(next?.output, "ready")
+            await session.close()
+        } catch { await session.close(); throw error }
+    }
+
     func testRealSwiftLanguageServerReportsAndClearsDiagnostics() async throws {
         guard LSPManager.executable(named: "sourcekit-lsp") != nil else {
             throw XCTSkip("sourcekit-lsp is not installed")

@@ -752,7 +752,7 @@ private struct TaskView: View {
                                 onEdit: message.role == .user ? {
                                     model.editMessage(session.id, message.id)
                                 } : nil,
-                                onRetry: message.role == .assistant ? {
+                                onRetry: message.isRetryableReply ? {
                                     Task { _ = await model.retryMessage(session.id, message.id) }
                                 } : nil,
                                 onFork: {

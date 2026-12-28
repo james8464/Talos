@@ -20,7 +20,7 @@ def run():
     with tempfile.TemporaryDirectory(prefix="talos-desktop-") as temp:
         home = Path(temp).resolve()
         runner = home / "DesktopSmoke"
-        subprocess.run(["swiftc", "-parse-as-library", "-I", products, here / "main.swift",
+        subprocess.run(["swiftc", "-parse-as-library", "-I", products, here / "DesktopSmokeTests.swift",
                         binaries / "Talos.debug.dylib", "-Xlinker", "-rpath", "-Xlinker", binaries,
                         "-o", runner], check=True)
         env = {"CFFIXED_USER_HOME": str(home), "HOME": str(home),

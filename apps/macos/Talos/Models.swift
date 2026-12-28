@@ -135,19 +135,37 @@ struct ChatMessage: Identifiable, Codable, Equatable {
     var parentID: UUID? = nil
     var revisionOf: UUID? = nil
     var retryOf: UUID? = nil
+    // Only the validated replacement belongs to the tool result. Never save
+    // raw call arguments or a partial plan that would silently lose steps.
+    private(set) var planSnapshot: [PlanStep]?
+    var isSuccessfulPlanUpdate: Bool {
+        role == .tool && toolName == "update_plan" && toolStatus == .succeeded
+    }
+
+    private static func boundedPlan(_ steps: [PlanStep]?) -> [PlanStep]? {
+        guard let steps, (1...64).contains(steps.count) else { return nil }
+        var remaining = 8_192
+        for step in steps {
+            let bytes = step.title.utf8.count
+            guard bytes <= remaining, !step.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+            remaining -= bytes
+        }
+        return steps
+    }
+
     // Only populated on the outgoing copy, excluded from CodingKeys.
     var fileReceipt: NativeFileReceipt?
 
     private enum CodingKeys: String, CodingKey {
         case id, role, text, isStreaming, model, toolName, toolActivity, toolStatus
         case attachmentPath, attachments, attachmentText, mediaFingerprints, createdAt
-        case parentID, revisionOf, retryOf
+        case parentID, revisionOf, retryOf, planSnapshot
     }
 
     init(id: UUID = UUID(), role: Role, text: String, isStreaming: Bool = false,
          model: String? = nil, toolName: String? = nil, toolActivity: String? = nil, toolStatus: ToolStatus? = nil,
          attachmentPath: String? = nil, attachments: [String] = [], mediaFingerprints: [String: Data]? = nil, createdAt: Date = Date(),
-         parentID: UUID? = nil, revisionOf: UUID? = nil, retryOf: UUID? = nil) {
+         parentID: UUID? = nil, revisionOf: UUID? = nil, retryOf: UUID? = nil, planSnapshot: [PlanStep]? = nil) {
         self.id = id
         self.role = role
         self.text = text
@@ -163,6 +181,7 @@ struct ChatMessage: Identifiable, Codable, Equatable {
         self.parentID = parentID
         self.revisionOf = revisionOf
         self.retryOf = retryOf
+        if isSuccessfulPlanUpdate { self.planSnapshot = Self.boundedPlan(planSnapshot) }
     }
 
     init(from decoder: Decoder) throws {
@@ -189,6 +208,9 @@ struct ChatMessage: Identifiable, Codable, Equatable {
         parentID = try container.decodeIfPresent(UUID.self, forKey: .parentID)
         revisionOf = try container.decodeIfPresent(UUID.self, forKey: .revisionOf)
         retryOf = try container.decodeIfPresent(UUID.self, forKey: .retryOf)
+        if isSuccessfulPlanUpdate {
+            planSnapshot = Self.boundedPlan(try? container.decodeIfPresent([PlanStep].self, forKey: .planSnapshot))
+        }
     }
 }
 

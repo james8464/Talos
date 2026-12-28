@@ -28,7 +28,8 @@ actor TerminalSession {
     private let process = Process()
     private let input = Pipe()
     private let output = Pipe()
-    private var buffer = ""
+    // PTY reads can split a UTF-8 sequence. Decode once a result is framed.
+    private var buffer = Data()
     private var started = false
     private var closed = false
     private var busy = false
@@ -52,10 +53,21 @@ actor TerminalSession {
         let rc = """
         PROMPT=''
         RPROMPT=''
+        PROMPT2=''
         PROMPT_EOL_MARK=''
         unsetopt prompt_sp 2>/dev/null
         unsetopt zle 2>/dev/null
         stty -echo 2>/dev/null
+        # Ctrl-C skips commands following eval. Emit the status on return to
+        # the prompt, including an interrupted foreground process (exit 130).
+        function __talos_finish {
+            local code=$?
+            if [[ -n "${__talos_marker:-}" ]]; then
+                builtin printf '\\n%s:%s\\n' "$__talos_marker" "$code"
+                unset __talos_marker
+            fi
+        }
+        precmd_functions+=(__talos_finish)
         """
         try rc.write(to: directory.appendingPathComponent(".zshrc"), atomically: true, encoding: .utf8)
 
@@ -91,8 +103,8 @@ actor TerminalSession {
         try write("printf '__TALOS_%s__\\n' READY\n")
         for _ in 0..<80 {
             try await Task.sleep(nanoseconds: 100_000_000)
-            if buffer.contains("__TALOS_READY__") {
-                buffer = ""
+            if buffer.range(of: Data("__TALOS_READY__".utf8)) != nil {
+                buffer.removeAll()
                 return
             }
             if closed {
@@ -106,9 +118,8 @@ actor TerminalSession {
         guard started, !closed else {
             throw TerminalError.message("The terminal is not running.")
         }
-        if let pendingMarker, let result = extract(marker: pendingMarker) {
+        if !busy, let pendingMarker, extract(marker: pendingMarker) != nil {
             self.pendingMarker = nil
-            buffer = result.output + "\n" + buffer
         }
         guard !busy, pendingMarker == nil else {
             throw TerminalError.message("A terminal command is already running. Send Ctrl-C to interrupt it first.")
@@ -118,25 +129,27 @@ actor TerminalSession {
 
         let marker = "__TALOS_DONE_\(UUID().uuidString)__"
         pendingMarker = marker
-        buffer = ""
-        // Parse the marker and command together so an interactive command
-        // cannot consume the marker as its first line of user input.
-        let quoted = command.replacingOccurrences(of: "'", with: "'\\''")
+        buffer.removeAll()
+        // Parse the marker and command together so a command reading from
+        // stdin never consumes any of its own completion protocol.
         do {
-            try write("builtin eval '\(quoted)'; builtin printf '\\n\(marker):%s\\n' $?\n")
+            try write("__talos_marker='\(marker)'; builtin eval '\(Self.quoted(command))'\n")
         } catch {
             pendingMarker = nil
             throw error
         }
 
         let deadline = Date().addingTimeInterval(timeout)
-        while Date() < deadline {
+        while true {
             if let result = extract(marker: marker) {
                 pendingMarker = nil
                 return result
             }
             if closed {
-                return TerminalResult(output: Self.clean(buffer), exitCode: nil, timedOut: false)
+                return TerminalResult(output: outputText, exitCode: nil, timedOut: false)
+            }
+            if Date() >= deadline {
+                return TerminalResult(output: outputText, exitCode: nil, timedOut: true)
             }
             do {
                 try await Task.sleep(nanoseconds: 100_000_000)
@@ -147,7 +160,6 @@ actor TerminalSession {
                 throw error
             }
         }
-        return TerminalResult(output: Self.clean(buffer), exitCode: nil, timedOut: true)
     }
 
     func send(_ text: String) throws {
@@ -159,16 +171,17 @@ actor TerminalSession {
 
     func read() -> String {
         if let pendingMarker {
-            if let result = extract(marker: pendingMarker) {
-                self.pendingMarker = nil
-                let text = result.output
-                return text
+            if let result = extract(marker: pendingMarker, consume: !busy) {
+                // A concurrent reader may inspect the output but only the
+                // active run can consume its completion marker and exit code.
+                if !busy { self.pendingMarker = nil }
+                return result.output
             }
             // Keep the sentinel while a timed-out command is still active.
-            return Self.clean(buffer)
+            return outputText
         }
-        let text = Self.clean(buffer)
-        buffer = ""
+        let text = outputText
+        buffer.removeAll()
         return text
     }
 
@@ -189,35 +202,46 @@ actor TerminalSession {
         }
     }
 
-    private func extract(marker: String) -> TerminalResult? {
-        let normalized = buffer.replacingOccurrences(of: "\r\n", with: "\n")
-        guard let markerRange = normalized.range(of: marker + ":") else { return nil }
-        let afterMarker = normalized[markerRange.upperBound...]
-        guard let newline = afterMarker.firstIndex(of: "\n") else { return nil }
-        let codeText = afterMarker[..<newline].trimmingCharacters(in: .whitespacesAndNewlines)
-        var end = markerRange.lowerBound
-        while end > normalized.startIndex {
-            let previous = normalized.index(before: end)
-            if normalized[previous] == "\n" {
-                end = previous
+    // Darwin's canonical PTY input drops bytes on long physical lines.
+    // Break the quoted argument at scalar boundaries using line continuations.
+    private static func quoted(_ command: String) -> String {
+        var result = ""
+        result.reserveCapacity(command.utf8.count)
+        var bytes = 0
+        for scalar in command.unicodeScalars {
+            if bytes >= 512 {
+                result += "'\\\n'"
+                bytes = 0
+            }
+            if scalar == "'" {
+                result += "'\\''"
+                bytes += 4
             } else {
-                break
+                result.unicodeScalars.append(scalar)
+                bytes += scalar.utf8.count
             }
         }
-        let text = String(normalized[normalized.startIndex..<end])
-        let result = TerminalResult(
-            output: Self.clean(text),
-            exitCode: Int(codeText),
-            timedOut: false
-        )
-        buffer = String(normalized[normalized.index(after: newline)...])
         return result
     }
 
+    private var outputText: String {
+        Self.clean(String(decoding: buffer, as: UTF8.self))
+    }
+
+    private func extract(marker: String, consume: Bool = true) -> TerminalResult? {
+        guard let range = buffer.range(of: Data((marker + ":").utf8)),
+              let newline = buffer[range.upperBound...].firstIndex(of: 10) else { return nil }
+        let code = String(decoding: buffer[range.upperBound..<newline], as: UTF8.self)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let output = Self.clean(String(decoding: buffer[..<range.lowerBound], as: UTF8.self))
+        if consume { buffer.removeSubrange(...newline) }
+        return TerminalResult(output: output, exitCode: Int(code), timedOut: false)
+    }
+
     private func append(_ data: Data) {
-        buffer += String(decoding: data, as: UTF8.self)
+        buffer.append(data)
         if buffer.count > 4_000_000 {
-            buffer = String(buffer.suffix(2_000_000))
+            buffer = Data(buffer.suffix(2_000_000).drop(while: { $0 & 0xc0 == 0x80 }))
         }
     }
 

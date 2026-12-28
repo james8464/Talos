@@ -1,5 +1,7 @@
 @testable import Talos
+import AppKit
 import Foundation
+import PDFKit
 
 @main
 struct LiveAgent {
@@ -43,6 +45,38 @@ struct LiveAgent {
             throw Failure("\(mode) did not return exactly the six digits")
         }
         print("PASS live Ollama \(model) \(mode) complete stream and exact random value")
+    }
+
+    // Keep the challenge entirely in pixels. A PDF with a text layer could
+    // pass without the model ever receiving an image.
+    @MainActor
+    static func challenge(_ value: String, at url: URL) throws {
+        let bounds = NSRect(x: 0, y: 0, width: 768, height: 240)
+        guard let bitmap = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: Int(bounds.width),
+            pixelsHigh: Int(bounds.height), bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true,
+            isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0),
+              let context = NSGraphicsContext(bitmapImageRep: bitmap) else { throw Failure("No bitmap context") }
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = context
+        NSColor.white.setFill()
+        NSBezierPath(rect: bounds).fill()
+        let digits = NSAttributedString(string: value, attributes: [
+            .font: NSFont.monospacedDigitSystemFont(ofSize: 148, weight: .bold), .foregroundColor: NSColor.black
+        ])
+        let size = digits.size()
+        digits.draw(at: NSPoint(x: (bounds.width - size.width) / 2, y: (bounds.height - size.height) / 2))
+        NSGraphicsContext.restoreGraphicsState()
+        guard let png = bitmap.representation(using: .png, properties: [:]) else { throw Failure("No PNG") }
+        if url.pathExtension == "png" {
+            try png.write(to: url, options: .atomic)
+        } else {
+            guard let image = NSImage(data: png), let page = PDFPage(image: image) else { throw Failure("No PDF page") }
+            let pdf = PDFDocument()
+            pdf.insert(page, at: 0)
+            guard pdf.write(to: url), PDFLoader.text(path: url.path)?.text == "" else {
+                throw Failure("Expected an image-only PDF")
+            }
+        }
     }
 
     @MainActor
@@ -90,8 +124,23 @@ struct LiveAgent {
         }
         let source = workspace.appendingPathComponent(editing ? "Counter.swift" : "sample.txt")
         let original = editing ? "// ID \(value)\nfunc increment(_ x: Int) -> Int { x - 1 }\n"
-            : (mode == "ask" ? "unused" : value)
+            : (["ask", "image", "pdf"].contains(mode) ? "unused" : value)
         try original.write(to: source, atomically: true, encoding: .utf8)
+        let reviewFile = workspace.appendingPathComponent("Counter.swift")
+        let code = "// increment must add one\nfunc increment(_ x: Int) -> Int { x - 1 }\n"
+        if mode == "review" {
+            try code.write(to: reviewFile, atomically: true, encoding: .utf8)
+            for args in [["init", "--quiet", "--template="], ["add", "--", "Counter.swift"]] {
+                let git = Process()
+                git.executableURL = URL(fileURLWithPath: "/usr/bin/git")
+                git.arguments = args
+                git.environment = ["HOME": home.path, "PATH": "/usr/bin:/bin", "GIT_CONFIG_NOSYSTEM": "1"]
+                git.currentDirectoryURL = workspace
+                try git.run()
+                git.waitUntilExit()
+                guard git.terminationStatus == 0 else { throw Failure("Review fixture setup failed") }
+            }
+        }
         UserDefaults.standard.setVolatileDomain([
             "reasoningByModel": Data("{}".utf8),
             "workspacePath": workspace.path, "localURL": endpoint, "selectedProvider": "local",
@@ -156,20 +205,35 @@ struct LiveAgent {
               let id = model.selectedID else {
             throw Failure("Unexpected provider, settings or workspace.")
         }
-        if mode == "review" {
-            let file = workspace.appendingPathComponent("Counter.swift")
-            let code = "// increment must add one\nfunc increment(_ x: Int) -> Int { x - 1 }\n"
-            try code.write(to: file, atomically: true, encoding: .utf8)
-            for args in [["init", "--quiet", "--template="], ["add", "--", "Counter.swift"]] {
-                let git = Process()
-                git.executableURL = URL(fileURLWithPath: "/usr/bin/git")
-                git.arguments = args
-                git.environment = ["HOME": home.path, "PATH": "/usr/bin:/bin", "GIT_CONFIG_NOSYSTEM": "1"]
-                git.currentDirectoryURL = workspace
-                try git.run()
-                git.waitUntilExit()
-                guard git.terminationStatus == 0 else { throw Failure("Review fixture setup failed") }
+        if mode == "image" || mode == "pdf" {
+            let file = workspace.appendingPathComponent(mode == "pdf" ? "digits.pdf" : "digits.png")
+            try challenge(value, at: file)
+            let paths = [file.path]
+            guard model.modelCapabilities.supportsVision, model.setMode(.chat) else {
+                throw Failure("Expected a vision-capable model in chat mode")
             }
+            guard await model.submitFromComposer("Read the six digits in the attachment. Reply with exactly the six digits and nothing else.",
+                attachments: paths, sessionID: id) else { throw Failure("Attachment rejected") }
+            try await wait { !model.hasActiveRuns }
+            guard let chat = try store.load()?.sessions.first(where: { $0.id == id }),
+                  chat.runCheckpoint?.status == .completed,
+                  !chat.messages.contains(where: { $0.toolName != nil }),
+                  let request = chat.messages.last(where: { $0.role == .user }), request.attachments == paths,
+                  let hashes = request.mediaFingerprints, hashes == ImageLoader.fingerprints(paths),
+                  ImageLoader.load(paths: paths, fingerprints: hashes).count == 1,
+                  let reply = chat.messages.last, reply.role == .assistant,
+                  reply.text.trimmingCharacters(in: .whitespacesAndNewlines) == value else {
+                throw Failure("Expected \(mode) with persisted fingerprint and exact visual answer")
+            }
+            try challenge("000000", at: file)
+            guard ImageLoader.load(paths: paths).count == 1,
+                  ImageLoader.load(paths: paths, fingerprints: hashes).isEmpty else {
+                throw Failure("Expected modified attachment to be rejected")
+            }
+            print("PASS live Ollama \(name) \(mode) pixels, exact answer and changed attachment rejection")
+            return
+        }
+        if mode == "review" {
             guard model.submit("/review --staged"), model.hasActiveRuns else {
                 throw Failure("The review did not start")
             }
@@ -177,7 +241,7 @@ struct LiveAgent {
             guard let message = model.selected?.messages.last, message.text.hasPrefix("Review · Staged changes"),
                   message.text.contains("increment"),
                   ["subtract", "decrement", "minus", "x - 1", "x-1"].contains(where: message.text.lowercased().contains),
-                  !approvedWrite, try String(contentsOf: file, encoding: .utf8) == code else {
+                  !approvedWrite, try String(contentsOf: reviewFile, encoding: .utf8) == code else {
                 throw Failure("Expected a review identifying the incorrect increment without editing")
             }
             print("PASS live Ollama \(name) staged Git review identified the incorrect increment")

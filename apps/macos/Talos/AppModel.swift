@@ -1214,7 +1214,7 @@ final class AppModel: ObservableObject {
         guard available(sessionID),
               let index = sessions.firstIndex(where: { $0.id == sessionID }),
               let plan = ConversationBranching.retry(sessions[index].messages, messageID: messageID) else {
-            let message = "Select an assistant message that follows a user message."
+            let message = String(localized: "Select an assistant message that follows a user message.")
             error = message
             return .failure(ToolError.message(message))
         }
@@ -1267,13 +1267,16 @@ final class AppModel: ObservableObject {
             title: "\(source.title) branch",
             projectPath: source.projectPath,
             messages: copied,
-            plan: source.plan,
+            plan: source.planForPrefix(messages.count),
             approvedTools: [],
             forkedFromSessionID: source.id,
             forkedFromMessageID: messageID
         )
         fork.mode = source.mode
-        fork.compactionAnchor = source.compactionAnchor
+        // The latest goal or steering instruction may belong to a later user turn.
+        if !source.messages.dropFirst(messages.count).contains(where: { $0.role == .user }) {
+            fork.compactionAnchor = source.compactionAnchor
+        }
         fork.updatedAt = Date()
         sessions.insert(fork, at: 0)
         selectedID = fork.id
@@ -1281,13 +1284,16 @@ final class AppModel: ObservableObject {
         return .success(fork.id)
     }
 
-    func retryLastTurn() {
-        guard !isStreaming, let id = selectedID,
-              let index = sessions.firstIndex(where: { $0.id == id }),
-              let assistant = sessions[index].messages.last(where: { $0.role == .assistant }) else {
-            return
+    @discardableResult
+    func retryLastTurn() -> Bool {
+        guard let session = selected, available(session.id) else { return false }
+        guard let assistant = session.latestRetryableReply else {
+            error = String(localized: "The latest user message has no model reply to retry.")
+            return false
         }
+        let id = session.id
         Task { _ = await retryMessage(id, assistant.id) }
+        return true
     }
 
     func clearHistory() {
@@ -1728,6 +1734,7 @@ final class AppModel: ObservableObject {
         }
         undoPreview = nil
         if let branchPrefix {
+            candidate.plan = candidate.planForPrefix(branchPrefix.count)
             candidate.messages = branchPrefix
             candidate.discardEditCheckpoints()
             candidate.runCheckpoint = nil
@@ -1839,6 +1846,7 @@ final class AppModel: ObservableObject {
             let command = parts[0].lowercased()
             let body = parts.count > 1 ? String(parts[1]).trimmingCharacters(in: .whitespacesAndNewlines) : ""
             if command == "/queue", !body.isEmpty { return .handled(enqueue(body, attachments: attachments)) }
+            if command == "/retry" { return .handled(retryLastTurn()) }
             if command == "/steer" {
                 guard !body.isEmpty, attachments.isEmpty else {
                     error = "Use /steer followed by a text instruction without attachments."
@@ -2012,8 +2020,6 @@ final class AppModel: ObservableObject {
             openSettings(.models)
         case "/queue":
             appendCommandMessage(queueSummary())
-        case "/retry":
-            retryLastTurn()
         case "/fork", "/branch":
             if let id = selectedID { fork(id) }
         case "/archive":
@@ -2484,6 +2490,7 @@ final class AppModel: ObservableObject {
         sessions[index].discardEditCheckpoints()
         sessions[index].runCheckpoint = nil
         sessions[index].compactionAnchor = nil
+        sessions[index].plan = sessions[index].planForPrefix(userIndex)
         sessions[index].messages.removeSubrange(userIndex...)
         sessions[index].updatedAt = Date()
         saveSessions()
@@ -4199,7 +4206,8 @@ final class AppModel: ObservableObject {
             toolStatus: result.status,
             attachmentPath: result.attachmentPath,
             mediaFingerprints: result.attachmentPath.map { ImageLoader.fingerprints([$0]) },
-            parentID: parentID ?? sessions[index].messages.last?.id
+            parentID: parentID ?? sessions[index].messages.last?.id,
+            planSnapshot: call.name == "update_plan" ? sessions[index].plan : nil
         )
         sessions[index].messages.append(message)
         let workspace = workspaceURL(for: sessionID)

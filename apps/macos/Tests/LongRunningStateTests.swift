@@ -2,6 +2,59 @@ import XCTest
 import TalosToolParser
 
 final class LongRunningStateTests: XCTestCase {
+    func testCuttingAConversationRestoresOnlyTheLastRetainedPlan() throws {
+        let original = [PlanStep(title: "Inspect", status: .completed), PlanStep(title: "Verify", status: .inProgress)]
+        let replacement = [PlanStep(title: "Later work")]
+        let first = ChatMessage(role: .tool, text: "Updated", toolName: "update_plan", toolStatus: .succeeded,
+                                planSnapshot: original)
+        let failure = ChatMessage(role: .tool, text: "Rejected", toolName: "update_plan", toolStatus: .failed,
+                                  planSnapshot: replacement)
+        let last = ChatMessage(role: .tool, text: "Updated", toolName: "update_plan", toolStatus: .succeeded,
+                               planSnapshot: replacement)
+        let session = Session(title: "Branch", messages: [first, failure, last, failure], plan: replacement)
+        let encoded = try JSONEncoder().encode(session)
+        let saved = try JSONDecoder().decode(Session.self, from: encoded)
+        XCTAssertEqual(saved, session)
+        XCTAssertNil(saved.messages[1].planSnapshot)
+        XCTAssertEqual(saved.messages[0].planSnapshot, original)
+        XCTAssertTrue(saved.planForPrefix(0).isEmpty)
+        XCTAssertEqual(saved.planForPrefix(1), original)
+        XCTAssertEqual(saved.planForPrefix(2), original)
+        XCTAssertEqual(saved.planForPrefix(3), replacement)
+        XCTAssertEqual(ConversationBranching.copy(saved.messages).first?.planSnapshot, original)
+        XCTAssertFalse(String(decoding: encoded, as: UTF8.self).contains("arguments"))
+
+        // A successful legacy receipt is newer than the known snapshot.
+        // Skipping it would revive an obsolete plan.
+        let legacy = try JSONDecoder().decode(ChatMessage.self, from: Data(
+            #"{"role":"tool","text":"Updated","toolName":"update_plan","toolStatus":"succeeded"}"#.utf8))
+        var mixed = saved
+        mixed.messages[1] = legacy
+        XCTAssertTrue(mixed.planForPrefix(2).isEmpty)
+        mixed.messages = [first, ChatMessage(role: .user, text: "New direction"), last, failure]
+        XCTAssertTrue(mixed.applyCompaction("Earlier work", replacing: mixed.messages))
+        XCTAssertTrue(mixed.planForPrefix(2).isEmpty)
+    }
+
+    func testPlanSnapshotLimitsExcludeUnrelatedAndOversizedResultsWithoutClipping() throws {
+        func receipt(_ steps: [PlanStep], name: String = "update_plan") -> ChatMessage {
+            ChatMessage(role: .tool, text: "Updated", toolName: name, toolStatus: .succeeded, planSnapshot: steps)
+        }
+        let full = (0..<64).map { PlanStep(title: "Item \($0)") }
+        XCTAssertEqual(receipt(full).planSnapshot, full)
+        XCTAssertNil(receipt(full + [PlanStep(title: "Excess")]).planSnapshot)
+        XCTAssertNil(receipt(full, name: "read_file").planSnapshot)
+        let bytes = PlanStep(title: String(repeating: "é", count: 4096))
+        XCTAssertEqual(receipt([bytes]).planSnapshot, [bytes])
+        XCTAssertNil(receipt([bytes, PlanStep(title: "x")]).planSnapshot)
+        let encoded = try JSONEncoder().encode(receipt([bytes, PlanStep(title: "x")]))
+        XCTAssertFalse(String(decoding: encoded, as: UTF8.self).contains("planSnapshot"))
+        let invalid = #"{"role":"tool","toolName":"update_plan","toolStatus":"succeeded","planSnapshot":"invalid"}"#
+        let decoded = try JSONDecoder().decode(ChatMessage.self, from: Data(invalid.utf8))
+        XCTAssertNil(decoded.planSnapshot)
+        XCTAssertTrue(decoded.isSuccessfulPlanUpdate)
+    }
+
     func testLocalAgentNoticeTracksCapabilityAndMode() {
         let local = ModelChoice(provider: .local, id: "model")
         let remote = ModelChoice(provider: .openAI, id: "model")

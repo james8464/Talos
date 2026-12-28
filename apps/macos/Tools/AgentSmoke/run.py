@@ -1,4 +1,5 @@
 """Exercise the debug app's actual AppModel with an isolated loopback provider."""
+from collections import Counter
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
@@ -20,6 +21,99 @@ class Fixture(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def fail_request(self, status, retry_after=None):
+        self.send_response(status)
+        self.send_header("Content-Length", "0")
+        if retry_after is not None:
+            self.send_header("Retry-After", str(retry_after))
+        self.end_headers()
+
+    def compaction(self, request, page):
+        assert request.get("tools") is None
+        assert page.startswith("Summary focus requested by the user: retain timeline\n\nPrevious summary:\n")
+        self.server.events["pages"] += 1
+        number = self.server.events["pages"]
+        previous, excerpt = page.split("\n\nNext excerpt:\n")
+        assert "recent correction" not in excerpt
+        if number in (1, 3):
+            assert previous.endswith("Previous summary:\n")
+            assert len(excerpt) == 48000 and excerpt.startswith("user:\narchive turn\n\nassistant:\nstart-")
+            summary = "timeline page one"
+        else:
+            assert previous.endswith("Previous summary:\ntimeline page one") and excerpt.endswith("-end\n\n")
+            if number == 2:
+                # A failure on the final page must leave the original session intact.
+                return self.fail_request(400)
+            assert number == 4
+            summary = "timeline both pages"
+        return self.respond({"message": {"content": summary}, "done": True})
+
+    def goal_response(self, contents):
+        last = contents[-1]
+        assert "This is a goal run." in contents[0]
+        assert "timeline both pages" in contents[1] and "recent correction" in contents
+        if last == "persisted goal":
+            step = "write"
+            text = '```tool\n{"name":"write_file","arguments":{"path":"goal.txt","content":"saved state"}}\n```'
+        elif last.startswith("Tool result (write_file): succeeded"):
+            step = "premature"
+            text = "Unverified success\n[GOAL VERIFIED]"
+        elif last.startswith("Tool result (verification): failed"):
+            assert "Read back each changed file" in last
+            self.server.events["interrupted"] += 1
+            # Leave this request in flight until the first process exits.
+            (self.server.home / "interrupt-goal").touch()
+            self.connection.settimeout(20)
+            try:
+                assert self.connection.recv(1) == b""
+            except ConnectionResetError:
+                pass
+            return
+        elif last.startswith("Tool result (run_recovery)"):
+            assert "Read back each changed file" in contents[0]
+            assert any(item.startswith("Tool result (verification): failed") for item in contents)
+            step = "resumed"
+            text = "Still unverified\n[GOAL VERIFIED]"
+        elif last.startswith("Continue pursuing the original goal"):
+            step = "continue"
+            text = '```tool\n{"name":"read_file","arguments":{"path":"goal.txt"}}\n```'
+        else:
+            assert last.startswith("Tool result (read_file): succeeded") and "saved state" in last
+            step = "verified"
+            text = "Verified saved state\n[GOAL VERIFIED]"
+        self.server.events[step] += 1
+        return self.respond({"message": {"content": text}, "done": True})
+
+    def branch_response(self, contents):
+        last = contents[-1]
+        assert "fixture-guide-branches" in contents[0]
+        if last.startswith("lineage source\n"):
+            assert "frozen attachment" in last and "modified attachment" not in last
+            self.server.events["original and retry"] += 1
+            text = "original result"
+        elif last == "prior plan":
+            text = '```tool\n{"name":"update_plan","arguments":{"steps":[{"title":"retained step"}]}}\n```'
+        elif last.startswith("Tool result (update_plan): succeeded"):
+            assert "retained step" in contents[0]
+            text = "prior plan saved"
+        elif last == "branch plan":
+            assert "This is a goal run." in contents[0]
+            plan = {"name": "update_plan", "arguments": {"steps": [
+                {"title": "future step", "status": "in_progress"}]}}
+            write = {"name": "write_file", "arguments": {"path": "branch.txt", "content": "preserved"}}
+            text = "\n".join("```tool\n" + json.dumps(call) + "\n```" for call in [plan, write])
+        elif last.startswith("Tool result (write_file): succeeded"):
+            assert "future step" in contents[0]
+            text = '```tool\n{"name":"read_file","arguments":{"path":"branch.txt"}}\n```'
+        elif last.startswith("Tool result (read_file): succeeded"):
+            assert "preserved" in last
+            text = "branch complete\n[GOAL VERIFIED]"
+        else:
+            assert last == "revised request"
+            assert "retained step" in contents[0]
+            text = "stale plan" if "future step" in contents[0] or "branch plan" in contents[0] else "clean revision"
+        return self.respond({"message": {"content": text}, "done": True})
+
     def do_GET(self):
         self.respond({"models": [{"name": "fixture"}, {"name": "fixture-specialist"}]})
 
@@ -28,10 +122,7 @@ class Fixture(BaseHTTPRequestHandler):
         if self.path == "/v1/chat/completions":
             assert self.headers.get("Authorization") == "Bearer fixture-current"
             assert request["model"] == "fixture"
-            self.send_response(401)
-            self.send_header("Content-Length", "0")
-            self.end_headers()
-            return
+            return self.fail_request(401)
         if self.path == "/api/show":
             capabilities = ["thinking", "tools"] if request["model"] in ("gemma4:12b", "fixture-specialist") else []
             return self.respond({"capabilities": capabilities, "model_info": {"fixture.context_length": 65536}})
@@ -45,8 +136,39 @@ class Fixture(BaseHTTPRequestHandler):
             return self.respond({"message": {"content": ""}, "done": True, "prompt_eval_count": count})
         messages = request["messages"]
         contents = [message["content"] for message in messages]
+        if contents[0].startswith("Update the running summary"):
+            return self.compaction(request, contents[1])
         assert "fixture-guide" in contents[0]
         last = contents[-1]
+        if last == "transient fault":
+            self.server.events[last] += 1
+            if self.server.events[last] == 1:
+                self.server.retry_request = request
+                return self.fail_request(503)
+            assert self.server.retry_request == request
+            return self.respond({"message": {"content": "retry verified"}, "done": True})
+        if last == "long rate limit":
+            self.server.events[last] += 1
+            return self.fail_request(429, retry_after=90)
+        if last == "stream disconnect":
+            self.server.events[last] += 1
+            # End the HTTP stream after a complete-looking tool fence but
+            # before the provider's terminal event. Never execute this action.
+            text = 'partial evidence\n```tool\n{"name":"write_file","arguments":{"path":"lost.txt","content":"x"}}\n```'
+            self.send_response(200)
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.wfile.write((json.dumps({"message": {"content": text}, "done": False}) + "\n").encode())
+            self.close_connection = True
+            return
+        if last == "archive turn":
+            return self.respond({"message": {"content": "start-" + "a" * 50000 + "-end"}, "done": True})
+        if last == "recent correction":
+            return self.respond({"message": {"content": "retained reply"}, "done": True})
+        if "persisted goal" in contents:
+            return self.goal_response(contents)
+        if contents[1].startswith("lineage source\n"):
+            return self.branch_response(contents)
         if last == "counter sample":
             return self.respond({"message": {"content": "text only"}, "done": True})
         if contents[1].startswith("Use the Manual Check skill"):
@@ -195,21 +317,30 @@ class Fixture(BaseHTTPRequestHandler):
 
 
 if __name__ == "__main__":
-    products = Path(__file__).resolve().parents[2] / ".build/Build/Products/Debug"
+    default_products = Path(__file__).resolve().parents[2] / ".build/Build/Products/Debug"
+    products = Path(os.environ.get("TALOS_QA_PRODUCTS", default_products)).resolve()
     binaries = products / "Talos.app/Contents/MacOS"
     with tempfile.TemporaryDirectory() as temp, ThreadingHTTPServer(("127.0.0.1", 0), Fixture) as server:
         home = str(Path(temp).resolve())
         binary = home + "/TalosAgentSmoke"
-        subprocess.run(["swiftc", "-parse-as-library", "-I", products, Path(__file__).with_name("main.swift"),
+        subprocess.run(["swiftc", "-parse-as-library", "-I", products, Path(__file__).with_name("AgentSmokeTests.swift"),
                         binaries / "Talos.debug.dylib", "-Xlinker", "-rpath", "-Xlinker", binaries,
                         "-o", binary], check=True)
         server.home = Path(home)
+        server.events = Counter()
         server.empty_attempts = 0
         server.post_action_attempts = 0
         threading.Thread(target=server.serve_forever, daemon=True).start()
         cycles = max(1, int(os.environ.get("TALOS_SMOKE_CYCLES", "3")))
+        environment = {"CFFIXED_USER_HOME": home, "HOME": home, "PATH": "/usr/bin:/bin:/usr/sbin:/sbin",
+                       "TALOS_SMOKE_CYCLES": str(cycles)}
+        if "LLVM_PROFILE_FILE" in os.environ:
+            environment["LLVM_PROFILE_FILE"] = os.environ["LLVM_PROFILE_FILE"]
         for flags in ([], ["--recover"]):
             subprocess.run([binary, home, str(server.server_port), *flags], cwd=home, timeout=45 + 4 * cycles,
-                           check=True, env={"CFFIXED_USER_HOME": home, "HOME": home,
-                                            "PATH": "/usr/bin:/bin:/usr/sbin:/sbin",
-                                            "TALOS_SMOKE_CYCLES": str(cycles)})
+                           check=True, env=environment)
+        expected = Counter({"transient fault": 2, "long rate limit": 1, "stream disconnect": 1,
+                            "pages": 4, "write": 1, "premature": 1, "interrupted": 1,
+                            "resumed": 1, "continue": 1, "verified": 1, "original and retry": 2})
+        if server.events != expected:
+            raise AssertionError(f"Unexpected request counts: {server.events}")

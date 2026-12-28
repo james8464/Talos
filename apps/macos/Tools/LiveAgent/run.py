@@ -14,11 +14,12 @@ with tempfile.TemporaryDirectory() as temp:
     # processes can otherwise swap out the dylib used by the compiled driver.
     library = root / "Talos.debug.dylib"
     shutil.copyfile(binaries / library.name, library)
-    subprocess.run(["swiftc", "-parse-as-library", "-I", products, Path(__file__).with_name("main.swift"),
+    subprocess.run(["swiftc", "-parse-as-library", "-I", products, Path(__file__).with_name("LiveAgentTests.swift"),
                     library, "-Xlinker", "-rpath", "-Xlinker", root,
                     "-o", binary], check=True)
     # Build once, then give every case an independent home, defaults and process.
     groups = {
+        "media": ["image", "pdf"],
         "suite": ["plain", "edit", "project"],
         "transports": ["chat-api", "responses-api", "messages-api"],
         "workflows": ["review", "plan", "skill", "ask", "steer", "goal"],

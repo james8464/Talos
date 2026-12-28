@@ -47,6 +47,8 @@ struct AgentSmoke {
             throw Failure("Managed preferences survived policy removal")
         }
         print("PASS managed overrides preserve personal settings")
+        var store = SessionPersistence()
+        let previous = try store.load()?.sessions.first { $0.title == "goal-relaunch" }
         let model = AppModel()
         func wait(_ label: String, until ready: () -> Bool) async throws {
             let deadline = ContinuousClock.now + .seconds(10)
@@ -59,6 +61,12 @@ struct AgentSmoke {
         }
         try await wait("model discovery") { model.choices.contains(model.choice) }
         if recovering {
+            guard let previous, let old = previous.runCheckpoint,
+                  old.status == .running, old.requestedVerification == true, old.goalRounds == 3,
+                  previous.approvedTools == ["write_file"] else { throw Failure("Missing checkpoint before relaunch") }
+            try await wait("single automatic goal resumption") {
+                !model.hasActiveRuns && model.selectedID == previous.id && model.selected?.runCheckpoint?.status == .paused
+            }
             guard let interrupted = model.sessions.first(where: { $0.title == "interrupt-test" }),
                   interrupted.runCheckpoint?.status == .interrupted,
                   interrupted.runCheckpoint?.resumeAfterRelaunch == false,
@@ -67,6 +75,28 @@ struct AgentSmoke {
                 throw Failure("An interrupted approval must never be replayed")
             }
             print("PASS fresh-process recovery at an approval boundary")
+            guard let resumed = model.selected, let checkpoint = resumed.runCheckpoint, checkpoint.id != old.id,
+                  checkpoint.goalRounds == 4, checkpoint.completedSteps == 1,
+                  checkpoint.resumeAfterRelaunch == false, checkpoint.pauseReason == .goalUnverified,
+                  checkpoint.evidence == old.evidence, checkpoint.verificationGap != nil,
+                  resumed.approvedTools.isEmpty, resumed.compactionAnchor == "persisted goal",
+                  resumed.messages.filter({ $0.toolName == "run_recovery" }).count == 1,
+                  resumed.messages.filter({ $0.toolName == "verification" }).count == 1,
+                  !resumed.messages.contains(where: { $0.isStreaming || $0.text.contains("[GOAL VERIFIED]") }) else {
+                throw Failure("Restart lost the verification guard, budget, or approval boundary")
+            }
+            model.continueRun(resumed.id)
+            try await wait("explicit verification") { !model.hasActiveRuns }
+            guard let saved = try store.load()?.sessions.first(where: { $0.id == resumed.id }),
+                  saved.runCheckpoint?.status == .completed, saved.runCheckpoint?.verificationGap == nil,
+                  saved.messages.last?.text == "Verified saved state",
+                  saved.messages.filter({ $0.toolStatus == .succeeded }).compactMap(\.toolName) == ["write_file", "read_file"],
+                  saved.editHistory.latestPaths == ["goal.txt"], saved.approvedTools.isEmpty,
+                  let disconnected = model.sessions.first(where: { $0.messages.first?.text == "stream disconnect" }),
+                  disconnected.runCheckpoint?.status == .failed, disconnected.queue.map(\.text) == ["keep pending"] else {
+                throw Failure("Resumed goal did not require fresh verification or failed work was replayed")
+            }
+            print("PASS fresh-process goal resumption, verification pause, explicit read-back and durable completion")
             return
         }
         try await wait("metadata") { model.localAgentNotice == .unadvertised }
@@ -293,7 +323,6 @@ struct AgentSmoke {
         try await wait("queue completion") {
             !model.isStreaming && model.selected?.messages.last?.text == "queue complete"
         }
-        var store = SessionPersistence()
         guard try String(contentsOf: output, encoding: .utf8) == "42",
               let session = try store.load()?.sessions.first(where: { $0.id == id }),
               session.queue.isEmpty, session.runCheckpoint?.status == .completed,
@@ -409,6 +438,74 @@ struct AgentSmoke {
             }
         }
         print("PASS \(max(1, cycles) * 4) concurrent and queued turns")
+        let recovery = try project("recovery")
+        try await checkBranches(model: model, project: project("branches"), other: recovery)
+        for task in ["transient fault", "long rate limit", "stream disconnect"] {
+            model.newChat(in: recovery)
+            guard let faultID = model.selectedID, await model.submitWithHooks(task, sessionID: faultID) else {
+                throw Failure("Could not launch \(task)")
+            }
+            if task == "stream disconnect" {
+                guard model.enqueue("keep pending") else { throw Failure("Queue failed during disconnect") }
+            }
+            try await wait(task) { !model.hasActiveRuns || model.pendingApproval != nil }
+            guard model.pendingApproval == nil, let saved = try store.load()?.sessions.first(where: { $0.id == faultID }),
+                  saved.runCheckpoint?.status == (task == "transient fault" ? .completed : .failed),
+                  saved.runCheckpoint?.completedSteps == 0, saved.messages.count == 2,
+                  !saved.messages.contains(where: { $0.isStreaming || $0.role == .tool }) else {
+                throw Failure("Unexpected state after \(task)")
+            }
+            let reply = saved.messages.last?.text ?? ""
+            guard task != "transient fault" || reply == "retry verified",
+                  task != "long rate limit" || saved.runCheckpoint?.detail?.contains("429") == true,
+                  task != "stream disconnect" || (reply.contains("partial evidence") && reply.contains("Request failed.")
+                    && saved.queue.map(\.text) == ["keep pending"] && !FileManager.default.fileExists(atPath: recovery.path + "/lost.txt"))
+            else { throw Failure("Wrong outcome for \(task)") }
+        }
+        print("PASS transient HTTP retry, long rate-limit stop and disconnected stream without tool replay")
+
+        model.newChat(in: recovery)
+        model.settings.setContextWindowOverride(65_536, for: model.choice)
+        guard let goalID = model.selectedID else { throw Failure("Missing goal session") }
+        model.commitRename(goalID, title: "goal-relaunch")
+        for prompt in ["archive turn", "recent correction"] {
+            guard await model.submitWithHooks(prompt, sessionID: goalID) else { throw Failure("Cannot build long history") }
+            try await wait("long history") { !model.hasActiveRuns }
+        }
+        guard let original = model.selected?.messages, original.count == 4, original[1].text.count > 48_000 else {
+            throw Failure("Expected multiple compaction pages")
+        }
+        guard await model.submitFromComposer("/compact retain timeline", attachments: [], sessionID: goalID)
+        else { throw Failure("Could not submit focused compaction") }
+        try await wait("compaction failure") { !model.hasActiveRuns }
+        guard model.error?.contains("400") == true, model.selected?.messages == original,
+              try store.load()?.sessions.first(where: { $0.id == goalID })?.messages == original else {
+            throw Failure("Partial compaction replaced original history")
+        }
+        guard model.submit("/compact retain timeline") else { throw Failure("Cannot retry compaction") }
+        try await wait("compaction retry") { !model.hasActiveRuns }
+        guard let compact = try store.load()?.sessions.first(where: { $0.id == goalID }),
+              compact.compactionAnchor == "archive turn", compact.messages.count == 3,
+              compact.messages.first?.text.hasSuffix("timeline both pages") == true,
+              compact.messages.suffix(2).elementsEqual(original.suffix(2)) else {
+            throw Failure("Successful compaction lost the latest user correction")
+        }
+        print("PASS multi-page compaction failure, intact on-disk history and complete retry")
+
+        guard await model.submitWithHooks("persisted goal", sessionID: goalID, goalMode: true) else {
+            throw Failure("Cannot launch goal")
+        }
+        try await wait("goal approval") { model.pendingApproval?.sessionID == goalID }
+        guard model.pendingApproval?.proposedWrite?.path == "goal.txt" else { throw Failure("Unexpected goal edit") }
+        model.resolveApproval(.allowForTask)
+        try await wait("unverified goal boundary") { FileManager.default.fileExists(atPath: home.path + "/interrupt-goal") }
+        guard let boundary = try store.load()?.sessions.first(where: { $0.id == goalID }),
+              boundary.runCheckpoint?.status == .running, boundary.runCheckpoint?.goalRounds == 3,
+              boundary.runCheckpoint?.requestedVerification == true, boundary.runCheckpoint?.evidence?.pending == [.workspace],
+              boundary.approvedTools == ["write_file"],
+              try String(contentsOfFile: recovery.path + "/goal.txt", encoding: .utf8) == "saved state" else {
+            throw Failure("Unverified write missing from the goal checkpoint")
+        }
         model.newChat(in: right)
         guard let pending = model.selectedID, await model.submitWithHooks("right", sessionID: pending, goalMode: true) else {
             throw Failure("Could not reach recovery scenario")
@@ -416,8 +513,112 @@ struct AgentSmoke {
         try await wait("interrupting approval") { model.pendingApproval?.sessionID == pending }
         model.commitRename(pending, title: "interrupt-test")
         guard model.saveSessions() else { throw Failure("Unable to persist interrupted approval") }
-        // Leave this approval pending as the process exits. The next invocation
-        // opens this exact store and verifies that no write was replayed.
+        // Leave both the approval and a second project's model request pending.
+        // Only the goal between tools may automatically resume on relaunch.
+    }
+
+    @MainActor
+    private static func checkBranches(model: AppModel, project: Project, other: Project) async throws {
+        func wait(_ label: String, until ready: () -> Bool) async throws {
+            let deadline = ContinuousClock.now + .seconds(10)
+            while !ready() {
+                guard ContinuousClock.now < deadline else { throw Failure("Timeout waiting for \(label). \(model.error ?? "")") }
+                try await Task.sleep(for: .milliseconds(20))
+            }
+        }
+        let attachment = URL(fileURLWithPath: project.path).appendingPathComponent("note.txt")
+        try "frozen attachment".write(to: attachment, atomically: true, encoding: .utf8)
+        model.newChat(in: project)
+        guard let id = model.selectedID,
+              await model.submitFromComposer("lineage source", attachments: [attachment.path], sessionID: id)
+        else { throw Failure("Cannot launch branch source") }
+        try await wait("branch source") { !model.hasActiveRuns }
+        guard let first = model.selected, let user = first.messages.first, let reply = first.messages.last,
+              reply.text == "original result", model.submit("/todos"),
+              let notice = model.selected?.messages.last, notice.model == "Command",
+              case .failure = await model.retryMessage(id, notice.id), !model.hasActiveRuns
+        else { throw Failure("Missing initial reply or command") }
+        try "modified attachment".write(to: attachment, atomically: true, encoding: .utf8)
+        guard await model.submitFromComposer("/retry", attachments: [], sessionID: id) else { throw Failure("Retry rejected") }
+        try await wait("retry after local command") {
+            !model.hasActiveRuns && model.selected?.runCheckpoint?.id != first.runCheckpoint?.id
+        }
+        guard let retried = model.selected, let answer = retried.messages.last, answer.text == "original result",
+              retried.messages.count == 2, retried.messages.first?.revisionOf == user.id,
+              answer.parentID == retried.messages.first?.id else { throw Failure("Invalid retry or attachment snapshot") }
+        guard answer.retryOf == reply.id else { throw Failure("Retry referenced command output") }
+        guard await model.submitFromComposer("prior plan", attachments: [], sessionID: id)
+        else { throw Failure("Cannot create earlier plan") }
+        try await wait("earlier plan") { !model.hasActiveRuns }
+        guard let earlier = model.selected, earlier.plan.map(\.title) == ["retained step"],
+              earlier.messages.last(where: { $0.toolName == "update_plan" })?.planSnapshot == earlier.plan
+        else { throw Failure("Earlier plan did not produce a restorable snapshot") }
+        guard await model.submitFromComposer("/goal branch plan", attachments: [], sessionID: id)
+        else { throw Failure("Cannot start branch goal") }
+        try await wait("branch edit") { model.pendingApproval?.sessionID == id }
+        guard model.pendingApproval?.proposedWrite?.path == "branch.txt" else { throw Failure("Unexpected branch edit") }
+        model.resolveApproval(.allowForTask)
+        try await wait("completed branch goal") { !model.hasActiveRuns }
+        guard model.submit("/rename Branch history"), model.submit("/queue pending note"), let source = model.selected,
+              source.title == "Branch history", let final = source.messages.last, final.text == "branch complete",
+              source.approvedTools == ["write_file"], source.editHistory.latestPaths == ["branch.txt"],
+              source.plan.first?.title == "future step", source.compactionAnchor == "branch plan",
+              let goal = source.messages.last(where: { $0.role == .user }) else { throw Failure("Incomplete source state") }
+
+        guard model.submit("/fork"), let fork = model.selected, fork.forkedFromSessionID == id,
+              fork.id != id, fork.messages.map(\.text) == source.messages.map(\.text),
+              Set(fork.messages.map(\.id)).isDisjoint(with: source.messages.map(\.id)),
+              fork.messages[1].parentID == fork.messages[0].id, fork.plan == source.plan,
+              fork.compactionAnchor == source.compactionAnchor, fork.queue.isEmpty, fork.approvedTools.isEmpty,
+              fork.editHistory.latestPaths.isEmpty, fork.runCheckpoint == nil, model.submit("/archive")
+        else { throw Failure("Fork leaked permissions, pending work or message identities") }
+        model.newChat(in: other)
+        guard model.submit("/resume LINEAGE SOURCE"), model.showQuickSwitcher, let query = model.resumeQuery,
+              SessionSearch.results(model.sessions, query: query, resuming: true).map(\.id) == [id],
+              model.selected?.messages.isEmpty == true else { throw Failure("Resume search missed source or showed archived fork") }
+        model.selectedID = id
+        model.showQuickSwitcher = false
+        model.resumeQuery = nil
+        try await wait("project selection after resume") { model.projectURL.path == project.path }
+
+        guard model.submit("/branch"), let branch = model.selected, branch.forkedFromSessionID == id,
+              model.submit("/rewind"), let rewound = model.selected, rewound.messages.count == earlier.messages.count + 1,
+              rewound.messages.dropLast().elementsEqual(branch.messages.prefix(earlier.messages.count)),
+              rewound.messages.last?.model == "Command", rewound.compactionAnchor == nil,
+              try String(contentsOfFile: project.path + "/branch.txt", encoding: .utf8) == "preserved"
+        else { throw Failure("Rewind changed prior messages or restored a file") }
+        guard rewound.plan == earlier.plan else { throw Failure("Rewind did not restore the previous plan") }
+        guard model.submit("/clear"), model.selected?.messages.isEmpty == true,
+              model.selected?.forkedFromSessionID == nil else { throw Failure("Clearing a branch retained lineage") }
+
+        let early = try model.forkMessage(id, answer.id).get()
+        guard model.selected?.forkedFromMessageID == answer.id, model.selected?.messages.count == 2
+        else { throw Failure("Message fork copied later turns") }
+        guard model.selected?.compactionAnchor == nil, model.selected?.plan.isEmpty == true else {
+            throw Failure("Message fork retained later goal or plan")
+        }
+        let editable = try model.forkMessage(id, final.id).get()
+        guard model.selected?.plan == source.plan, model.selected?.compactionAnchor == source.compactionAnchor,
+              let original = model.selected?.messages.last(where: { $0.role == .user }) else { throw Failure("Missing goal") }
+        model.editMessage(editable, original.id)
+        guard let target = model.editingMessage else { throw Failure("Edit unavailable") }
+        let revised = try await model.commitEditMessage(target, text: "revised request").get()
+        try await wait("edited branch") { !model.hasActiveRuns }
+        guard let revision = model.selected?.messages.first(where: { $0.id == revised }),
+              revision.revisionOf == original.id, model.selected?.messages.last?.parentID == revised
+        else { throw Failure("Edit did not preserve revision lineage") }
+        guard model.selected?.messages.last?.text == "clean revision" else { throw Failure("Edited branch leaked removed plan") }
+        var store = SessionPersistence()
+        guard let saved = try store.load(), saved.sessions.first(where: { $0.id == id }) == source,
+              saved.sessions.first(where: { $0.id == fork.id })?.archived == true,
+              saved.sessions.first(where: { $0.id == early })?.forkedFromMessageID == answer.id
+        else { throw Failure("Branch operations changed original history or lost saved changes") }
+        let unanswered = try model.forkMessage(id, goal.id).get()
+        guard !(await model.submitFromComposer("/retry", attachments: [], sessionID: unanswered)),
+              model.selected?.messages.last?.role == .user, !model.hasActiveRuns else {
+            throw Failure("Retry accepted an older reply on a branch ending in a user turn")
+        }
+        print("PASS retry lineage and frozen attachments, fork isolation, resume search, rewind and edited branch context")
     }
 
     @MainActor
