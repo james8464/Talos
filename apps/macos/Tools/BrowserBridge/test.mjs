@@ -2,7 +2,7 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import test from "node:test";
@@ -11,7 +11,8 @@ import { createContext, runInContext, runInNewContext } from "node:vm";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
 const binary = resolve(process.env.TALOS_NATIVE_HOST_BIN || join(root, ".build/Build/Products/Debug/TalosNativeHost"));
-const source = name => readFileSync(join(root, "Extension/talos-browser", name), "utf8");
+const resources = process.env.TALOS_EXTENSION_DIR || join(root, "Extension/talos-browser");
+const source = name => readFileSync(join(resources, name), "utf8");
 const manifest = JSON.parse(source("manifest.json"));
 const host = "app.talos.native";
 
@@ -76,10 +77,24 @@ test("installer pins the extension and native framing supports multiple UTF-8 re
   ].map(frame)));
   assert.deepEqual(replies.map(r => r.ok), [false, true, false, true]);
   assert.equal(replies[3].app, "Talos");
+  assert.equal(statSync(dirname(file)).mode & 0o777, 0o700);
   const saved = JSON.parse(readFileSync(file));
   assert.ok(Number.isFinite(Date.parse(saved.savedAt)));
   assert.deepEqual(saved, { ...params, savedAt: saved.savedAt });
   assert.deepEqual(send({ action: "context" }), { ...saved, ok: true });
+});
+
+test("existing snapshots are kept private and the helper refuses linked files", t => {
+  const { send, file } = install(t);
+  const save = () => send({ action: "page", params: { url: "https://example.invalid/" } });
+  assert.equal(save().ok, true);
+  chmodSync(dirname(file), 0o755);
+  assert.equal(save().ok, true);
+  assert.equal(statSync(dirname(file)).mode & 0o777, 0o700);
+  rmSync(file);
+  writeFileSync(file + ".other", "{}");
+  symlinkSync(file + ".other", file);
+  assert.equal(send({ action: "context" }).ok, false);
 });
 
 test("incomplete, oversized and malformed frames terminate without a reply", t => {
@@ -211,10 +226,11 @@ test("context menu uses the clicked selection, skips unrelated events and catche
   await listeners.menu(info);
   await listeners.menu({ menuItemId: "other" }, tab);
   assert.equal(requests.length, 0);
-  page.document.body = null;
+  page.document.body = { innerText: "Unselected content must stay out of the saved excerpt." };
   await listeners.menu(info, tab);
   assert.equal(saved().selection, info.selectionText);
   assert.equal(saved().text, "");
+  assert.equal(manifest.host_permissions, undefined);
   assert.equal(errors.length, 0);
   page.location.href = "";
   await listeners.menu(info, tab);

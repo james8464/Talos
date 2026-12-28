@@ -1,6 +1,166 @@
 {
   "sourceLanguage" : "en",
   "strings" : {
+    "Remove attachments before using this command." : {
+      "localizations" : {
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Retirez les pièces jointes avant d’utiliser cette commande."
+          }
+        }
+      }
+    },
+    "Unknown command. Type /help for the list." : {
+      "localizations" : {
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Commande inconnue. Saisissez /help pour afficher la liste."
+          }
+        }
+      }
+    },
+    "Save a page or selection with the Talos browser extension first." : {
+      "localizations" : {
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Enregistrez d’abord une page ou une sélection avec l’extension de navigateur Talos."
+          }
+        }
+      }
+    },
+    "The saved page is empty, invalid or too large. Save it again in Chrome." : {
+      "localizations" : {
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "La page enregistrée est vide, invalide ou trop volumineuse. Enregistrez-la à nouveau dans Chrome."
+          }
+        }
+      }
+    },
+    "Saved browser text" : {
+      "localizations" : {
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Texte du navigateur enregistré"
+          }
+        }
+      }
+    },
+    "The browser bridge is missing. Reinstall Talos and try again." : {
+      "localizations" : {
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "La passerelle du navigateur est introuvable. Réinstallez Talos et réessayez."
+          }
+        }
+      }
+    },
+    "Insert Saved Browser Text…" : {
+      "localizations" : {
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Insérer le texte du navigateur enregistré…"
+          }
+        }
+      }
+    },
+    "Include" : {
+      "localizations" : {
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Inclure"
+          }
+        }
+      }
+    },
+    "Selection" : {
+      "localizations" : {
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Sélection"
+          }
+        }
+      }
+    },
+    "Page text" : {
+      "localizations" : {
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Texte de la page"
+          }
+        }
+      }
+    },
+    "Only the previewed text will be added to your draft. Review it before sending." : {
+      "localizations" : {
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Seul le texte de l’aperçu sera ajouté à votre brouillon. Vérifiez-le avant l’envoi."
+          }
+        }
+      }
+    },
+    "Set Up Chrome Extension…" : {
+      "localizations" : {
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Configurer l’extension Chrome…"
+          }
+        }
+      }
+    },
+    "In Chrome, open chrome://extensions, enable Developer mode and load the selected folder as an unpacked extension." : {
+      "localizations" : {
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Dans Chrome, ouvrez chrome://extensions, activez le mode développeur et chargez le dossier sélectionné comme extension non empaquetée."
+          }
+        }
+      }
+    },
+    "Registers the helper for this Mac user and copies the extension to Application Support. Use File → Insert Saved Browser Text to preview a capture." : {
+      "localizations" : {
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Enregistre l’utilitaire pour cet utilisateur du Mac et copie l’extension dans Application Support. Utilisez Fichier → Insérer le texte du navigateur enregistré pour afficher un aperçu."
+          }
+        }
+      }
+    },
+    "Finish the current merge before starting another one." : {
+      "localizations" : {
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Terminez la fusion en cours avant d’en lancer une autre."
+          }
+        }
+      }
+    },
+    "Commit or stash all changes in the repository before merging." : {
+      "localizations" : {
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Validez ou remisez toutes les modifications du dépôt avant la fusion."
+          }
+        }
+      }
+    },
     "Goal" : {
       "localizations" : {
         "fr" : {

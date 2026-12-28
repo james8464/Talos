@@ -110,13 +110,13 @@ struct GitPanelView: View {
             HStack {
                 Button("Stage All") {
                     refresh { root in
-                        await GitService.stageAll(in: root).map { String(localized: "Staged all changes.") }
+                        await GitService.stageAll(in: root, expected: status).map { String(localized: "Staged all changes.") }
                     }
                 }
                 .disabled(unstaged.isEmpty || status.hasConflicts || busy)
                 Button("Unstage All") {
                     refresh { root in
-                        await GitService.unstageAll(in: root).map { String(localized: "Unstaged all changes.") }
+                        await GitService.unstageAll(in: root, expected: status).map { String(localized: "Unstaged all changes.") }
                     }
                 }
                 .disabled(staged.isEmpty || status.hasConflicts || busy)
@@ -144,34 +144,19 @@ struct GitPanelView: View {
     }
 
     private var comparison: some View {
-        VStack(spacing: 0) {
-            HStack {
-                Text(selected?.path ?? String(localized: "Diff"))
-                    .font(.system(size: 12, weight: .medium, design: .monospaced))
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-                Spacer()
-                if let selected {
-                    if selected.file.conflicted {
-                        Label("Merge conflict", systemImage: "exclamationmark.triangle")
-                    } else {
-                        Button(LocalizedStringKey(selected.staged ? "Unstage File" : "Stage File")) {
-                            refresh { root in
-                                await GitService.toggleStage(in: root, selection: selected).map {
-                                    selected.staged ? String(localized: "File unstaged.") : String(localized: "File staged.")
-                                }
-                            }
-                        }.disabled(busy)
-                    }
-                }
-            }
-            .padding(10)
-            Divider()
+        let status = model.gitStatus
+        return VStack(spacing: 0) {
             if let selected {
                 GitFileDiff(root: model.projectURL, selection: selected, canComment: model.selectedID != nil,
                             busy: busy) { reference in
                     guard let session = model.selectedID else { return }
                     comment = GitDraftComment(sessionID: session, root: model.projectURL, reference: reference)
+                } toggleFile: { review in
+                    refresh { root in
+                        await GitService.toggleStage(in: root, selection: selected, review: review).map {
+                            selected.staged ? String(localized: "File unstaged.") : String(localized: "File staged.")
+                        }
+                    }
                 } toggleHunk: { review, header in
                     refresh { root in
                         await GitService.toggleHunk(in: root, review: review, header: header).map {
@@ -182,6 +167,9 @@ struct GitPanelView: View {
                 .id(selected)
                 .id(refreshID)
             } else {
+                Text("Diff").font(.system(size: 12, weight: .medium, design: .monospaced))
+                    .frame(maxWidth: .infinity, alignment: .leading).padding(10)
+                Divider()
                 ContentUnavailableView(
                     "Select a File",
                     systemImage: "doc.text.magnifyingglass",
@@ -197,7 +185,7 @@ struct GitPanelView: View {
                     Button("Commit") {
                         let message = commitMessage
                         refresh { root in
-                            await GitService.commit(in: root, message: message).map { output in
+                            await GitService.commit(in: root, message: message, expected: status).map { output in
                                 if model.projectURL == root { commitMessage = "" }
                                 return output.isEmpty ? String(localized: "Committed.") : output
                             }
@@ -250,11 +238,28 @@ private struct GitFileDiff: View {
     let canComment: Bool
     let busy: Bool
     let addComment: (String) -> Void
+    let toggleFile: (GitFileReview?) -> Void
     let toggleHunk: (GitFileReview, Int) -> Void
     @State private var review: GitFileReview?
     @State private var errorMessage: String?
 
     var body: some View {
+        HStack {
+            Text(selection.path)
+                .font(.system(size: 12, weight: .medium, design: .monospaced))
+                .lineLimit(1)
+                .truncationMode(.middle)
+            Spacer()
+            if selection.file.conflicted {
+                Label("Merge conflict", systemImage: "exclamationmark.triangle")
+            } else {
+                Button(LocalizedStringKey(selection.staged ? "Unstage File" : "Stage File")) {
+                    toggleFile(review)
+                }.disabled(busy || (review == nil && errorMessage == nil))
+            }
+        }
+        .padding(10)
+        Divider()
         Group {
             if let errorMessage {
                 Text(errorMessage).foregroundStyle(.secondary).padding()
@@ -306,9 +311,10 @@ private struct GitFileDiff: View {
             do {
                 let snapshot = try await GitService.fileReview(in: root, selection: selection)
                 guard !Task.isCancelled else { return }
+                review = snapshot
                 if snapshot.lines.isEmpty { errorMessage = String(localized: "No text changes to display.") }
-                else { review = snapshot }
             } catch {
+                guard !Task.isCancelled else { return }
                 errorMessage = error.localizedDescription
             }
         }

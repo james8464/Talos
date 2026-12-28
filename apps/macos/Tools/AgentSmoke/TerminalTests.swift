@@ -33,6 +33,14 @@ func checkProjectTerminal(_ model: AppModel) async throws {
         try await wait { !shell.running }
         guard shell.error == nil else { throw Failure(shell.error!) }
     }
+    shell.input = "export PANEL_STATE=unexpected"
+    model.runProjectCommand(shell)
+    shell.interrupt()
+    try await wait { !shell.running }
+    guard shell.output.contains("[exit 130]"), shell.error == nil else { throw Failure("Startup interrupt lost") }
+    shell.clear()
+    try await run("printenv PANEL_STATE")
+    guard shell.output.contains("[exit 1]") else { throw Failure("Interrupted command executed during shell startup") }
     try await run("export PANEL_STATE=working")
     shell.clear()
     try await run("printenv PANEL_STATE")

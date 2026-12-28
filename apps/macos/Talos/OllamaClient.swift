@@ -22,7 +22,15 @@ enum ModelSizeHint {
         // Require a standalone size in the model name. Avoid guessing from
         // vendor names, versions, quantization, active experts or "mini".
         let name = id.split(separator: "/").last ?? ""
-        let amounts = name.split(whereSeparator: { "-_:".contains($0) }).compactMap { billions(String($0)) }
+        let amounts = name.split(whereSeparator: { "-_:".contains($0) }).compactMap { token -> Double? in
+            let tag = token.lowercased()
+            let size = tag.hasSuffix(".gguf") ? String(tag.dropLast(5)) : tag
+            guard let amount = billions(size) else { return nil }
+            // Bare 128K and 1M-style labels usually describe context windows.
+            // Only trust such small counts in actual parameter metadata.
+            if size.hasSuffix("k") || (size.hasSuffix("m") && amount < 0.01) { return nil }
+            return amount
+        }
         return amounts.count == 1 && amounts[0] <= 8
     }
 
@@ -95,6 +103,10 @@ struct OllamaClient {
         guard let http = response as? HTTPURLResponse, http.statusCode == 200 else {
             throw TalosError.message("Ollama is not answering at \(baseURL.absoluteString).")
         }
+        return try Self.decodeModels(data)
+    }
+
+    static func decodeModels(_ data: Data) throws -> [LocalModel] {
         struct Tags: Decodable {
             struct Entry: Decodable {
                 struct Details: Decodable { let parameter_size: String? }
@@ -104,8 +116,12 @@ struct OllamaClient {
             }
             let models: [Entry]
         }
-        return try JSONDecoder().decode(Tags.self, from: data).models.map {
-            LocalModel(name: $0.name, size: $0.size, parameterSize: $0.details?.parameter_size)
+        var seen = Set<String>()
+        return try JSONDecoder().decode(Tags.self, from: data).models.compactMap { entry in
+            guard !entry.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                  seen.insert(entry.name).inserted else { return nil }
+            return LocalModel(name: entry.name, size: entry.size.flatMap { $0 >= 0 ? $0 : nil },
+                              parameterSize: entry.details?.parameter_size)
         }
     }
 
@@ -138,16 +154,32 @@ struct OllamaClient {
         guard let http = response as? HTTPURLResponse, http.statusCode == 200 else {
             throw TalosError.message("Ollama could not describe \(model).")
         }
+        return try Self.decodeInfo(data)
+    }
+
+    static func decodeInfo(_ data: Data) throws -> OllamaModelInfo {
         guard let object = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
             throw TalosError.message("Ollama returned an unreadable model description.")
         }
         let capabilities = object["capabilities"] as? [String] ?? []
         let details = object["details"] as? [String: Any]
-        let parameterSize = details?["parameter_size"] as? String
         let modelInfo = object["model_info"] as? [String: Any] ?? [:]
-        let contextLength = modelInfo
-            .first { $0.key.lowercased().hasSuffix("context_length") }
-            .flatMap { $0.value as? Int }
+        var parameterSize = details?["parameter_size"] as? String
+        if parameterSize?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty != false,
+           let count = ProviderTransport.nonnegativeInteger(modelInfo["general.parameter_count"]), count > 0 {
+            parameterSize = "\(Double(count) / 1_000_000)M"
+        }
+        // Vision encoders can publish a separate context length. Dictionary
+        // iteration order must never decide the generation budget.
+        func positive(_ value: Any?) -> Int? {
+            guard let number = ProviderTransport.nonnegativeInteger(value), number > 0 else { return nil }
+            return number
+        }
+        let architecture = modelInfo["general.architecture"] as? String
+        let contextLength = architecture.flatMap { positive(modelInfo[$0 + ".context_length"]) }
+            ?? modelInfo.compactMap { key, value in
+                key == "context_length" || key.lowercased().hasSuffix(".context_length") ? positive(value) : nil
+            }.min()
         return OllamaModelInfo(
             capabilities: capabilities,
             contextLength: contextLength,
@@ -213,12 +245,10 @@ struct OllamaClient {
                         throw ProviderHTTPFailure(http, detail: "Ollama answered \(http.statusCode).")
                     }
                     var stream = LocalResponseStream(tools: settings.fileTools)
-                    for try await line in bytes.lines {
-                        try Task.checkCancellation()
-                        guard !line.isEmpty else { continue }
+                    try await ProviderTransport.consumeLines(bytes) { line in
                         let visible = try stream.receive(Data(line.utf8))
                         if !visible.isEmpty { continuation.yield(.text(visible)) }
-                        if stream.finished { break }
+                        return stream.finished
                     }
                     try Task.checkCancellation()
                     try stream.requireCompletion()

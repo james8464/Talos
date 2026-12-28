@@ -26,6 +26,8 @@
 	<string>public.app-category.developer-tools</string>
 	<key>NSHumanReadableCopyright</key>
 	<string></string>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>Talos connects to model servers and other tools you configure on your local network.</string>
 	<key>NSMicrophoneUsageDescription</key>
 	<string>Talos uses the microphone for local dictation into the composer.</string>
 	<key>NSSpeechRecognitionUsageDescription</key>

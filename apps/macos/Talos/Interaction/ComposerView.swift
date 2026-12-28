@@ -22,7 +22,6 @@ struct ComposerView: View {
     @State private var dismissedNotice = false
     @State private var promptHistory = ComposerPromptHistory()
     @StateObject private var dictation = DictationController()
-    @State private var dictationBase = ""
     @State private var dropTargeted = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
@@ -132,7 +131,9 @@ struct ComposerView: View {
                                     if command.requiresInput {
                                         draft = command.id + " "
                                         composerFocused.wrappedValue = true
-                                    } else if model.submit(command.id) { draft = "" }
+                                    } else {
+                                        submit(command.id)
+                                    }
                                 } label: {
                                     HStack(spacing: 8) {
                                         Text(command.id)
@@ -179,7 +180,8 @@ struct ComposerView: View {
                         if draft.isEmpty { promptHistory = ComposerPromptHistory() }
                     }
                     .onDisappear {
-                        if model.sideChat == nil, let saved = promptHistory.unsentDraft(replacing: draft) { draft = saved }
+                        if let saved = promptHistory.unsentDraft(replacing: draft) { draft = saved }
+                        promptHistory = ComposerPromptHistory()
                     }
                     .onSubmit(send)
                     .onChange(of: model.choice) { dismissedNotice = false }
@@ -237,6 +239,9 @@ struct ComposerView: View {
                     .foregroundStyle(.secondary)
                     .help("Attach files")
                     .accessibilityLabel("Attach files")
+                    .contextMenu {
+                        Button("Insert Saved Browser Text…") { model.showBrowserText = true }
+                    }
 
                     Button {
                         toggleDictation()
@@ -373,13 +378,19 @@ struct ComposerView: View {
 
     private func toggleDictation() {
         if dictation.isRecording {
+            dictation.onTranscript = nil
             dictation.stop()
             return
         }
-        dictationBase = draft
+        var recognition = DictationText(draft: draft)
         dictation.error = nil
         dictation.onTranscript = { text in
-            draft = DictationText.merged(base: dictationBase, transcript: text)
+            guard let updated = recognition.update(transcript: text, currentDraft: draft) else {
+                dictation.onTranscript = nil
+                dictation.cancel()
+                return
+            }
+            draft = updated
         }
         dictation.start()
     }
@@ -428,19 +439,22 @@ struct ComposerView: View {
     }
 
     private func send() {
+        submit(draft)
+    }
+
+    private func submit(_ text: String) {
         guard canSend else { return }
-        if dictation.isRecording {
-            dictation.onTranscript = nil
-            dictation.cancel()
-        }
+        // Cancel even if still awaiting speech or microphone permission.
+        dictation.onTranscript = nil
+        dictation.cancel()
         let submitted = ComposerDraft(text: draft, attachments: attachments)
         guard let id = model.selectedID else { return }
-        if !draft.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("/"), !model.isStreaming {
+        if !text.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("/"), !model.isStreaming {
             unavailable = !WorkspacePath.isAvailable(model.projectURL)
             guard !unavailable || model.selected?.chatOnly == true else { return }
         }
         Task {
-            let accepted = await model.submitFromComposer(submitted.text, attachments: submitted.attachments.map(\.path),
+            let accepted = await model.submitFromComposer(text, attachments: submitted.attachments.map(\.path),
                                                           sessionID: id)
             guard submitted.shouldClear(accepted: accepted, currentText: draft, currentAttachments: attachments) else { return }
             draft = ""

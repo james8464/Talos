@@ -3,16 +3,6 @@ import AppKit
 import AVFoundation
 import Speech
 
-enum DictationText {
-    static func merged(base: String, transcript: String) -> String {
-        let base = base.trimmingCharacters(in: .whitespacesAndNewlines)
-        let transcript = transcript.trimmingCharacters(in: .whitespacesAndNewlines)
-        if transcript.isEmpty { return base }
-        if base.isEmpty { return transcript }
-        return base + " " + transcript
-    }
-}
-
 @MainActor
 final class DictationController: ObservableObject {
     @Published private(set) var isRecording = false

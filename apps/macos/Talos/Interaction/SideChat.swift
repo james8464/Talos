@@ -24,10 +24,12 @@ final class SideChat: ObservableObject, Identifiable {
         var recent: [ChatMessage] = []
         var remaining = 8_192
         for item in session.messages.reversed() where !item.isStreaming && item.model != "Command"
-            && (item.role == .user || item.role == .assistant) && !item.text.isEmpty {
-            guard recent.count < 8, item.text.utf8.count <= remaining else { break }
-            remaining -= item.text.utf8.count
-            recent.append(ChatMessage(role: item.role, text: item.text))
+            && item.model != "Hook" && (item.role == .user || item.role == .assistant) {
+            let text = item.textWithoutHookContext
+            guard !text.isEmpty else { continue }
+            guard recent.count < 8, text.utf8.count <= remaining else { break }
+            remaining -= text.utf8.count
+            recent.append(ChatMessage(role: item.role, text: text))
         }
         context = Array(recent.reversed().drop(while: { $0.role != .user }))
     }

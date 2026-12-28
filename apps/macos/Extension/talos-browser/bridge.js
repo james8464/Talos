@@ -28,7 +28,8 @@ async function saveTab(tab, selectedText = null) {
       return {
         url: location.href,
         title: clip(document.title, 4096),
-        text: clip(document.body?.innerText, 30000),
+        // A context-menu selection is a request for that excerpt alone.
+        text: selection ? "" : clip(document.body?.innerText, 30000),
         selection: clip(selection ?? window.getSelection(), 8000)
       };
     }

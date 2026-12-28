@@ -62,12 +62,16 @@ final class AppModel: ObservableObject {
             undoPreview = nil
             let selection = selectedID
             let wasUnread = selected?.isUnread == true
-            // List may write selection during a SwiftUI update. Defer dependent
-            // published state until that update completes, and ignore old selections.
+            // List may write selection during a SwiftUI update. Defer destructive
+            // state changes but still end the original temporary session after a
+            // rapid A → B → A switch. Never close a newly opened replacement.
+            let previousTerminal = projectTerminal?.id
+            let previousSide = sideChat?.id
             Task { @MainActor [weak self] in
-                guard let self, self.selectedID == selection else { return }
-                if let terminal = self.projectTerminal, terminal.chatID != selection { self.closeProjectTerminal() }
-                if let sideChat = self.sideChat, sideChat.sessionID != selection { self.closeSideChat() }
+                guard let self else { return }
+                if let previousTerminal, self.projectTerminal?.id == previousTerminal { self.closeProjectTerminal() }
+                if let previousSide, self.sideChat?.id == previousSide { self.closeSideChat() }
+                guard self.selectedID == selection else { return }
                 if wasUnread, let selection { self.setUnread(false, for: selection) }
                 self.activateProject(for: selection)
                 self.scheduleProviderContextCount()
@@ -180,6 +184,7 @@ final class AppModel: ObservableObject {
     @Published var showReasoningPicker = false
     @Published private(set) var projectTerminal: ProjectTerminal?
     @Published var showProjectBrowser = false
+    @Published var showBrowserText = false
     @Published var currentProject: Project?
     @Published var mcpTools: [MCPTool] = []
     @Published var mcpResources: [MCPResource] = []
@@ -1496,6 +1501,7 @@ final class AppModel: ObservableObject {
                 guard await interactionGate.acquire(owner) else { break }
                 let decision: HookTrustDecision = Task.isCancelled ? .skip : await requestHookTrust(hook, event: event)
                 interactionGate.release(owner)
+                if Task.isCancelled { break }
                 switch decision {
                 case .skip:
                     hooks.record(hook, event: event, status: "Skipped (not trusted)", output: hook.command)
@@ -1558,9 +1564,18 @@ final class AppModel: ObservableObject {
             existing.resume(returning: .skip)
             hookTrustContinuation = nil
         }
-        return await withCheckedContinuation { continuation in
-            hookTrustContinuation = continuation
-            pendingHookTrust = HookTrustRequest(hook: hook, event: event)
+        let request = HookTrustRequest(hook: hook, event: event)
+        let requestID = request.id
+        // Closing a side chat cancels its own task independently of stop().
+        // Release the gate even when cancellation arrives during the sheet.
+        return await withTaskCancellationHandler {
+            guard !Task.isCancelled else { return .skip }
+            return await withCheckedContinuation { continuation in
+                hookTrustContinuation = continuation
+                pendingHookTrust = request
+            }
+        } onCancel: {
+            Task { @MainActor [weak self] in self?.resolveHookTrust(.skip, for: requestID) }
         }
     }
 
@@ -1769,15 +1784,8 @@ final class AppModel: ObservableObject {
         guard sessions[index].chatOnly || WorkspacePath.isAvailable(workspaceURL(for: sessionID)) else {
             return .failure(ToolError.message(String(localized: "Project folder unavailable. Choose another folder or reconnect the drive.")))
         }
-        if choice.provider == .openCode && settings.openCodeRejected {
-            return .failure(OpenCodeAuthError.rejectedKey)
-        }
-        if settings.inaccessibleKeys.contains(choice.provider) {
-            return .failure(ToolError.message(String(localized: "Keychain unavailable")))
-        }
-        if choice.provider != .local, settings.key(for: choice.provider) == nil {
-            return .failure(ToolError.message(String(localized: "Load or add a key in Settings → Providers, or choose another model.")))
-        }
+        do { try requireCredential(for: choice.provider) }
+        catch { return .failure(error) }
         guard choices.contains(choice) else {
             return .failure(ToolError.message(String(localized: "The selected model is unavailable. Refresh models or choose another model.")))
         }
@@ -1917,6 +1925,10 @@ final class AppModel: ObservableObject {
                 }
                 return .handled(openSideChat(question: body))
             }
+            guard attachments.isEmpty || ComposerDraft.acceptsAttachments(command: command, body: body) else {
+                error = String(localized: "Remove attachments before using this command.")
+                return .handled(false)
+            }
             if command == "/reasoning" {
                 let options = modelCapabilities.reasoningOptions
                 guard !options.isEmpty else {
@@ -1982,8 +1994,7 @@ final class AppModel: ObservableObject {
                 }
                 return .prompt(body, id, goal)
             }
-            handleCommand(trimmed)
-            return .handled(true)
+            return .handled(handleCommand(trimmed))
         } else if isStreaming {
             return .handled(enqueue(trimmed, attachments: attachments))
         } else {
@@ -2077,7 +2088,7 @@ final class AppModel: ObservableObject {
         }
     }
 
-    private func handleCommand(_ text: String) {
+    private func handleCommand(_ text: String) -> Bool {
         let parts = text.split(maxSplits: 1, whereSeparator: { $0.isWhitespace }).map(String.init)
         let command = parts.first?.lowercased() ?? ""
         let remainder = parts.count > 1 ? parts[1] : ""
@@ -2121,6 +2132,7 @@ final class AppModel: ObservableObject {
         case "/rename", "/title":
             if remainder.isEmpty {
                 appendCommandMessage("Usage: /rename New task name")
+                return false
             } else if let id = selectedID {
                 commitRename(id, title: remainder)
             }
@@ -2149,11 +2161,11 @@ final class AppModel: ObservableObject {
         case "/merge":
             guard !remainder.isEmpty else {
                 appendCommandMessage("Usage: /merge talos/branch-name")
-                break
+                return false
             }
             guard !isStreaming else {
                 appendCommandMessage("Stop the current response before merging.")
-                break
+                return false
             }
             Task {
                 switch await GitService.mergeWorktree(in: projectURL, branch: remainder) {
@@ -2180,7 +2192,7 @@ final class AppModel: ObservableObject {
                 .filter { !$0.isEmpty }
             guard parts.count >= 2 else {
                 appendCommandMessage("Usage: /fanout task one | task two | task three")
-                break
+                return false
             }
             startDelegation(ToolCall(name: "fanout", arguments: [
                 "tasks": .array(parts.map { .object(["task": .string($0)]) }),
@@ -2191,7 +2203,7 @@ final class AppModel: ObservableObject {
         case "/subagent", "/delegate":
             guard !remainder.isEmpty else {
                 appendCommandMessage("Usage: /subagent Investigate how authentication is wired, then report the files involved.")
-                break
+                return false
             }
             let parts = remainder.split(separator: " ", maxSplits: 1)
             if parts.first?.hasPrefix("@") == true, parts.count == 2 {
@@ -2272,8 +2284,10 @@ final class AppModel: ObservableObject {
                 "Commands:\n" + SlashCommands.all.map { "\($0.id) — \($0.detail)" }.joined(separator: "\n")
             )
         default:
-            appendCommandMessage("Unknown command \(command). Type /help for the list.")
+            error = String(localized: "Unknown command. Type /help for the list.")
+            return false
         }
+        return true
     }
 
     private func instructions(in workspace: URL) -> String? {
@@ -3283,7 +3297,7 @@ final class AppModel: ObservableObject {
                         guard checkpointRun(sessionID, status: .executingTool,
                                             tool: "post-tool hook for " + call.name, completedStep: true) else { return }
                     } else if let index = sessions.firstIndex(where: { $0.id == sessionID }) {
-                        sessions[index].runCheckpoint?.completedSteps += 1
+                        sessions[index].runCheckpoint?.recordStep()
                     }
                     if result.status == .failed {
                         chronicleRecord(
@@ -3346,7 +3360,7 @@ final class AppModel: ObservableObject {
                                completedStep: Bool = false, pauseReason: RunCheckpoint.PauseReason? = nil) -> Bool {
         guard !Task.isCancelled, let runID = runs[id]?.id, let index = sessions.firstIndex(where: { $0.id == id }),
               sessions[index].runCheckpoint?.id == runID else { return false }
-        if completedStep { sessions[index].runCheckpoint?.completedSteps += 1 }
+        if completedStep { sessions[index].runCheckpoint?.recordStep() }
         sessions[index].runCheckpoint?.transition(to: status, tool: tool, pauseReason: pauseReason)
         guard saveSessions() else {
             sessions[index].runCheckpoint?.transition(to: .paused, detail: error)
@@ -3416,6 +3430,7 @@ final class AppModel: ObservableObject {
               checkpoint.pendingTool == nil else { return false }
         var candidate = sessions[index]
         candidate.runCheckpoint = nil
+        candidate.compactionAnchor = nil
         return commitSession(candidate, at: index)
     }
 
@@ -3543,13 +3558,29 @@ final class AppModel: ObservableObject {
         sideChat = nil
     }
 
+    private func requireCredential(for provider: Provider) throws {
+        guard provider != .local else { return }
+        if provider == .openCode && settings.openCodeRejected {
+            throw OpenCodeAuthError.rejectedKey
+        }
+        if settings.inaccessibleKeys.contains(provider) {
+            throw ToolError.message(String(localized: "Keychain unavailable"))
+        }
+        guard let key = settings.key(for: provider), !key.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            throw ToolError.message(String(localized: "Load or add a key in Settings → Providers, or choose another model."))
+        }
+    }
+
     /// No main run, queue, executor, transcript persistence or implicit project context.
     func answerSideChat(_ chat: SideChat, messages: [ChatMessage],
                         onChunk: @escaping (String) -> Void) async throws -> String {
         let target = chat.choice
+        let credential = settings.key(for: target.provider)
         func checkDestination() throws {
             try Task.checkCancellation()
+            try requireCredential(for: target.provider)
             guard chat === sideChat, selectedID == chat.sessionID, target == choice,
+                  settings.key(for: target.provider) == credential,
                   choices.contains(target), managedPolicy?.allows(choice: target) != false,
                   destination(for: chat.sessionID, choice: target) == chat.destination else {
                 throw ToolError.message(RunCheckpoint.PauseReason.destinationChanged.message)
@@ -3605,11 +3636,12 @@ final class AppModel: ObservableObject {
         onChunk: ((String) -> Void)? = nil
     ) async throws -> (String, TokenUsage) {
         let endpoint = providerEndpoint(for: choice)
-        let openCodeKey = choice.provider == .openCode ? settings.key(for: .openCode) : nil
+        let credential = settings.key(for: choice.provider)
         for attempt in 0...2 {
             try Task.checkCancellation()
+            try requireCredential(for: choice.provider)
             guard providerEndpoint(for: choice) == endpoint,
-                  choice.provider != .openCode || settings.key(for: .openCode) == openCodeKey else {
+                  settings.key(for: choice.provider) == credential else {
                 throw ToolError.message(RunCheckpoint.PauseReason.destinationChanged.message)
             }
             var receivedText = false
@@ -3621,7 +3653,7 @@ final class AppModel: ObservableObject {
             } catch {
                 try Task.checkCancellation()
                 if choice.provider == .openCode, let failure = error as? ProviderHTTPFailure, failure.status == 401 {
-                    if let openCodeKey { rejectOpenCodeKey(openCodeKey) }
+                    if let credential { rejectOpenCodeKey(credential) }
                     throw OpenCodeAuthError.rejectedKey
                 }
                 guard !receivedText, attempt < 2,
@@ -3771,7 +3803,7 @@ final class AppModel: ObservableObject {
             window: settings.contextWindowOverride(for: choice) ?? modelCapabilities.contextWindow,
             requestedOutput: settings.speed.maxTokens)
         let endpoint = providerEndpoint(for: choice)
-        var pages = CompactionPages(snapshot, characterLimit: limits.pageCharacters)
+        var pages = CompactionPages(snapshot, characterLimit: limits.pageCharacters, goalRequestID: session.retainedGoalID)
         var generation = settings.generation(reasoning: nil)
         generation.maxTokens = limits.summaryTokens
         generation.allowImages = false
@@ -4361,8 +4393,11 @@ final class AppModel: ObservableObject {
         guard terminal === projectTerminal, canOpenProjectTerminal, terminal.chatID == selectedID,
               terminal.workspace.standardizedFileURL == workspaceURL(for: selectedID).standardizedFileURL,
               terminal.sandbox == settings.sandboxMode, terminal.network == settings.networkAccess,
-              WorkspacePath.isAvailable(terminal.workspace) else {
-            if terminal === projectTerminal { closeProjectTerminal() }
+              terminal.workspaceIsCurrent, WorkspacePath.isAvailable(terminal.workspace) else {
+            if terminal === projectTerminal {
+                closeProjectTerminal()
+                error = RunCheckpoint.PauseReason.destinationChanged.message
+            }
             return
         }
         terminal.run()

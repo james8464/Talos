@@ -141,14 +141,18 @@ struct GitHubService: Sendable {
     }
 
     static func push(in root: URL, branch: String) async -> Result<String, Error> {
+        guard !Task.isCancelled else { return .failure(CancellationError()) }
         guard !branch.isEmpty, !branch.hasPrefix("-"), !branch.hasPrefix("+"),
               !branch.contains(":"), !branch.contains("*"), !branch.contains("\0"),
-              await GitService.currentBranch(in: root) == branch else {
+              let current = await GitService.currentBranch(in: root),
+              current.utf8.elementsEqual(branch.utf8) else {
             return .failure(GitHubError.message("The selected branch is no longer checked out. Refresh before pushing."))
         }
         let ref = "refs/heads/" + branch
+        // Repository preferences can implicitly publish other references.
         let result = await ToolRunner.runProcessDirect(
-            "/usr/bin/git", ["push", "--set-upstream", "--", "origin", "\(ref):\(ref)"],
+            "/usr/bin/git", ["push", "--set-upstream", "--no-follow-tags", "--recurse-submodules=no",
+                             "--", "origin", "\(ref):\(ref)"],
             directory: root, timeout: 120, environment: ["GIT_TERMINAL_PROMPT": "0"]
         )
         if result.timedOut {

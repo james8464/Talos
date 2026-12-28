@@ -788,6 +788,55 @@ final class ToolExecutionTests: XCTestCase {
         XCTAssertTrue(timed.output.contains("timed out"))
         XCTAssertLessThan(Date().timeIntervalSince(timeoutStart), 3)
     }
+    func testTerminalCannotReuseShellAfterReplacingWorkspaceAtSamePath() async throws {
+        let fixture = try TestWorkspace()
+        defer { fixture.remove() }
+        let directory = fixture.root.appendingPathComponent("working", isDirectory: true)
+        let old = fixture.root.appendingPathComponent("previous", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+        let manager = TerminalManager()
+        do {
+            let original = try await manager.session(for: directory.path)
+            _ = try await original.run("export TALOS_WORKSPACE_MARKER=original", timeout: 3)
+            try FileManager.default.moveItem(at: directory, to: old)
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+            let fresh = try await manager.session(for: directory.path)
+            XCTAssertFalse(fresh === original)
+            let result = try await fresh.run("printf '%s' ${TALOS_WORKSPACE_MARKER:-fresh}", timeout: 3)
+            XCTAssertEqual(result.output, "fresh")
+            try FileManager.default.moveItem(at: directory, to: fixture.root.appendingPathComponent("moved"))
+            try FileManager.default.moveItem(at: old, to: directory)
+            do {
+                _ = try await fresh.run("printf stale", timeout: 2)
+                XCTFail("A stale shell accepted a command")
+            } catch is TerminalError {}
+            let closed = await fresh.isClosed
+            XCTAssertTrue(closed)
+            await manager.closeAll()
+        } catch { await manager.closeAll(); throw error }
+    }
+
+    func testCancelledTerminalRequestNeverDispatchesAndLeavesIdleShellUsable() async throws {
+        let fixture = try TestWorkspace()
+        defer { fixture.remove() }
+        let session = TerminalSession(workspace: fixture.root)
+        do {
+            try await session.start()
+            let cancelled = Task {
+                withUnsafeCurrentTask { $0?.cancel() }
+                return try await session.run("echo unexpected > cancelled", timeout: 2)
+            }
+            do {
+                _ = try await cancelled.value
+                XCTFail("Cancelled terminal request was sent")
+            } catch is CancellationError {}
+            let result = try await session.run("printf ready", timeout: 2)
+            XCTAssertEqual(result.output, "ready")
+            XCTAssertFalse(FileManager.default.fileExists(atPath: fixture.root.appendingPathComponent("cancelled").path))
+            await session.close()
+        } catch { await session.close(); throw error }
+    }
+
     func testPersistentTerminalRetainsStateAndRejectsOverlappingCommands() async throws {
         let fixture = try TestWorkspace(); defer { fixture.remove() }
         let session = TerminalSession(workspace: fixture.root)

@@ -123,6 +123,8 @@ struct NewWindowCommands: Commands {
                 .keyboardShortcut("o", modifiers: .command)
             Button("Search Project Files…") { model.showProjectBrowser = true }
                 .keyboardShortcut("p", modifiers: .command)
+            Button("Insert Saved Browser Text…") { model.showBrowserText = true }
+                .disabled(model.selectedID == nil || model.sideChat != nil)
             Button("Browse Project Files…") { model.showProjectBrowser = true }
                 .keyboardShortcut("o", modifiers: [.command, .shift])
         }

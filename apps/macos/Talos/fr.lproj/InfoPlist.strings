@@ -1,3 +1,4 @@
 /* System permission dialogs. */
 "NSMicrophoneUsageDescription" = "Talos utilise le microphone pour dicter du texte localement dans la zone de saisie.";
 "NSSpeechRecognitionUsageDescription" = "Talos transcrit votre voix dans la zone de saisie à l’aide de la reconnaissance vocale de macOS.";
+"NSLocalNetworkUsageDescription" = "Talos se connecte aux serveurs de modèles et aux autres outils configurés sur votre réseau local.";

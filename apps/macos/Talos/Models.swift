@@ -351,17 +351,21 @@ struct CompactionPages: IteratorProtocol {
     private var index = 0
     private var pending: Substring = ""
 
-    static func retainedIndices(_ messages: [ChatMessage]) -> Set<Int> {
+    static func retainedIndices(_ messages: [ChatMessage], goalRequestID: UUID? = nil) -> Set<Int> {
         var indices = Set(messages.indices.suffix(2))
         if let latest = messages.lastIndex(where: { $0.role == .user }) {
             indices.insert(latest)
         }
+        if let goalRequestID,
+           let original = messages.firstIndex(where: { $0.role == .user && $0.id == goalRequestID }) {
+            indices.insert(original)
+        }
         return indices
     }
 
-    init(_ messages: [ChatMessage], characterLimit: Int) {
+    init(_ messages: [ChatMessage], characterLimit: Int, goalRequestID: UUID? = nil) {
         self.messages = messages
-        retained = Self.retainedIndices(messages)
+        retained = Self.retainedIndices(messages, goalRequestID: goalRequestID)
         limit = max(1, characterLimit)
     }
 
@@ -603,6 +607,13 @@ struct Session: Identifiable, Codable, Equatable {
         updatedAt = Date()
     }
 
+    /// Steering and Continue both add a newer user turn. The goal editor
+    /// still needs the exact original request while the goal is resumable.
+    var retainedGoalID: UUID? {
+        guard let checkpoint = runCheckpoint, checkpoint.goalModel != nil, checkpoint.status != .completed else { return nil }
+        return checkpoint.goalRequestID
+    }
+
     @discardableResult
     mutating func applyCompaction(_ summary: String, replacing snapshot: [ChatMessage]) -> Bool {
         let cleaned = summary.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -610,7 +621,7 @@ struct Session: Identifiable, Codable, Equatable {
         if compactionAnchor == nil, let first = snapshot.first(where: { $0.role == .user }) {
             compactionAnchor = String(first.text.prefix(8_000))
         }
-        let retained = CompactionPages.retainedIndices(snapshot).sorted().map { snapshot[$0] }
+        let retained = CompactionPages.retainedIndices(snapshot, goalRequestID: retainedGoalID).sorted().map { snapshot[$0] }
         messages = [ChatMessage(role: .assistant,
                                text: "Earlier conversation summary:\n\(cleaned)", model: "Context summary")] + retained
         updatedAt = Date()
@@ -1049,6 +1060,7 @@ struct HostedResponseStream {
     private var prompt: Int?
     private var responseText = ""
     private var calls: HostedCalls
+    private var startedAnthropicMessage = false
     private var activeAnthropicCall: Int?
     private(set) var finished = false
     private(set) var usage: TokenUsage?
@@ -1097,6 +1109,7 @@ struct HostedResponseStream {
             guard !stopped, choice["index"] == nil || ProviderTransport.nonnegativeInteger(choice["index"]) == 0
             else { throw invalid }
             let delta = choice["delta"] as? [String: Any]
+            if let raw = choice["delta"], !(raw is NSNull), delta == nil { throw invalid }
             if let role = delta?["role"], !(role is NSNull), role as? String != "assistant" { throw invalid }
             if let tools = delta?["tool_calls"], !(tools is NSNull) { try calls.chat(tools) }
             if let reason = choice["finish_reason"], !(reason is NSNull) {
@@ -1134,7 +1147,7 @@ struct HostedResponseStream {
                 return text
             case "response.completed":
                 guard let response = event["response"] as? [String: Any] else { throw invalid }
-                if let status = response["status"] as? String, status != "completed" { throw incomplete }
+                if let status = response["status"], status as? String != "completed" { throw incomplete }
                 if let error = response["error"], !(error is NSNull) { throw incomplete }
                 if let details = response["incomplete_details"], !(details is NSNull) { throw incomplete }
                 // Some gateways buffer output until completion. Never duplicate
@@ -1160,11 +1173,13 @@ struct HostedResponseStream {
             let index = ProviderTransport.nonnegativeInteger(event["index"])
             switch type {
             case "message_start":
-                guard !stopped, calls.isEmpty else { throw invalid }
-                let message = event["message"] as? [String: Any]
-                let counts = message?["usage"] as? [String: Any]
+                guard !startedAnthropicMessage, let message = event["message"] as? [String: Any],
+                      message["role"] == nil || message["role"] as? String == "assistant" else { throw invalid }
+                startedAnthropicMessage = true
+                let counts = message["usage"] as? [String: Any]
                 prompt = counts.flatMap(Self.anthropicInput)
             case "content_block_start":
+                startedAnthropicMessage = true
                 guard !stopped, activeAnthropicCall == nil,
                       let block = event["content_block"] as? [String: Any] else { throw invalid }
                 if block["type"] as? String == "text" {
@@ -1178,6 +1193,7 @@ struct HostedResponseStream {
                     activeAnthropicCall = index
                 }
             case "content_block_delta":
+                startedAnthropicMessage = true
                 guard !stopped, let delta = event["delta"] as? [String: Any],
                       let kind = delta["type"] as? String else { throw invalid }
                 if let activeAnthropicCall, kind != "input_json_delta" || index != activeAnthropicCall { throw invalid }
@@ -1195,8 +1211,10 @@ struct HostedResponseStream {
                 try calls.close(index, allowEmptyInput: true)
                 activeAnthropicCall = nil
             case "message_delta":
+                startedAnthropicMessage = true
                 guard activeAnthropicCall == nil else { throw incomplete }
                 let delta = event["delta"] as? [String: Any]
+                if event["delta"] != nil, delta == nil { throw invalid }
                 if let reason = delta?["stop_reason"], !(reason is NSNull) {
                     guard let reason = reason as? String, !stopped,
                           calls.isEmpty ? ["end_turn", "stop_sequence"].contains(reason) : reason == "tool_use"
@@ -1223,7 +1241,7 @@ struct HostedResponseStream {
         for item in items where item["type"] as? String == "message" {
             guard item["role"] as? String == "assistant", let content = item["content"] as? [[String: Any]]
             else { throw invalid }
-            if let status = item["status"] as? String, status != "completed" { throw incomplete }
+            if let status = item["status"], status as? String != "completed" { throw incomplete }
             for part in content where part["type"] as? String == "output_text" {
                 guard let value = part["text"] as? String else { throw invalid }
                 text += value

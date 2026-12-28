@@ -89,6 +89,10 @@ struct RunCheckpoint: Codable, Equatable {
         evidence?.record(call, status: status, workspace: workspace, allowImages: allowImages)
     }
 
+    mutating func recordStep() {
+        if completedSteps < .max { completedSteps += 1 }
+    }
+
     mutating func beginCorrection() {
         lastToolStatus = nil
         requestedVerification = nil
@@ -194,10 +198,10 @@ struct RunEvidence: Codable, Equatable {
         let isCommand = call.name == "shell" || (call.name == "terminal" && (action ?? "run") == "run")
         guard status == .succeeded else {
             if isCommand { pending.insert(.command) }
-            failures += 1
+            if failures < .max { failures += 1 }
             return
         }
-        successes += 1
+        if successes < .max { successes += 1 }
         // A saved attachment can be shown to the user even when it is omitted
         // from the model request. The native browser also returns OCR text.
         if !allowImages && (call.name == "view_image" ||
@@ -205,14 +209,12 @@ struct RunEvidence: Codable, Equatable {
             unseenImage = true
             return
         }
-        let before = observations
-        defer { if observations > before { unseenImage = nil } }
         if isCommand {
             pending.remove(.command)
             pending.remove(.workspace)
             changedFiles.removeAll()
             needsWorkspaceTest = false
-            observations += 1
+            observe()
             return
         }
         func fileID() -> Data? {
@@ -240,28 +242,33 @@ struct RunEvidence: Codable, Equatable {
         case "read_file", "view_image":
             if let id = fileID() { changedFiles.remove(id) }
             if changedFiles.isEmpty && !needsWorkspaceTest { pending.remove(.workspace) }
-            observations += 1
+            observe()
         case "computer":
             if action == "screenshot" {
                 pending.remove(.desktop)
-                observations += 1
+                observe()
             } else if ToolRunner.requiresApproval(call) {
                 pending.insert(.desktop)
             } else if action == "frontmost_app" || action == "list_windows" {
-                observations += 1
+                observe()
             }
         case "browser", "browser_cdp":
             let check: Check = call.name == "browser" ? .browser : .browserCDP
             if action == "read" || action == "screenshot" {
                 pending.remove(check)
-                observations += 1
+                observe()
             } else if ToolRunner.requiresApproval(call) {
                 pending.insert(check)
             }
         case "list_files", "search_files", "search_codebase", "web_search", "web_fetch", "read_skill":
-            observations += 1
+            observe()
         default: break
         }
+    }
+
+    private mutating func observe() {
+        unseenImage = nil
+        if observations < .max { observations += 1 }
     }
 
     var guidance: String? {
@@ -276,7 +283,7 @@ struct RunEvidence: Codable, Equatable {
         if pending.contains(.desktop) { next.append("Check the changed UI with a targeted computer screenshot.") }
         if pending.contains(.browser) { next.append("Check the page with browser read or screenshot.") }
         if pending.contains(.browserCDP) { next.append("Check the page with browser_cdp read or screenshot.") }
-        if next.isEmpty && observations == 0 { next.append("Use a relevant inspection or test tool to check the outcome.") }
+        if next.isEmpty && observations <= 0 { next.append("Use a relevant inspection or test tool to check the outcome.") }
         return next.isEmpty ? nil : next.joined(separator: " ")
     }
 }

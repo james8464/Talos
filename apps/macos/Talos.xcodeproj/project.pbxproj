@@ -35,17 +35,20 @@
 		2F50C63A33382250F260EDF6 /* TerminalSession.swift in Sources */ = {isa = PBXBuildFile; fileRef = A3D88102816CA6291EAA2799 /* TerminalSession.swift */; };
 		31AB57F45839C834725A3158 /* Reviewer.swift in Sources */ = {isa = PBXBuildFile; fileRef = 23521B5CDB48331307D2ED62 /* Reviewer.swift */; };
 		31E4245E78C0CE197E6A68A5 /* ToolError.swift in Sources */ = {isa = PBXBuildFile; fileRef = 46EB274032108AAF5CC3D8D1 /* ToolError.swift */; };
+		336150886A4941BEF0E6EC73 /* talos-browser in Resources */ = {isa = PBXBuildFile; fileRef = FE822F223CAD671BF9262542 /* talos-browser */; };
 		34BAFB83932D74DE05435DAB /* ProjectBrowser.swift in Sources */ = {isa = PBXBuildFile; fileRef = D7A74255A204F1A82DCD395D /* ProjectBrowser.swift */; };
 		35D3CE818FD25C0AA143CD35 /* TalosApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5D2AC40CFA47F5E6168180BB /* TalosApp.swift */; };
 		3A78185CE1E6831E2D999ACF /* OllamaClient.swift in Sources */ = {isa = PBXBuildFile; fileRef = 77222638AE45AC6E779D2AFB /* OllamaClient.swift */; };
 		3B5D0E8FD1D267DDA1CA0AB4 /* cl100k_base.tiktoken in Resources */ = {isa = PBXBuildFile; fileRef = 441D6C240908411954FA7BFF /* cl100k_base.tiktoken */; };
 		3BE06A5C51C4B01DD3488CC7 /* PatchPreview.swift in Sources */ = {isa = PBXBuildFile; fileRef = B464E9E7EAD788D3F2EF190F /* PatchPreview.swift */; };
+		3DCA84A04D743A12DB273615 /* TalosNativeHost in Embed Dependencies */ = {isa = PBXBuildFile; fileRef = 752940EB53B173AED8964FF2 /* TalosNativeHost */; settings = {ATTRIBUTES = (CodeSignOnCopy, RemoveHeadersOnCopy, ); }; };
 		3F2A669C71F9ABF065D9BA97 /* Models.swift in Sources */ = {isa = PBXBuildFile; fileRef = 29612E0C17BE1D0D3A380FCA /* Models.swift */; };
 		43711B340CEB16F2C85D205B /* ConversationBranching.swift in Sources */ = {isa = PBXBuildFile; fileRef = D85CFBCEEBB16E2023311980 /* ConversationBranching.swift */; };
 		44858D6D61572AD468BEF6E5 /* RemoteServer.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2A1115DE151F3C56C15F6D71 /* RemoteServer.swift */; };
 		456BE74C1F30CF8AD8A786DC /* ContentView.swift in Sources */ = {isa = PBXBuildFile; fileRef = AD1122852660CD8181149806 /* ContentView.swift */; };
 		457A77A00EC638B5E393B735 /* FanOut.swift in Sources */ = {isa = PBXBuildFile; fileRef = 08D44A0432C25F6647A1BE45 /* FanOut.swift */; };
 		45E629F31F71FDD99F43C671 /* MCPServerConfig.swift in Sources */ = {isa = PBXBuildFile; fileRef = 734499695DEAD8C7C79953B8 /* MCPServerConfig.swift */; };
+		49D6350E5322F1D15CEA953B /* BrowserBridge.swift in Sources */ = {isa = PBXBuildFile; fileRef = 654B868BAB5E8F71B18F9877 /* BrowserBridge.swift */; };
 		4B1CD64D13A473D1063E9906 /* TextAttachmentTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6AD02FEB14CC323E99539A35 /* TextAttachmentTests.swift */; };
 		4B326AB0712C6A431D7E95F3 /* OllamaClient.swift in Sources */ = {isa = PBXBuildFile; fileRef = 77222638AE45AC6E779D2AFB /* OllamaClient.swift */; };
 		4BB116C270D7CB0DC5499BD5 /* RemoteServer.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2A1115DE151F3C56C15F6D71 /* RemoteServer.swift */; };
@@ -101,6 +104,7 @@
 		9CF6C98E315061606477AAFD /* ProjectInstructions.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6C7225446853E4D73C1310FA /* ProjectInstructions.swift */; };
 		9F0A5CFFB202448A38A8B501 /* LocalImplementation.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0627F68827DE82921DF67623 /* LocalImplementation.swift */; };
 		A0133D6A90B5E935862B6DF9 /* Projects.swift in Sources */ = {isa = PBXBuildFile; fileRef = 57E3AB66594CCF5305513D55 /* Projects.swift */; };
+		A0C551296CAD1335BD5B63C7 /* BrowserTextSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2A5E15F7DE675FB72C7604A6 /* BrowserTextSheet.swift */; };
 		A357CBC04A2EDE5A04E7CC4F /* RunCoordination.swift in Sources */ = {isa = PBXBuildFile; fileRef = 242354900320D7CA4280FCDB /* RunCoordination.swift */; };
 		A70F07D70B95F893AFCD86B2 /* DiagnosticsPanel.swift in Sources */ = {isa = PBXBuildFile; fileRef = 346734DE5EB28B6B1ED54671 /* DiagnosticsPanel.swift */; };
 		A77212AE158D591E2C7A23E0 /* OpenCodeCatalog.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8A4447AC3DEEDBA44F3EF639 /* OpenCodeCatalog.swift */; };
@@ -142,6 +146,7 @@
 		DFD459169FB1E0015C0D0ABB /* SessionPersistence.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2C66D7BB5C424AC23C10B0CB /* SessionPersistence.swift */; };
 		E0485FFDA6005B78B3C99769 /* OnDeviceChatTitle.swift in Sources */ = {isa = PBXBuildFile; fileRef = 764F4F8907C6E5A082230E6B /* OnDeviceChatTitle.swift */; };
 		E07E7792E08FBBF1EA778B1B /* SemanticIndex.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6B59F37CA3AD3F5ECB4997C3 /* SemanticIndex.swift */; };
+		E0D0DA63C639292F5B6164BA /* BrowserBridge.swift in Sources */ = {isa = PBXBuildFile; fileRef = 654B868BAB5E8F71B18F9877 /* BrowserBridge.swift */; };
 		E1E61F33240469D831267B5C /* UsageStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = BDE40BA2F2E62D3115E531DD /* UsageStore.swift */; };
 		E2F0B240A5B2BEDDA2A0A239 /* Git.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5952B2988ACA2B10007C9244 /* Git.swift */; };
 		E31772B1A34E89481488C74F /* SideChat.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9517FC829075EC169AE11FFC /* SideChat.swift */; };
@@ -174,6 +179,13 @@
 			remoteGlobalIDString = FDCA2340D1E2C5A50D52ED07;
 			remoteInfo = TalosToolParser;
 		};
+		72ED43FDF49AEACB98EBBD58 /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = 58614A9F084EF66A21DAFA46 /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = FF936BCDB05967105F87A46B;
+			remoteInfo = TalosNativeHost;
+		};
 		F41D7A01D83FA39DFB744422 /* PBXContainerItemProxy */ = {
 			isa = PBXContainerItemProxy;
 			containerPortal = 58614A9F084EF66A21DAFA46 /* Project object */;
@@ -182,6 +194,20 @@
 			remoteInfo = TalosToolParser;
 		};
 /* End PBXContainerItemProxy section */
+
+/* Begin PBXCopyFilesBuildPhase section */
+		9DA5843F1F7AABBD8A73D342 /* Embed Dependencies */ = {
+			isa = PBXCopyFilesBuildPhase;
+			buildActionMask = 2147483647;
+			dstPath = Contents/Helpers;
+			dstSubfolderSpec = 1;
+			files = (
+				3DCA84A04D743A12DB273615 /* TalosNativeHost in Embed Dependencies */,
+			);
+			name = "Embed Dependencies";
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXCopyFilesBuildPhase section */
 
 /* Begin PBXFileReference section */
 		01B5B87B005EEE76F31442B1 /* Tools.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Tools.swift; sourceTree = "<group>"; };
@@ -203,6 +229,7 @@
 		29612E0C17BE1D0D3A380FCA /* Models.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Models.swift; sourceTree = "<group>"; };
 		29816AA9A9DFB0CBFA35EE85 /* Tokenizer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Tokenizer.swift; sourceTree = "<group>"; };
 		2A1115DE151F3C56C15F6D71 /* RemoteServer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RemoteServer.swift; sourceTree = "<group>"; };
+		2A5E15F7DE675FB72C7604A6 /* BrowserTextSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BrowserTextSheet.swift; sourceTree = "<group>"; };
 		2C66D7BB5C424AC23C10B0CB /* SessionPersistence.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SessionPersistence.swift; sourceTree = "<group>"; };
 		33C881B4805155119A0AC27B /* ChatTitleGenerator.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ChatTitleGenerator.swift; sourceTree = "<group>"; };
 		346734DE5EB28B6B1ED54671 /* DiagnosticsPanel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DiagnosticsPanel.swift; sourceTree = "<group>"; };
@@ -228,6 +255,7 @@
 		61F8B9090B190A089C235102 /* ToolExecutionTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ToolExecutionTests.swift; sourceTree = "<group>"; };
 		63B60B628401DD1C3EF24B9D /* RecentDocuments.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RecentDocuments.swift; sourceTree = "<group>"; };
 		64529B7D5E721B0AD1AECA8C /* InfoPlist.strings */ = {isa = PBXFileReference; lastKnownFileType = text.plist.strings; name = InfoPlist.strings; path = fr.lproj/InfoPlist.strings; sourceTree = "<group>"; };
+		654B868BAB5E8F71B18F9877 /* BrowserBridge.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BrowserBridge.swift; sourceTree = "<group>"; };
 		663E1E4E42478C07BD4DC2D2 /* MCPAppView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MCPAppView.swift; sourceTree = "<group>"; };
 		66AEC5CC4308B071980B6F47 /* RecentDocumentsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RecentDocumentsView.swift; sourceTree = "<group>"; };
 		673871726683A02E29B248D2 /* TalosNativeHost.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TalosNativeHost.swift; sourceTree = "<group>"; };
@@ -298,6 +326,7 @@
 		F93B3035FF733F0B8A5C4C32 /* Hooks.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Hooks.swift; sourceTree = "<group>"; };
 		FCEB256A964F9C1DC758004A /* GitHubService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GitHubService.swift; sourceTree = "<group>"; };
 		FE7DBC90152307B91B738B5B /* CDPClient.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CDPClient.swift; sourceTree = "<group>"; };
+		FE822F223CAD671BF9262542 /* talos-browser */ = {isa = PBXFileReference; lastKnownFileType = folder; name = "talos-browser"; path = "Extension/talos-browser"; sourceTree = SOURCE_ROOT; };
 		FF4B873D57B89E8FF370F490 /* PluginAndMCPTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PluginAndMCPTests.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
@@ -333,6 +362,7 @@
 			isa = PBXGroup;
 			children = (
 				02EF7AB822C7A14840431BD2 /* Branding */,
+				6ED9A53FB1ED12B860FFBED9 /* Extension */,
 				E1A230B6E28C277F5CE6349B /* NativeHost */,
 				66155871B76F0DABD3705E3B /* Talos */,
 				23D10C60AC1D3B09BDCAA479 /* Tests */,
@@ -379,6 +409,7 @@
 				41807CC26EBF8D93698FF9F9 /* BackgroundTasksView.swift */,
 				C0DA27C786B558AC4F245F39 /* Brand.swift */,
 				E7B85C1FB17725B76F534C9F /* Browser.swift */,
+				654B868BAB5E8F71B18F9877 /* BrowserBridge.swift */,
 				FE7DBC90152307B91B738B5B /* CDPClient.swift */,
 				33C881B4805155119A0AC27B /* ChatTitleGenerator.swift */,
 				181A45AAE1E910EB7D6860D2 /* Chronicle.swift */,
@@ -464,6 +495,7 @@
 		6C7FD0FD155D40D1A2D1F9EF /* Interaction */ = {
 			isa = PBXGroup;
 			children = (
+				2A5E15F7DE675FB72C7604A6 /* BrowserTextSheet.swift */,
 				495D8B51D77E3853B0CBA31B /* ChatTitle.swift */,
 				77E677E2451DF8A5FD90B809 /* ComposerView.swift */,
 				B7F4719D8C538C1C970A157E /* InteractionSupport.swift */,
@@ -476,6 +508,14 @@
 				16A08250F14C8D0E7F05EBAD /* TranscriptComponents.swift */,
 			);
 			path = Interaction;
+			sourceTree = "<group>";
+		};
+		6ED9A53FB1ED12B860FFBED9 /* Extension */ = {
+			isa = PBXGroup;
+			children = (
+				FE822F223CAD671BF9262542 /* talos-browser */,
+			);
+			path = Extension;
 			sourceTree = "<group>";
 		};
 		D252064F1F9BC1936477F46D /* Resources */ = {
@@ -516,11 +556,13 @@
 				EC31240172BE71DA8C506394 /* Sources */,
 				7E6552D5BC08ED87E488C9AF /* Resources */,
 				7075FCC13B80E7825462BA75 /* Frameworks */,
+				9DA5843F1F7AABBD8A73D342 /* Embed Dependencies */,
 			);
 			buildRules = (
 			);
 			dependencies = (
 				93EB2BE08E2372CB53B70CA9 /* PBXTargetDependency */,
+				FF1B9E0F77F2F99FDC53E4E0 /* PBXTargetDependency */,
 			);
 			name = Talos;
 			packageProductDependencies = (
@@ -628,6 +670,7 @@
 				FD03D8AD5A46253FAE8904B5 /* Talos.icon in Resources */,
 				3B5D0E8FD1D267DDA1CA0AB4 /* cl100k_base.tiktoken in Resources */,
 				1DCE36C2F5449B7246676E63 /* o200k_base.tiktoken in Resources */,
+				336150886A4941BEF0E6EC73 /* talos-browser in Resources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -660,6 +703,7 @@
 				C293E68CEE98006DA70C1CA7 /* AgentLoopTests.swift in Sources */,
 				661ACC2338C0BD9DDC2E06C3 /* BackgroundCommands.swift in Sources */,
 				7579931D882CDC4F9BA0AF37 /* Browser.swift in Sources */,
+				49D6350E5322F1D15CEA953B /* BrowserBridge.swift in Sources */,
 				B04F862ED5BAFF074477E119 /* CDPClient.swift in Sources */,
 				155C78F8DBC0B4061DBDB180 /* ChatTitle.swift in Sources */,
 				2B528A15D3ECBBE34FC9A2EA /* ComputerActivity.swift in Sources */,
@@ -736,6 +780,8 @@
 				6575022E261FAB47760B95C4 /* BackgroundTasksView.swift in Sources */,
 				D09BDB49C1B54A27CDA5B80E /* Brand.swift in Sources */,
 				15572E4AD7A94FCEFEF84540 /* Browser.swift in Sources */,
+				E0D0DA63C639292F5B6164BA /* BrowserBridge.swift in Sources */,
+				A0C551296CAD1335BD5B63C7 /* BrowserTextSheet.swift in Sources */,
 				5A14E9CF14B7A67B1070CDA6 /* CDPClient.swift in Sources */,
 				F382F1218CB854C299A100A0 /* ChatTitle.swift in Sources */,
 				26613BA887CA515ECF2AB4B7 /* ChatTitleGenerator.swift in Sources */,
@@ -843,6 +889,11 @@
 			target = FDCA2340D1E2C5A50D52ED07 /* TalosToolParser */;
 			targetProxy = F41D7A01D83FA39DFB744422 /* PBXContainerItemProxy */;
 		};
+		FF1B9E0F77F2F99FDC53E4E0 /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			target = FF936BCDB05967105F87A46B /* TalosNativeHost */;
+			targetProxy = 72ED43FDF49AEACB98EBBD58 /* PBXContainerItemProxy */;
+		};
 /* End PBXTargetDependency section */
 
 /* Begin XCBuildConfiguration section */
@@ -851,8 +902,10 @@
 			buildSettings = {
 				ASSETCATALOG_COMPILER_APPICON_NAME = Talos;
 				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
+				CODE_SIGN_ENTITLEMENTS = Signing/Talos.entitlements;
 				COMBINE_HIDPI_IMAGES = YES;
 				CURRENT_PROJECT_VERSION = 3;
+				ENABLE_HARDENED_RUNTIME = YES;
 				INFOPLIST_FILE = Talos/Info.plist;
 				LD_RUNPATH_SEARCH_PATHS = (
 					"$(inherited)",
@@ -874,8 +927,8 @@
 			isa = XCBuildConfiguration;
 			buildSettings = {
 				CODE_SIGNING_ALLOWED = NO;
-				CODE_SIGNING_REQUIRED = NO;
 				COMBINE_HIDPI_IMAGES = YES;
+				ENABLE_HARDENED_RUNTIME = YES;
 				LD_RUNPATH_SEARCH_PATHS = (
 					"$(inherited)",
 					"@executable_path/../Frameworks",
@@ -931,7 +984,6 @@
 			isa = XCBuildConfiguration;
 			buildSettings = {
 				CODE_SIGNING_ALLOWED = NO;
-				CODE_SIGNING_REQUIRED = NO;
 				COMBINE_HIDPI_IMAGES = YES;
 				LD_RUNPATH_SEARCH_PATHS = (
 					"$(inherited)",

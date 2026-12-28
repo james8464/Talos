@@ -194,6 +194,12 @@ struct ContentView: View {
                 .environmentObject(model.settings)
                 .environment(\.layoutDirection, resolvedLayoutDirection)
         }
+        .sheet(isPresented: $model.showBrowserText) {
+            if let id = model.selectedID {
+                BrowserTextSheet(sessionID: id, draft: draft(for: id).text)
+                    .environmentObject(model)
+            }
+        }
         .sheet(isPresented: $model.showProjectBrowser) {
             ProjectBrowserView(draftForSession: { draft(for: $0).text })
                 .environmentObject(model)
@@ -1587,7 +1593,7 @@ private struct Inspector: View {
 
             if let checkpoint = model.selected?.runCheckpoint,
                let evidence = checkpoint.evidence,
-               evidence.successes + evidence.failures > 0 || checkpoint.goalModel != nil {
+               evidence.successes > 0 || evidence.failures > 0 || checkpoint.goalModel != nil {
                 Section("Tool activity") {
                     LabeledContent("Successful actions", value: String(evidence.successes))
                     if evidence.failures > 0 {

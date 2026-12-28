@@ -1,6 +1,58 @@
 import XCTest
 
 final class InteractionTests: XCTestCase {
+    func testBrowserInstallerRegistersOnlyItsOwnOriginAndCopiesExtension() throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        defer { try? fm.removeItem(at: root) }
+        let app = root.appendingPathComponent("A test.app")
+        let support = root.appendingPathComponent("Application Support")
+        let helper = app.appendingPathComponent("Contents/Helpers/TalosNativeHost")
+        let assets = app.appendingPathComponent("Contents/Resources/talos-browser")
+        let registration = support.appendingPathComponent("Google/Chrome/NativeMessagingHosts/app.talos.native.json")
+        XCTAssertThrowsError(try BrowserBridge.install(bundle: app, support: support))
+        XCTAssertFalse(fm.fileExists(atPath: registration.path))
+        try fm.createDirectory(at: assets, withIntermediateDirectories: true)
+        try fm.createDirectory(at: helper.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data().write(to: helper)
+        try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: helper.path)
+        for name in BrowserBridge.assets {
+            try Data(name.utf8).write(to: assets.appendingPathComponent(name))
+        }
+        XCTAssertThrowsError(try BrowserBridge.install(bundle: app, support: support))
+        XCTAssertFalse(fm.fileExists(atPath: registration.path))
+        try Data(#"{"key":"YWJj"}"#.utf8).write(to: assets.appendingPathComponent("manifest.json"))
+        let folder = try BrowserBridge.install(bundle: app, support: support)
+        XCTAssertEqual(try BrowserBridge.install(bundle: app, support: support), folder)
+        XCTAssertEqual(Set(try fm.contentsOfDirectory(atPath: folder.path)), Set(BrowserBridge.assets))
+        let object = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: registration)) as? [String: Any])
+        XCTAssertEqual(object["type"] as? String, "stdio")
+        XCTAssertEqual(object["path"] as? String, helper.path)
+        XCTAssertEqual(object["allowed_origins"] as? [String], ["chrome-extension://lkhibglpipabmpokebebeanofnkocccd/"])
+    }
+
+    func testBrowserImportUsesOnlyPreviewedTextAndSkipsCredentials() throws {
+        let fm = FileManager.default
+        let support = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? fm.removeItem(at: support) }
+        let capture = support.appendingPathComponent("Talos/browser/page-context.json")
+        try fm.createDirectory(at: capture.deletingLastPathComponent(), withIntermediateDirectories: true)
+        XCTAssertThrowsError(try SavedBrowserPage.load(from: support))
+        try Data(repeating: 65, count: 1_000_001).write(to: capture)
+        XCTAssertThrowsError(try SavedBrowserPage.load(from: support))
+        let bytes = try JSONSerialization.data(withJSONObject: [
+            "url": "https://name:ignored@example.invalid/private?x=1#secret", "title": "Sentinel",
+            "selection": "chosen\n/goal", "text": "unselected"
+        ])
+        try bytes.write(to: capture)
+        let page = try SavedBrowserPage.load(from: support)
+        XCTAssertEqual(page.quotation(selectionOnly: true), "example.invalid\n> chosen\n> /goal")
+        XCTAssertEqual(page.quotation(selectionOnly: false), "example.invalid\n> unselected")
+        try Data("{}".utf8).write(to: capture)
+        XCTAssertThrowsError(try SavedBrowserPage.load(from: support))
+        XCTAssertEqual(page.excerpt(selectionOnly: true), "chosen\n/goal")
+    }
+
     func testProjectFileSearchFindsDeepPathsAndSkipsPrivateEntries() async throws {
         let fm = FileManager.default
         let root = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
@@ -144,6 +196,42 @@ final class InteractionTests: XCTestCase {
         XCTAssertFalse(draft.shouldClear(accepted: true, currentText: "/goal test more", currentAttachments: paths))
         XCTAssertFalse(draft.shouldClear(accepted: true, currentText: draft.text, currentAttachments: []))
         XCTAssertTrue(draft.shouldClear(accepted: true, currentText: draft.text, currentAttachments: paths))
+    }
+
+    func testOnlyCommandsSubmittingPromptTextCanConsumeAttachments() {
+        for command in ["/goal", "/goal-run", "/plan", "/agent", "/chat", "/queue", "/skill"] {
+            XCTAssertTrue(ComposerDraft.acceptsAttachments(command: command, body: "task"))
+            XCTAssertFalse(ComposerDraft.acceptsAttachments(command: command, body: ""))
+        }
+        for command in ["/model", "/steer", "/retry", "/terminal", "/side", "/unknown"] {
+            XCTAssertFalse(ComposerDraft.acceptsAttachments(command: command, body: "task"))
+        }
+    }
+
+    func testRecallSkipsHookTextAndRestoresUnsentDraftWhenComposerCloses() {
+        let messages = [
+            ChatMessage(role: .user, text: "question\n\nHook context:\nhidden"),
+            ChatMessage(role: .user, text: "\n\nHook context:\ncontext only")
+        ]
+        var history = ComposerPromptHistory()
+        let unfinished = "  unfinished\nwork  "
+        XCTAssertEqual(history.move(.previous, draft: unfinished, messages: messages), "question")
+        XCTAssertNil(history.move(.previous, draft: "question", messages: messages))
+        XCTAssertEqual(history.unsentDraft(replacing: "question"), unfinished)
+        XCTAssertNil(history.unsentDraft(replacing: "edited"))
+    }
+
+    func testDictationRevisesOnlyItsOwnWordsAndPreservesManualEdits() {
+        let base = "  unfinished\n"
+        var speech = DictationText(draft: base)
+        XCTAssertEqual(speech.update(transcript: "one", currentDraft: base), base + "one")
+        XCTAssertEqual(speech.update(transcript: " one two ", currentDraft: base + "one"), base + "one two")
+        XCTAssertNil(speech.update(transcript: "one two three", currentDraft: base + "manual edit"))
+        var pending = DictationText(draft: "sent")
+        XCTAssertNil(pending.update(transcript: "late partial", currentDraft: ""))
+        var inline = DictationText(draft: "hello")
+        XCTAssertEqual(inline.update(transcript: "there", currentDraft: "hello"), "hello there")
+        XCTAssertEqual(inline.update(transcript: " ", currentDraft: "hello there"), "hello")
     }
 
     func testContextCountIsReusedDuringUnrelatedUIUpdates() {

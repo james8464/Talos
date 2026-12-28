@@ -306,7 +306,7 @@ enum GitService {
     }
 
     static func listWorktrees(in root: URL) async -> [GitWorktreeInfo] {
-        let result = await run(["worktree", "list", "--porcelain", "-z"], in: root)
+        let result = await run(["worktree", "list", "--porcelain", "-z"], in: root, machineReadable: true)
         guard result.code == 0 else { return [] }
         let current = root.resolvingSymlinksInPath().standardizedFileURL.path
         var items: [GitWorktreeInfo] = []
@@ -328,7 +328,7 @@ enum GitService {
                 head: head,
                 isBare: bare,
                 isLocked: locked,
-                isCurrent: normalized == current || current.hasPrefix(normalized + "/")
+                isCurrent: normalized == current || current.utf8.starts(with: (normalized + "/").utf8)
             ))
         }
 
@@ -370,9 +370,16 @@ enum GitService {
         branch: String,
         message: String? = nil
     ) async -> Result<String, Error> {
-        let status = await status(in: root)
-        guard status.isRepository else {
+        // A merge updates the whole repository, even when opened from a
+        // subdirectory. Never abort a merge already in progress.
+        let status = await run(["--no-optional-locks", "status", "--porcelain=v1", "-z", "--untracked-files=normal"],
+                               in: root, machineReadable: true)
+        guard status.code == 0 else {
             return .failure(GitError.message("The project folder is not a Git repository."))
+        }
+        let pending = await run(["rev-parse", "--verify", "--quiet", "MERGE_HEAD"], in: root, machineReadable: true)
+        guard pending.code == 1 else {
+            return .failure(GitError.message(String(localized: "Finish the current merge before starting another one.")))
         }
         let trimmed = branch.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else {
@@ -381,9 +388,9 @@ enum GitService {
         if let current = await currentBranch(in: root), current == trimmed {
             return .failure(GitError.message("\(trimmed) is already the current branch."))
         }
-        guard !status.hasChanges else {
+        guard status.text.isEmpty else {
             return .failure(GitError.message(
-                "Commit or stash the changes in \(root.lastPathComponent) before merging."
+                String(localized: "Commit or stash all changes in the repository before merging.")
             ))
         }
 
@@ -391,7 +398,7 @@ enum GitService {
         let arguments = ["merge", "--no-ff", "-m", (title?.isEmpty == false ? title! : "Merge branch '\(trimmed)'"), "--", trimmed]
         let result = await run(arguments, in: root)
         guard result.code == 0 else {
-            _ = await run(["merge", "--abort"], in: root)
+            if result.code == 1 { _ = await run(["merge", "--abort"], in: root) }
             let text = result.text.trimmingCharacters(in: .whitespacesAndNewlines)
             return .failure(GitError.message(text.isEmpty ? "Merge failed." : text))
         }
@@ -448,9 +455,13 @@ enum GitService {
                                 "--untracked-files=all", "--", "."], in: root, machineReadable: true)
         guard result.code == 0 else { return GitStatus() }
         var status = GitStatus(projectPrefix: prefix, isRepository: true)
-        func relative(_ path: Substring) -> String? {
-            guard path.hasPrefix(prefix), path.count > prefix.count else { return nil }
-            return String(path.dropFirst(prefix.count))
+        func relative(_ field: Substring, skipping offset: Int = 0) -> String? {
+            // The status and directory prefixes are byte offsets. A leading
+            // combining mark can join the separator into a single Character.
+            let path = field.utf8.dropFirst(offset)
+            guard path.starts(with: prefix.utf8) else { return nil }
+            let local = path.dropFirst(prefix.utf8.count)
+            return local.isEmpty ? nil : String(decoding: local, as: UTF8.self)
         }
         // NUL-delimited paths preserve spaces, newlines and non-ASCII names.
         var fields = result.text.split(separator: "\0").enumerated().makeIterator()
@@ -469,10 +480,10 @@ enum GitService {
                 if let behind = regexInt("behind (\\d+)", in: branchInfo) { status.behind = behind }
                 continue
             }
-            guard line.count >= 3 else { continue }
-            let code = String(line.prefix(2))
+            guard line.utf8.count >= 3 else { continue }
+            let code = String(decoding: line.utf8.prefix(2), as: UTF8.self)
             let source = code.contains("R") || code.contains("C") ? fields.next().flatMap { relative($0.element) } : nil
-            guard let path = relative(line.dropFirst(3)) else { continue }
+            guard let path = relative(line, skipping: 3) else { continue }
             let staged = code.first != " " && code.first != "?"
             status.files.append(GitChangedFile(path: path, status: code.trimmingCharacters(in: .whitespaces),
                                                staged: staged, sourcePath: source))
@@ -496,6 +507,7 @@ enum GitService {
     }
 
     static func reviewFileDiff(in root: URL, selection: GitReviewFile) async throws -> String {
+        try Task.checkCancellation()
         let untracked = selection.file.status == "??"
         let options = ["--literal-pathspecs", "-c", "diff.suppressBlankEmpty=false", "diff",
                        "--no-color", "--no-ext-diff", "--no-textconv", "--src-prefix=a/", "--dst-prefix=b/",
@@ -507,11 +519,13 @@ enum GitService {
                   (try? file.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true else {
                 throw GitError.message(String(localized: "Only regular files can be previewed."))
             }
-            args = options + ["--no-index", "--", "/dev/null", selection.path]
+            // Even after "--", no-index treats a lone dash as standard input.
+            args = options + ["--no-index", "--", "/dev/null", selection.path == "-" ? "./-" : selection.path]
         } else {
             args = options + (selection.staged ? ["--cached"] : []) + ["--relative", "--"] + selection.paths
         }
         let result = await ToolRunner.runProcessDirect("/usr/bin/git", args, directory: root, timeout: 30)
+        try Task.checkCancellation()
         // --no-index returns 1 to indicate the files differ.
         guard !result.timedOut, result.code == 0 || (untracked && result.code == 1) else {
             throw GitError.message(String(localized: "Git could not read this diff. Refresh and try again."))
@@ -570,37 +584,60 @@ enum GitService {
         }
     }
 
-    static func toggleStage(in root: URL, selection: GitReviewFile) async -> Result<Void, Error> {
+    static func toggleStage(in root: URL, selection: GitReviewFile,
+                            review: GitFileReview? = nil) async -> Result<Void, Error> {
         // Recheck the path and status before acting. Even a literal pathspec
         // names an entire subtree if a file has been replaced by a folder.
         let current = await status(in: root)
+        let stale = GitError.message(String(localized: "This change is no longer available. Refresh and try again."))
         guard !selection.file.conflicted, current.reviewFiles(staged: selection.staged).contains(selection),
               selection.paths.allSatisfy({ path in
-                  !path.hasSuffix("/") && !current.files.contains { $0.path.hasPrefix(path + "/") }
+                  let subtree = path + "/"
+                  return !path.hasSuffix("/") && !current.files.contains { $0.path.utf8.starts(with: subtree.utf8) }
               }) else {
-            return .failure(GitError.message(String(localized: "This change is no longer available. Refresh and try again.")))
+            return .failure(stale)
+        }
+        // The status code can stay the same across edits. Compare the
+        // displayed diff (including Git's full object IDs) before staging.
+        if let review {
+            guard review.root == root, review.selection == selection,
+                  let text = try? await reviewFileDiff(in: root, selection: selection),
+                  text.utf8.elementsEqual(review.text.utf8) else { return .failure(stale) }
         }
         return await updateIndex(in: root, paths: selection.paths, stage: !selection.staged)
     }
 
-    static func stageAll(in root: URL) async -> Result<Void, Error> {
-        await updateIndex(in: root, paths: ["."], stage: true)
+    private static func matchesStatus(_ expected: GitStatus?, in root: URL) async -> Bool {
+        guard let expected else { return true }
+        guard expected.isRepository, !expected.hasConflicts else { return false }
+        return await status(in: root) == expected
     }
 
-    static func unstageAll(in root: URL) async -> Result<Void, Error> {
-        await updateIndex(in: root, paths: ["."], stage: false)
+    static func stageAll(in root: URL, expected: GitStatus? = nil) async -> Result<Void, Error> {
+        await updateIndex(in: root, paths: ["."], stage: true, expected: expected)
     }
 
-    private static func updateIndex(in root: URL, paths: [String], stage: Bool) async -> Result<Void, Error> {
+    static func unstageAll(in root: URL, expected: GitStatus? = nil) async -> Result<Void, Error> {
+        await updateIndex(in: root, paths: ["."], stage: false, expected: expected)
+    }
+
+    private static func updateIndex(in root: URL, paths: [String], stage: Bool,
+                                    expected: GitStatus? = nil) async -> Result<Void, Error> {
+        guard await matchesStatus(expected, in: root) else {
+            return .failure(GitError.message(String(localized: "This change is no longer available. Refresh and try again.")))
+        }
         let command = stage ? ["add", "-A"] : ["reset", "--quiet"]
         let result = await run(["--literal-pathspecs"] + command + ["--"] + paths, in: root)
         if result.code == 0 { return .success(()) }
         return .failure(GitError.message(result.text.isEmpty ? String(localized: "Git could not update the index.") : result.text))
     }
 
-    static func commit(in root: URL, message: String) async -> Result<String, Error> {
+    static func commit(in root: URL, message: String, expected: GitStatus? = nil) async -> Result<String, Error> {
         let trimmed = message.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return .failure(GitError.message("A commit message is required.")) }
+        guard await matchesStatus(expected, in: root) else {
+            return .failure(GitError.message(String(localized: "This change is no longer available. Refresh and try again.")))
+        }
         // Git commits the entire index, including siblings hidden by a
         // workspace filter. Never silently include those files.
         guard let prefix = await projectPrefix(in: root) else {
@@ -609,7 +646,7 @@ enum GitService {
         if !prefix.isEmpty {
             let staged = await run(["diff", "--cached", "--no-relative", "--no-renames", "--name-only", "-z"],
                                    in: root, machineReadable: true)
-            guard staged.code == 0, staged.text.split(separator: "\0").allSatisfy({ $0.hasPrefix(prefix) }) else {
+            guard staged.code == 0, staged.text.split(separator: "\0").allSatisfy({ $0.utf8.starts(with: prefix.utf8) }) else {
                 return .failure(GitError.message(String(localized: "Open the repository root to review staged changes outside this folder.")))
             }
         }
@@ -634,7 +671,10 @@ enum GitService {
 
     private static func run(_ arguments: [String], in root: URL, machineReadable: Bool = false,
                             input: FileHandle = .nullDevice) async -> ProcessResult {
-        await Task.detached(priority: .userInitiated) {
+        // Do not start another command after cancellation. Let an in-flight
+        // index update finish rather than interrupting it with a lock held.
+        guard !Task.isCancelled else { return ProcessResult(code: -1, text: CancellationError().localizedDescription) }
+        return await Task.detached(priority: .userInitiated) {
             let process = Process()
             process.executableURL = URL(fileURLWithPath: "/usr/bin/git")
             process.arguments = arguments

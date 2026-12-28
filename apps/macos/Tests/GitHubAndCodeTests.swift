@@ -1,6 +1,88 @@
 import XCTest
 
 final class GitHubAndCodeTests: XCTestCase {
+    func testReviewPreservesDashCombiningMarkEmptyAndBinaryPaths() async throws {
+        let repo = try TestWorkspace()
+        defer { repo.remove() }
+        _ = try repo.git(["init", "-b", "main"])
+        let names = ["-", "\u{301}mark", "empty", "binary"]
+        for (name, contents) in zip(names, ["dash contents\n", "accent\n", "", "\0binary"]) {
+            try repo.write(name, contents)
+        }
+        let marked = repo.root.appendingPathComponent("\u{301}mark")
+        XCTAssertTrue(WorkspacePath.contains(marked, in: repo.root))
+        XCTAssertFalse(WorkspacePath.contains(marked, in: repo.root.appendingPathComponent("sibling")))
+        let status = await GitService.status(in: repo.root)
+        XCTAssertEqual(Set(status.files.map(\.path)), Set(names))
+        for item in status.reviewFiles(staged: false) {
+            let review = try await GitService.fileReview(in: repo.root, selection: item)
+            XCTAssertTrue(review.hunkHeaders.isEmpty)
+            let text = review.lines.map(\.text).joined(separator: "\n")
+            switch item.path {
+            case "-": XCTAssertTrue(text.contains("+dash contents"))
+            case "\u{301}mark": XCTAssertTrue(text.contains("+accent"))
+            case "empty", "binary": XCTAssertFalse(text.isEmpty || text.contains("@@ "))
+            default: XCTFail("Unexpected path: \(item.path)")
+            }
+        }
+    }
+
+    func testIndexActionsRejectCancelledAndStaleReviews() async throws {
+        let repo = try TestWorkspace()
+        defer { repo.remove() }
+        _ = try repo.git(["init", "-b", "main"])
+        try repo.write("file", "before\n")
+        let initial = await GitService.status(in: repo.root)
+        let selected = try XCTUnwrap(initial.reviewFiles(staged: false).first)
+        let review = try await GitService.fileReview(in: repo.root, selection: selected)
+        try repo.write("file", "same status, different contents\n")
+        let stale = await GitService.toggleStage(in: repo.root, selection: selected, review: review)
+        XCTAssertThrowsError(try stale.get())
+        try repo.write("other", "unexpected\n")
+        let batch = await GitService.stageAll(in: repo.root, expected: initial)
+        XCTAssertThrowsError(try batch.get())
+        let root = repo.root
+        let cancelled = await Task {
+            withUnsafeCurrentTask { $0?.cancel() }
+            return await GitService.stageAll(in: root)
+        }.value
+        XCTAssertThrowsError(try cancelled.get())
+        XCTAssertTrue(try repo.git(["diff", "--cached", "--name-only"]).isEmpty)
+
+        _ = try repo.git(["add", "file"])
+        let preview = await GitService.status(in: repo.root)
+        _ = try repo.git(["add", "other"])
+        let commit = await GitService.commit(in: repo.root, message: "Outdated list", expected: preview)
+        XCTAssertThrowsError(try commit.get())
+        let reset = await GitService.unstageAll(in: repo.root, expected: preview)
+        XCTAssertThrowsError(try reset.get())
+        XCTAssertEqual(try repo.git(["diff", "--cached", "--name-only"]), "file\nother\n")
+    }
+
+    func testNestedWorktreeMergePreservesExistingMergeAndStagedResolutions() async throws {
+        let repo = try TestWorkspace()
+        defer { repo.remove() }
+        _ = try repo.git(["init", "-b", "main"])
+        _ = try repo.git(["config", "user.name", "Test"])
+        _ = try repo.git(["config", "user.email", "test@example.invalid"])
+        try repo.write("app/source", "base\n")
+        _ = try repo.git(["add", "."])
+        _ = try repo.git(["commit", "-m", "Base"])
+        _ = try repo.git(["switch", "-c", "topic"])
+        try repo.write("outside", "branch\n")
+        _ = try repo.git(["add", "."])
+        _ = try repo.git(["commit", "-m", "Topic"])
+        _ = try repo.git(["switch", "main"])
+        _ = try repo.git(["merge", "--no-ff", "--no-commit", "topic"])
+        try repo.write("outside", "manual resolution\n")
+        _ = try repo.git(["add", "outside"])
+
+        let result = await GitService.mergeWorktree(in: repo.root.appendingPathComponent("app"), branch: "topic")
+        XCTAssertThrowsError(try result.get())
+        XCTAssertEqual(try repo.git(["rev-parse", "MERGE_HEAD"]), try repo.git(["rev-parse", "topic"]))
+        XCTAssertEqual(try repo.git(["show", ":outside"]), "manual resolution\n")
+    }
+
     func testHunksStageAndUnstageOnlySelectedLinesInNestedWorkspace() async throws {
         let repo = try TestWorkspace()
         defer { repo.remove() }
@@ -260,11 +342,14 @@ final class GitHubAndCodeTests: XCTestCase {
         _ = try checkout.git(["-c", "user.name=Talos Test", "-c", "user.email=fixture@example.invalid",
                               "commit", "-m", "Add fixture"])
         _ = try checkout.git(["switch", "-c", "feature"])
+        _ = try checkout.git(["-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+                              "tag", "-a", "local-only", "-m", "Keep local"])
+        _ = try checkout.git(["config", "push.followTags", "true"])
         _ = try checkout.git(["remote", "add", "origin", origin.root.path])
 
         _ = try await GitHubService.push(in: checkout.root, branch: "feature").get()
 
-        XCTAssertEqual(try origin.git(["for-each-ref", "--format=%(refname)", "refs/heads"]),
+        XCTAssertEqual(try origin.git(["for-each-ref", "--format=%(refname)"]),
                        "refs/heads/feature\n")
         XCTAssertEqual(try checkout.git(["rev-parse", "--abbrev-ref", "@{upstream}"]), "origin/feature\n")
         XCTAssertEqual(try origin.git(["show", "feature:fixture.txt"]), "Only synthetic content\n")

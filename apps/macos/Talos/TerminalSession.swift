@@ -24,7 +24,29 @@ enum TerminalError: LocalizedError {
 /// separated with sentinel markers while keeping working directory and
 /// environment changes between calls.
 actor TerminalSession {
+    // A persistent shell retains its original working directory if the folder
+    // is moved and another checkout appears at the same path.
+    private struct DirectoryIdentity: Equatable, Sendable {
+        let path: String
+        let device: dev_t
+        let inode: ino_t
+
+        init?(_ url: URL) {
+            var info = stat()
+            guard let path = WorkspacePath.physicalPath(url), lstat(path, &info) == 0,
+                  info.st_mode & S_IFMT == S_IFDIR else { return nil }
+            self.path = path
+            device = info.st_dev
+            inode = info.st_ino
+        }
+    }
+
     let workspace: URL
+    private let identity: DirectoryIdentity?
+    nonisolated var workspaceIsCurrent: Bool {
+        guard let identity else { return false }
+        return identity == DirectoryIdentity(workspace)
+    }
     private let process = Process()
     private let input = Pipe()
     private let output = Pipe()
@@ -41,11 +63,24 @@ actor TerminalSession {
 
     init(workspace: URL, profile: String? = nil) {
         self.workspace = workspace
+        identity = DirectoryIdentity(workspace)
         self.profile = profile
     }
 
+    private func checkWorkspace() throws {
+        try Task.checkCancellation()
+        guard !closed else { throw TerminalError.message("The terminal is not running.") }
+        guard workspaceIsCurrent else {
+            close()
+            throw TerminalError.message("The terminal's project folder changed. Open a new terminal.")
+        }
+    }
+
     func start() async throws {
+        try checkWorkspace()
         guard !started else { return }
+        var ready = false
+        defer { if !ready { close() } }
         let directory = FileManager.default.temporaryDirectory
             .appendingPathComponent("talos-pty-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
@@ -104,7 +139,9 @@ actor TerminalSession {
         for _ in 0..<80 {
             try await Task.sleep(nanoseconds: 100_000_000)
             if buffer.range(of: Data("__TALOS_READY__".utf8)) != nil {
+                try checkWorkspace()
                 buffer.removeAll()
+                ready = true
                 return
             }
             if closed {
@@ -115,7 +152,8 @@ actor TerminalSession {
     }
 
     func run(_ command: String, timeout: Double) async throws -> TerminalResult {
-        guard started, !closed else {
+        try checkWorkspace()
+        guard started else {
             throw TerminalError.message("The terminal is not running.")
         }
         if !busy, let pendingMarker, extract(marker: pendingMarker) != nil {
@@ -163,7 +201,8 @@ actor TerminalSession {
     }
 
     func send(_ text: String) throws {
-        guard started, !closed else {
+        try checkWorkspace()
+        guard started else {
             throw TerminalError.message("The terminal is not running.")
         }
         try write(text + "\n")
@@ -192,9 +231,11 @@ actor TerminalSession {
 
     func close() {
         defer { removeStartupDirectory() }
-        guard started, !closed else { return }
+        guard !closed else { return }
         closed = true
-        try? write("exit\n")
+        guard started else { return }
+        // A command waiting on stdin must never receive "exit" as user input.
+        try? write(pendingMarker == nil ? "exit\n" : "\u{03}")
         if process.isRunning {
             DispatchQueue.global().asyncAfter(deadline: .now() + 1) { [process] in
                 if process.isRunning { process.terminate() }
@@ -302,7 +343,7 @@ actor TerminalManager {
             guard let existing = sessions[key] else { break }
             let closed = await existing.isClosed
             guard sessions[key] === existing else { continue }
-            if !closed && existing.profile == profile { return existing }
+            if !closed && existing.profile == profile && existing.workspaceIsCurrent { return existing }
             sessions[key] = nil
             await existing.close()
         }

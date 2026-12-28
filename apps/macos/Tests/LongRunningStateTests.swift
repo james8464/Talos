@@ -2,6 +2,75 @@ import XCTest
 import TalosToolParser
 
 final class LongRunningStateTests: XCTestCase {
+    func testCompactionRetainsAnEditableGoalAfterCorrectionsAndManualContinuation() throws {
+        let original = ChatMessage(role: .user, text: "Build the report")
+        var session = Session(title: "Goal", messages: [
+            ChatMessage(role: .user, text: "Earlier task"),
+            original,
+            ChatMessage(role: .assistant, text: "Progress")
+        ])
+        session.runCheckpoint = RunCheckpoint(goalModel: "local", goalRequestID: original.id)
+        for followUp in ["Use the new inputs", "Continue from the saved plan"] {
+            session.messages += [ChatMessage(role: .user, text: followUp), ChatMessage(role: .assistant, text: "Result")]
+            let snapshot = session.messages
+            var pages = CompactionPages(snapshot, characterLimit: 64, goalRequestID: session.retainedGoalID)
+            var excerpt = ""
+            while let page = pages.next() { excerpt.append(page) }
+            XCTAssertTrue(excerpt.contains("Progress") || excerpt.contains("Earlier conversation summary:"))
+            XCTAssertFalse(excerpt.contains(original.text))
+            XCTAssertTrue(session.applyCompaction("Earlier steps", replacing: snapshot))
+            session = try JSONDecoder().decode(Session.self, from: JSONEncoder().encode(session))
+            XCTAssertEqual(session.messages.count, 4)
+            XCTAssertEqual(session.messages[1], original)
+            XCTAssertEqual(session.messages[2].text, followUp)
+            XCTAssertEqual(session.retainedGoalID, original.id)
+            session.runCheckpoint?.transition(to: .paused)
+        }
+        session.runCheckpoint?.transition(to: .completed)
+        XCTAssertNil(session.retainedGoalID)
+        XCTAssertTrue(session.applyCompaction("Done", replacing: session.messages))
+        XCTAssertFalse(session.messages.contains(original))
+    }
+
+    func testHistoryWithAmbiguousIdentifiersIsProtectedFromOverwrite() throws {
+        let fixture = try TestWorkspace()
+        defer { fixture.remove() }
+        let url = fixture.root.appendingPathComponent("sessions.json")
+        let message = ChatMessage(role: .user, text: "Example")
+        let prompt = QueuedPrompt(text: "Next", attachments: [])
+        let chat = Session(title: "One", messages: [message], queue: [prompt])
+        var repeatedMessage = chat
+        repeatedMessage.messages.append(message)
+        var repeatedQueue = chat
+        repeatedQueue.queue.append(prompt)
+        for invalid in [[chat, chat], [repeatedMessage], [repeatedQueue]] {
+            let data = try JSONEncoder().encode(SessionPersistence.Snapshot(sessions: invalid, selectedID: chat.id))
+            try data.write(to: url)
+            var store = SessionPersistence(fileURL: url)
+            XCTAssertThrowsError(try store.load())
+            XCTAssertThrowsError(try store.save(sessions: [], selectedID: nil))
+            XCTAssertEqual(try Data(contentsOf: url), data)
+        }
+    }
+
+    func testRestoredRunCountersCannotOverflow() throws {
+        var checkpoint = RunCheckpoint(completedSteps: .max)
+        checkpoint.recordStep()
+        XCTAssertEqual(checkpoint.completedSteps, .max)
+        var evidence = RunEvidence()
+        let call = ToolCall(name: "list_files", arguments: [:])
+        evidence.record(call, status: .succeeded)
+        let data = try JSONEncoder().encode(evidence)
+        var object = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        for key in ["successes", "failures", "observations"] { object[key] = Int.max }
+        evidence = try JSONDecoder().decode(RunEvidence.self, from: JSONSerialization.data(withJSONObject: object))
+        evidence.record(call, status: .succeeded)
+        evidence.record(call, status: .failed)
+        XCTAssertEqual(evidence.successes, .max)
+        XCTAssertEqual(evidence.failures, .max)
+        XCTAssertEqual(evidence.observations, .max)
+    }
+
     func testUnreadStatusSurvivesHistoryRoundTripAndClearsWithConversation() throws {
         var chat = try JSONDecoder().decode(Session.self, from: Data(#"{"title":"Legacy"}"#.utf8))
         XCTAssertFalse(chat.isUnread)

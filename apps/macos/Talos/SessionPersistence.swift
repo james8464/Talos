@@ -4,6 +4,23 @@ struct SessionPersistence {
     struct Snapshot: Codable {
         let sessions: [Session]
         let selectedID: UUID?
+
+        // Deletes and queued edits target IDs. Ambiguous IDs can silently
+        // change a different conversation or delete more than one record.
+        func validateIDs() throws {
+            var chatIDs = Set<UUID>()
+            var queuedIDs = Set<UUID>()
+            for session in sessions {
+                guard chatIDs.insert(session.id).inserted,
+                      session.queue.allSatisfy({ queuedIDs.insert($0.id).inserted }) else {
+                    throw CocoaError(.fileReadCorruptFile)
+                }
+                var messageIDs = Set<UUID>()
+                guard session.messages.allSatisfy({ messageIDs.insert($0.id).inserted }) else {
+                    throw CocoaError(.fileReadCorruptFile)
+                }
+            }
+        }
     }
 
     let fileURL: URL
@@ -19,6 +36,7 @@ struct SessionPersistence {
         do {
             let data = try Data(contentsOf: fileURL)
             let snapshot = try JSONDecoder().decode(Snapshot.self, from: data)
+            try snapshot.validateIDs()
             readError = nil
             return snapshot
         } catch let error as NSError where error.domain == NSCocoaErrorDomain &&

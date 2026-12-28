@@ -666,6 +666,7 @@ private struct ToolsSettingsView: View {
     @EnvironmentObject private var model: AppModel
     @EnvironmentObject private var settings: SettingsStore
     @State private var accessibility = ToolPermission.accessibility
+    @State private var bridgeResult: String?
     @State private var screenRecording = ToolPermission.screenRecording
     @State private var microphone = DictationController.currentPermissions().microphone
     @State private var speech = DictationController.currentPermissions().speech
@@ -752,6 +753,20 @@ private struct ToolsSettingsView: View {
             }
 
             Section("Browser") {
+                Button("Set Up Chrome Extension…") {
+                    do {
+                        let folder = try BrowserBridge.install(bundle: Bundle.main.bundleURL,
+                                                               support: .applicationSupportDirectory)
+                        NSWorkspace.shared.activateFileViewerSelecting([folder])
+                        bridgeResult = String(localized: "In Chrome, open chrome://extensions, enable Developer mode and load the selected folder as an unpacked extension.")
+                    } catch {
+                        bridgeResult = error.localizedDescription
+                    }
+                }
+                Text("Registers the helper for this Mac user and copies the extension to Application Support. Use File → Insert Saved Browser Text to preview a capture.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                if let bridgeResult { Text(bridgeResult).textSelection(.enabled) }
                 TextField("Chrome DevTools endpoint", text: $settings.browserCDPEndpoint)
                     .textFieldStyle(.roundedBorder)
                     .accessibilityLabel("Chrome DevTools endpoint")

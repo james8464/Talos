@@ -124,6 +124,35 @@ final class ProviderTransport: NSObject, URLSessionTaskDelegate {
         return "https://opencode.ai/" + path
     }
 
+    /// JSON lines and SSE use CR/LF boundaries. Foundation's Unicode line
+    /// iterator also splits valid U+2028 inside JSON and repairs malformed
+    /// UTF-8. Both behaviors can change a streamed tool argument.
+    static func consumeLines(_ bytes: URLSession.AsyncBytes, until consume: (String) throws -> Bool) async throws {
+        var buffer: [UInt8] = []
+        var first = true
+        let invalid = ToolError.message(String(localized: "The provider returned an invalid response."))
+        func deliver() throws -> Bool {
+            try Task.checkCancellation()
+            guard !buffer.isEmpty else { return false }
+            guard var line = String(bytes: buffer, encoding: .utf8) else { throw invalid }
+            buffer.removeAll(keepingCapacity: true)
+            if first, line.hasPrefix("\u{feff}") { line.removeFirst() }
+            first = false
+            return try consume(line)
+        }
+        for try await byte in bytes {
+            if byte == 0x0a || byte == 0x0d {
+                if try deliver() { return }
+            } else {
+                // Bound a missing delimiter before allocating an entire event.
+                guard buffer.count < 16 * 1024 * 1024 else { throw invalid }
+                if buffer.count.isMultiple(of: 4096) { try Task.checkCancellation() }
+                buffer.append(byte)
+            }
+        }
+        _ = try deliver()
+    }
+
     static let session: URLSession = {
         let configuration = URLSessionConfiguration.ephemeral
         configuration.urlCache = nil
@@ -696,10 +725,9 @@ private func consumeHostedStream(
     into continuation: AsyncThrowingStream<ModelStreamEvent, Error>.Continuation
 ) async throws {
     var stream = HostedResponseStream(format, tools: tools)
-    for try await line in bytes.lines {
-        try Task.checkCancellation()
+    try await ProviderTransport.consumeLines(bytes) { line in
         if let text = try stream.receive(line), !text.isEmpty { continuation.yield(.text(text)) }
-        if stream.finished { break }
+        return stream.finished
     }
     try Task.checkCancellation()
     try stream.validateEnd()

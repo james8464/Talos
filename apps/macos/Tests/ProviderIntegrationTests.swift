@@ -15,7 +15,7 @@ private final class ProviderFixture {
     private let openCode: Bool
     private let checkPayload: (([String: Any]) -> Void)?
 
-    init(_ path: String, body: String, status: Int = 200, headers: String = "",
+    init(_ path: String, body: String, wireBody: Data? = nil, status: Int = 200, headers: String = "",
          expectedModel: String = "fixture-model", openCode: Bool = false,
          disconnected: XCTestExpectation? = nil, checkPayload: (([String: Any]) -> Void)? = nil) throws {
         let parameters = NWParameters.tcp
@@ -28,7 +28,7 @@ private final class ProviderFixture {
         self.checkPayload = checkPayload
         let type = path == "/api/chat" ? "application/x-ndjson" : "text/event-stream"
         response = Data(("HTTP/1.1 \(status) Fixture\r\nContent-Type: \(type)\r\n"
-                         + headers + "Connection: close\r\n\r\n" + body).utf8)
+                         + headers + "Connection: close\r\n\r\n").utf8) + (wireBody ?? Data(body.utf8))
     }
 
     func start() async throws -> URL {
@@ -106,13 +106,48 @@ final class ProviderIntegrationTests: XCTestCase {
         XCTAssertTrue(ModelSizeHint.isSmall(id: "private", reported: "", catalog: "1.9B"))
         XCTAssertFalse(ModelSizeHint.isSmall(id: "test:4b", reported: "8.1B", catalog: "4B"))
         XCTAssertFalse(ModelSizeHint.isSmall(id: "test:4b", catalog: "0.12T"))
-        for id in ["test:4b-q4_K_M", "org/model-8B-instruct", "model_350M", "test:0.5b"] {
+        XCTAssertTrue(ModelSizeHint.isSmall(id: "opaque", reported: "128K"))
+        for id in ["test:4b-q4_K_M", "org/model-8B-instruct", "model_350M", "test:0.5b",
+                   "test:4b-128k", "model-4b.gguf", "model-8B-1M-context"] {
             XCTAssertTrue(ModelSizeHint.isSmall(id: id), id)
         }
         for id in ["", "4b/large", "mini-4", "7B-12B", "test:0B", "model-12b", "q4_K_M",
-                   "model-8x7B", "model-30B-A3B", "model-4bit", "v3.4b", "foo-4GB"] {
+                   "model-8x7B", "model-30B-A3B", "model-4bit", "v3.4b", "foo-4GB",
+                   "model-128k", "model-1M-context", "model-2m", "model-32k-instruct"] {
             XCTAssertFalse(ModelSizeHint.isSmall(id: id), id)
         }
+    }
+
+    func testOllamaMetadataUsesLanguageContextAndParameterCountWithoutAnExplicitTag() throws {
+        let data = Data(#"""
+        {"details":{"parameter_size":""},"model_info":{
+          "general.architecture":"model","general.parameter_count":4200000000,
+          "clip.vision.context_length":768,"model.context_length":65536
+        }}
+        """#.utf8)
+        let info = try OllamaClient.decodeInfo(data)
+        XCTAssertEqual(info.contextLength, 65_536)
+        XCTAssertTrue(ModelSizeHint.isSmall(id: "opaque", reported: info.parameterSize))
+        let malformed = try OllamaClient.decodeInfo(Data(#"""
+        {"model_info":{"general.parameter_count":true,"model.context_length":true,
+                      "other.context_length":-1,"foo_context_length":4096}}
+        """#.utf8))
+        XCTAssertNil(malformed.contextLength)
+        XCTAssertNil(malformed.parameterSize)
+        let boundary = try OllamaClient.decodeInfo(Data(#"""
+        {"model_info":{"general.parameter_count":8000000001,"model.context_length":2048}}
+        """#.utf8))
+        XCTAssertEqual(boundary.contextLength, 2048)
+        XCTAssertFalse(ModelSizeHint.isSmall(id: "model-4B", reported: boundary.parameterSize))
+    }
+
+    func testOllamaCatalogOmitsDuplicateAndBlankModelChoices() throws {
+        let models = try OllamaClient.decodeModels(Data(#"""
+        {"models":[{"name":"a","size":99},{"name":"a","size":1},{"name":"  "},{"name":"b","size":-1}]}
+        """#.utf8))
+        XCTAssertEqual(models.map(\.id), ["a", "b"])
+        XCTAssertEqual(models.first?.size, 99)
+        XCTAssertNil(models.last?.size)
     }
 
     private enum API: String, CaseIterable {
@@ -188,6 +223,36 @@ final class ProviderIntegrationTests: XCTestCase {
             case .ollama:
                 return OllamaClient(baseURL: url)
                     .stream(model: "fixture-model", messages: [ChatMessage(role: .user, text: "test")], settings: settings)
+            }
+        }
+    }
+
+    func testStreamFramingPreservesUnicodeAndRejectsCorruptBytes() async throws {
+        let content = "hello \u{85}\u{2028}\u{2029} 🌲"
+        for api in API.allCases {
+            let body = api.delta.replacingOccurrences(of: "hello 🌲", with: content)
+                .replacingOccurrences(of: "\n", with: "\r\n")
+                + api.end.trimmingCharacters(in: .newlines)
+            let fixture = try ProviderFixture(api.rawValue, body: body)
+            defer { fixture.stop() }
+            let url = try await fixture.start()
+            var reply = ""
+            for try await event in api.stream(url) {
+                if case .text(let delta) = event { reply += delta }
+            }
+            XCTAssertEqual(Array(reply.utf8), Array(content.utf8), "\(api) changed the text")
+
+            var invalid = Data(body.utf8)
+            let tree = try XCTUnwrap(invalid.range(of: Data("🌲".utf8)))
+            invalid[tree.lowerBound] = 0xff
+            let broken = try ProviderFixture(api.rawValue, body: "", wireBody: invalid)
+            defer { broken.stop() }
+            let brokenURL = try await broken.start()
+            do {
+                for try await _ in api.stream(brokenURL) { XCTFail("Corrupt event became a visible reply") }
+                XCTFail("Accepted malformed UTF-8 from \(api)")
+            } catch {
+                XCTAssertTrue(error is ToolError, "\(error)")
             }
         }
     }
@@ -632,6 +697,28 @@ final class ProviderIntegrationTests: XCTestCase {
             XCTAssertThrowsError(try stream.receive(mismatch.trimmingCharacters(in: .newlines)))
             XCTAssertThrowsError(try stream.validateEnd())
         }
+    }
+
+    func testHostedStreamsRejectMalformedCompletionFieldsAndDuplicateStarts() throws {
+        let malformed: [(HostedResponseStream.Format, String)] = [
+            (.chat, #"{"choices":[{"delta":[],"finish_reason":"stop"}]}"#),
+            (.responses, #"{"type":"response.completed","response":{"status":true}}"#),
+            (.responses, #"{"type":"response.completed","response":{"output":[{"type":"message","role":"assistant","status":[],"content":[]}]}}"#),
+            (.anthropic, #"{"type":"message_start","message":{"role":"user"}}"#),
+            (.anthropic, #"{"type":"message_delta","delta":false}"#)
+        ]
+        for (format, event) in malformed {
+            var stream = HostedResponseStream(format)
+            XCTAssertThrowsError(try stream.receive("data: " + event))
+            XCTAssertThrowsError(try stream.validateEnd())
+        }
+        let start = #"data: {"type":"message_start","message":{"role":"assistant"}}"#
+        var stream = HostedResponseStream(.anthropic)
+        XCTAssertNil(try stream.receive(start))
+        XCTAssertThrowsError(try stream.receive(start))
+        var implicit = HostedResponseStream(.anthropic)
+        _ = try implicit.receive(API.anthropic.delta.trimmingCharacters(in: .newlines))
+        XCTAssertThrowsError(try implicit.receive(start))
     }
 
     func testAnthropicStartsWithInitialTextAndSkipsThinking() throws {

@@ -9,7 +9,9 @@ BIN="${1:-${TALOS_NATIVE_HOST_BIN:-}}"
 if [ -z "${BIN}" ]; then
   for candidate in \
     "$ROOT/.build/Build/Products/Debug/TalosNativeHost" \
+    "$ROOT/.build/Release/Talos.app/Contents/Helpers/TalosNativeHost" \
     "$ROOT/.build/Build/Products/Release/TalosNativeHost" \
+    "/Applications/Talos.app/Contents/Helpers/TalosNativeHost" \
     "/Applications/Talos.app/Contents/Resources/TalosNativeHost"; do
     if [ -x "$candidate" ]; then BIN="$candidate"; break; fi
   done

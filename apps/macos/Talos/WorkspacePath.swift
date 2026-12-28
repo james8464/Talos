@@ -33,6 +33,9 @@ enum WorkspacePath {
     static func contains(_ url: URL, in root: URL) -> Bool {
         let path = canonical(url).path
         let base = canonical(root).path
-        return path == base || path.hasPrefix(base + "/")
+        // A filename may start with a combining mark. The preceding slash
+        // still separates paths even if Swift groups them into one Character.
+        let prefix = base.hasSuffix("/") ? base : base + "/"
+        return path == base || path.utf8.starts(with: prefix.utf8)
     }
 }

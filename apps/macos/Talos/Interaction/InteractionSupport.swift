@@ -4,8 +4,33 @@ struct ComposerDraft {
     var text = ""
     var attachments: [URL] = []
 
+    // Commands that just open UI or change modes must leave attached files in the draft.
+    static func acceptsAttachments(command: String, body: String) -> Bool {
+        !body.isEmpty && ["/goal", "/goal-run", "/plan", "/agent", "/chat", "/queue", "/skill"].contains(command)
+    }
+
     func shouldClear(accepted: Bool, currentText: String, currentAttachments: [URL]) -> Bool {
         accepted && text == currentText && attachments == currentAttachments
+    }
+}
+
+struct DictationText {
+    private let base: String
+    private var expected: String
+
+    init(draft: String) {
+        base = draft
+        expected = draft
+    }
+
+    /// Speech recognition revises the whole transcript with each partial result.
+    /// Any intervening keyboard edit or insertion belongs to the user.
+    mutating func update(transcript: String, currentDraft: String) -> String? {
+        guard currentDraft == expected else { return nil }
+        let words = transcript.trimmingCharacters(in: .whitespacesAndNewlines)
+        let separator = base.isEmpty || base.last?.isWhitespace == true || words.isEmpty ? "" : " "
+        expected = base + separator + words
+        return expected
     }
 }
 
@@ -180,6 +205,13 @@ enum SessionSearch {
     }
 }
 
+extension ChatMessage {
+    var textWithoutHookContext: String {
+        guard role == .user, let suffix = text.range(of: "\n\nHook context:\n") else { return text }
+        return String(text[..<suffix.lowerBound])
+    }
+}
+
 /// Browse the current transcript by message identity. Only text enters the composer.
 struct ComposerPromptHistory {
     enum Direction { case previous, next }
@@ -195,7 +227,7 @@ struct ComposerPromptHistory {
 
     mutating func move(_ direction: Direction, draft: String, messages: [ChatMessage]) -> String? {
         func isPrompt(_ message: ChatMessage) -> Bool {
-            message.role == .user && !message.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            message.role == .user && !message.textWithoutHookContext.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         }
         let index = cursor.flatMap { id in messages.lastIndex { $0.id == id } }
         let target: ChatMessage?
@@ -217,7 +249,7 @@ struct ComposerPromptHistory {
             original = draft
         }
         cursor = target.id
-        recalled = edits[target.id] ?? target.text
+        recalled = edits[target.id] ?? target.textWithoutHookContext
         return recalled
     }
 }

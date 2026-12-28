@@ -97,7 +97,18 @@ struct TalosNativeHost {
             "savedAt": ISO8601DateFormatter().string(from: Date()),
         ]
         let folder = config.appSupport.appendingPathComponent("browser", isDirectory: true)
-        try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        do {
+            let manager = FileManager.default
+            let permissions: [FileAttributeKey: Any] = [.posixPermissions: 0o700]
+            try manager.createDirectory(at: folder, withIntermediateDirectories: true, attributes: permissions)
+            guard try manager.attributesOfItem(atPath: folder.path)[.type] as? FileAttributeType == .typeDirectory else {
+                throw CocoaError(.fileWriteNoPermission)
+            }
+            // Also restrict snapshots from earlier installations.
+            try manager.setAttributes(permissions, ofItemAtPath: folder.path)
+        } catch {
+            return ["ok": false, "error": "Could not secure page context."]
+        }
         let file = folder.appendingPathComponent("page-context.json")
         guard let data = try? JSONSerialization.data(withJSONObject: context, options: [.prettyPrinted, .sortedKeys]),
               data.count <= NativeMessage.maxContextBytes else {
@@ -113,7 +124,9 @@ struct TalosNativeHost {
 
     static func loadPage(config: BridgeConfig) -> [String: Any] {
         let file = config.appSupport.appendingPathComponent("browser/page-context.json")
-        guard let handle = try? FileHandle(forReadingFrom: file) else {
+        guard let attributes = try? file.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey]),
+              attributes.isRegularFile == true, attributes.isSymbolicLink != true,
+              let handle = try? FileHandle(forReadingFrom: file) else {
             return ["ok": false, "error": "No page context has been saved yet."]
         }
         defer { try? handle.close() }

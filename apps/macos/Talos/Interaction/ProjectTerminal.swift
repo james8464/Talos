@@ -11,6 +11,9 @@ final class ProjectTerminal: ObservableObject, Identifiable {
     private let shell: TerminalSession
     private var command: Task<Void, Never>?
     private var closed = false
+    private var starting = false
+    private var interrupted = false
+    var workspaceIsCurrent: Bool { shell.workspaceIsCurrent }
     @Published var input = ""
     @Published private(set) var output = ""
     @Published private(set) var running = false
@@ -29,15 +32,28 @@ final class ProjectTerminal: ObservableObject, Identifiable {
         guard !closed, !running, !line.isEmpty else { return }
         input = ""
         error = nil
+        starting = true
+        interrupted = false
         running = true
         append("% " + line + "\n")
         command = Task { [weak self] in
             guard let self else { return }
-            defer { running = false; command = nil }
+            defer {
+                starting = false
+                running = false
+                command = nil
+            }
             do {
                 try Task.checkCancellation()
                 try await shell.start()
                 try Task.checkCancellation()
+                starting = false
+                // Ctrl-C during startup must cancel the pending command, not
+                // interrupt the shell's readiness probe and run it later.
+                guard !interrupted else {
+                    append("[exit 130]\n")
+                    return
+                }
                 let poll = Task {
                     var last = ""
                     while !Task.isCancelled {
@@ -74,7 +90,11 @@ final class ProjectTerminal: ObservableObject, Identifiable {
     func clear() { output = "" }
 
     func interrupt() {
-        guard running else { return }
+        guard running, !closed else { return }
+        if starting {
+            interrupted = true
+            return
+        }
         Task {
             do { try await shell.interrupt() }
             catch { self.error = error.localizedDescription }
