@@ -4,6 +4,78 @@ This report separates exercised behavior from capability claims. Talos has not
 been certified equivalent to Codex, tested for uninterrupted multi-day model
 execution, or shown to control arbitrary applications perfectly.
 
+## 28 December 2026 — application verification
+
+The local run used Apple silicon, macOS 27.3.1 and Xcode 27.3. These results
+apply to the scenarios below. They do not establish feature parity with
+Codex or Claude Code, or certify that every code path is correct.
+
+### Automated checks
+
+- `make check` passed 257 XCTest cases, 23 agent checks, 19 browser and
+  phone checks, eight localization tests and 64 plural format checks. The
+  French catalog covered all 774 UI literals identified by the scanner.
+  Xcode's test action independently passed all 257 cases. Targeted SwiftFormat
+  checks for duplicate imports, unused arguments and unused private
+  declarations passed across 110 Swift sources.
+- The local Release passed strict ad hoc signature verification. Both arm64
+  and x86_64 slices target macOS 14.0. Running on macOS 14 or a physical
+  Intel Mac, Developer ID signing and notarization were outside this run.
+- The agent driver used a disposable home and scripted loopback provider.
+  It verified retries, rate limits, disconnected streams, interrupted
+  multi-page compaction, resumed approval and goal verification, branch
+  history and saved attachments. Its stress configuration passed 200
+  overlapping and queued turns, followed by recovery in a fresh process.
+- Search returned an accepted file first on 15 of 15 held-out queries
+  (12 primary choices) and 20 of 20 authored queries. New smoke drivers
+  initially displaced implementation files on two searches. Naming the
+  drivers as test sources resolved both without changing the evaluation.
+- `make coverage` measured 11,264 of 26,516 mapped production Swift lines
+  (42.48%). The three headless suites reached 55 of 90 files. All 90 were
+  mapped. LLVM line hits are combined by path and line number so shared
+  code in the app and test bundle counts once.
+- Adding the live desktop and UI suites reached 15,039 of 26,516 lines
+  (56.72%) across 78 of 90 files. Both measurements exclude real model
+  trials. A line hit alone says nothing about untested branches or assertions.
+
+### Live interfaces
+
+The French accessibility traversal passed the main window, 104 menu items,
+14 dialogs and all 18 Settings pages. The runner uses a disposable copy
+with a unique preferences domain, temporary home and synthetic repository.
+It scrolls the sidebar and verifies the title of each selected page.
+
+The desktop driver passed four groups in a disposable editor. It checked
+process identity, keyboard events, accessibility readback, private clipboard
+restoration, delayed paste during cancellation and coordinate conversion
+from the editor's rendered view. It did not click the global desktop,
+capture other windows or prove that every editor consumes paste within 150 ms.
+
+The remote-control tests used a real loopback listener with token rotation
+and rejection checks. JavaScript tests simulated phone controls and Chrome
+APIs. The native messaging host and installer ran locally. Physical phones,
+live Chrome interaction and launching the installed app from Chrome remain
+outside these checks.
+
+### Live local models
+
+Each case uses an installed Ollama model, randomized synthetic data and a
+fresh process. The 14 cases include visual reading of a PNG and a scanned
+PDF, file retrieval, two edit tasks with undo, three streaming API formats,
+staged review, planning, a manual skill, a user question, steering and a goal.
+The Chat Completions, Responses and Messages checks use local compatibility
+endpoints. Hosted credentials and hosted model behavior remain unverified.
+
+- Gemma 4 12B passed 14 of 14, including correct digits in both visual
+  tasks and verified completion of the multi-round goal.
+- Qwen 3.5 4B passed 14 of 14 on the repeat. An earlier edit returned an
+  invalid response. A separate staged review failed during fixture setup
+  when Git status competed for the index lock. Status now avoids optional
+  locks, and staging finishes before the app starts polling.
+- Qwen 3.5 2B passed 10 of 14. It missed the exact answer after the basic
+  file read, manual skill and question. The goal paused as unverified after
+  one successful tool action.
+
 ## 27 December 2026 — follow-up review
 
 ### Checks and boundaries

@@ -90,12 +90,12 @@ private struct DesktopSmoke {
             app.activate()
         }
         // A crashed test runner must not leave a window alive.
-        Timer.scheduledTimer(withTimeInterval: 20, repeats: false) { _ in exit(1) }
+        Timer.scheduledTimer(withTimeInterval: 40, repeats: false) { _ in exit(1) }
         withExtendedLifetime(window) { app.run() }
     }
 
-    static func wait(_ reason: String, until ready: () -> Bool) async throws {
-        let timeout = ContinuousClock.now + .seconds(3)
+    static func wait(_ reason: String, timeoutAfter: Duration = .seconds(3), until ready: () -> Bool) async throws {
+        let timeout = ContinuousClock.now + timeoutAfter
         while !ready() {
             guard ContinuousClock.now < timeout else { throw Failure(reason) }
             try await Task.sleep(for: .milliseconds(25))
@@ -145,12 +145,20 @@ private struct DesktopSmoke {
         }
         let app = AXUIElementCreateApplication(pid)
         AXUIElementSetMessagingTimeout(app, 1)
-        try await wait("Editor has no AX focus") { attribute(app, kAXFocusedUIElementAttribute) != nil }
+        // AppKit may only expose a focused text area after activation.
+        // Wait for launch before asking the original foreground app to yield.
+        try await wait("Editor did not launch", timeoutAfter: .seconds(10)) {
+            editor.isFinishedLaunching || editor.isTerminated
+        }
+        guard !editor.isTerminated else { throw Failure("Editor exited during startup") }
         if !foreground(), let previous, workspace.frontmostApplication?.processIdentifier == previous.processIdentifier {
             _ = try await editor.activateAndConfirmForeground(reopenIfNeeded: true, onlyFrom: previous.processIdentifier)
         }
         try await wait("Editor process did not receive focus") { foreground() || editor.isTerminated }
         guard !editor.isTerminated else { throw Failure("Editor terminated while launching") }
+        try await wait("Editor has no AX focus", timeoutAfter: .seconds(8)) {
+            foreground() && attribute(app, kAXFocusedUIElementAttribute) != nil
+        }
         guard let raw = attribute(app, kAXFocusedUIElementAttribute),
               CFGetTypeID(raw) == AXUIElementGetTypeID() else { throw Failure("Missing accessible editor") }
         let field = raw as! AXUIElement

@@ -125,15 +125,34 @@ After changing `apps/macos/project.yml`, run `make project`.
 Set `XCODE_JOBS=3` on a busy Mac to limit simultaneous compilation jobs.
 
 Run `make check` for the build, localization checks, XCTest suite, agent smoke
-test and held-out search evaluation. `make agent-smoke` runs the built Debug
+test, browser and phone checks, and held-out search evaluation. This requires
+Xcode, Python 3 and Node.js 20 or newer. `make agent-smoke` runs the built Debug
 app’s chat model against a scripted loopback server in a temporary home. It
-requires Python 3 and Xcode’s Debug dylib. No provider account is needed.
+requires Xcode’s Debug dylib. No provider account is needed.
+
+`make browser-bridge-test` exercises the extension, native messaging host
+and phone controls. The installer runs under a temporary home. Chrome APIs,
+the phone DOM and the app launch command are simulated. XCTest also connects
+to a real loopback listener.
+
+`make coverage` instruments a separate Debug build. It combines production
+Swift line hits from XCTest, the agent driver and the native messaging host
+without counting shared files twice. See `apps/macos/.build/qa/coverage/lines.tsv`
+for each file's hit count, mapped line count and missed lines. The opt-in
+`make coverage-live` repeats those checks, then exercises the foreground
+French UI and disposable desktop editor. It writes `lines-live.tsv` in the
+same directory. Both reports exclude live model runs.
 
 On a Mac with Accessibility access, `make localization-surfaces` checks
 the French main window and seven dialogs in isolated Debug app instances.
 It runs in the background without keyboard or mouse input. The broader
 `make localization-eval` also navigates menus and Settings, and requires
 the fixture to have keyboard focus.
+
+`make desktop-live` briefly activates a disposable AppKit editor and sends
+keyboard events to its process. It checks focus, cancellation, delayed
+paste, clipboard restoration and coordinate conversion using a private
+pasteboard and an image rendered by the editor. It needs Accessibility access.
 
 `make agent-stress` runs 200 scripted turns in overlapping pairs of chats,
 then verifies recovery in a new process. `make agent-live` uses an existing
@@ -158,7 +177,10 @@ a question and answer, mid-run steering and goal verification. `make agent-trans
 streams the same kind of randomized task through the Chat Completions, Responses
 and Messages interfaces exposed by local Ollama. Both use `LIVE_MODEL` and run
 in isolated temporary homes. They do not authenticate to hosted model services.
-Run `make agent-all LIVE_MODEL=gemma4:12b` to exercise all 12 cases serially.
+`make agent-media` tests a vision model with random digits drawn into a PNG
+and an image-only PDF. It also checks whether replacing either file prevents
+the changed pixels from being replayed under the saved fingerprint.
+Run `make agent-all LIVE_MODEL=gemma4:12b` to exercise all 14 cases serially.
 The driver pins the compiled app library for the duration of the run.
 
 The live checks depend on model behavior and run separately from `make check`.
@@ -259,6 +281,12 @@ and count. A combined restore is limited to 32 paths and 1 MiB of snapshots.
 Undo preserves the conversation. Use `/rewind` to remove the latest
 conversation turn instead. Rewinding, editing or retrying older messages
 discards prior undo checkpoints.
+
+`/retry` looks for a model reply to the latest user message and skips command
+notices. When a fork, rewind, edit or retry removes a plan update, Talos
+restores the last retained successful update if it has a saved snapshot.
+Snapshots hold up to 64 steps and 8 KiB of title text. If the needed
+snapshot is unavailable, the stale plan is cleared.
 
 Undo history is saved locally with the chat, including copies of earlier file
 contents. It covers up to 10 turns and 4 MiB of snapshots per chat, 32 paths

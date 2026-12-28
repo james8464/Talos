@@ -1,7 +1,12 @@
+.PHONY: coverage coverage-live browser-bridge-test desktop-live agent-media
 .PHONY: build release-local agent-all agent-workflows agent-transports agent-live agent-edit agent-guided agent-capable agent-stress agent-smoke test test-xcode run project clean check ax-audit semantic-eval semantic-heldout localization-check localization-coverage localization-eval localization-surfaces localization-test localization-format-eval
 
 QA_DIR := $(CURDIR)/apps/macos/.build/qa
 TEST_DERIVED_DATA := $(QA_DIR)/xctest
+COVERAGE_DIR := $(QA_DIR)/coverage
+COVERAGE_OPTIONS = -project "$(MACOS_PROJECT)" -configuration Debug -destination 'platform=macOS,arch=$(shell uname -m)' \
+  -derivedDataPath "$(COVERAGE_DIR)" CODE_SIGNING_ALLOWED=NO \
+  'OTHER_SWIFT_FLAGS=$$(inherited) -profile-generate -profile-coverage-mapping' 'OTHER_LDFLAGS=$$(inherited) -fprofile-instr-generate'
 MACOS_PROJECT := apps/macos/Talos.xcodeproj
 XCODEBUILD := xcodebuild $(if $(XCODE_JOBS),-jobs $(XCODE_JOBS))
 SWIFT_QA := swiftc -module-cache-path "$(QA_DIR)/module-cache"
@@ -38,7 +43,7 @@ agent-edit agent-guided: build
 	python3 -B apps/macos/Tools/LiveAgent/run.py $(@:agent-%=%)
 
 LIVE_MODEL ?= gemma4:12b
-agent-workflows agent-transports agent-all: build
+agent-workflows agent-transports agent-media agent-all: build
 	python3 -B apps/macos/Tools/LiveAgent/run.py $(@:agent-%=%) "$(LIVE_MODEL)"
 
 agent-capable: build
@@ -46,6 +51,17 @@ agent-capable: build
 
 agent-stress: build
 	TALOS_SMOKE_CYCLES=50 python3 -B apps/macos/Tools/AgentSmoke/run.py
+
+browser-bridge-test: build
+	node --test apps/macos/Tools/BrowserBridge/*.mjs
+
+desktop-live: build
+	python3 -B apps/macos/Tools/DesktopSmoke/run.py --live
+
+coverage coverage-live:
+	$(XCODEBUILD) $(COVERAGE_OPTIONS) -scheme Talos build
+	$(XCODEBUILD) $(COVERAGE_OPTIONS) -scheme TalosTests build-for-testing
+	python3 -B apps/macos/Tools/Coverage/run.py "$(COVERAGE_DIR)" $(if $(filter coverage-live,$@),--ui)
 
 test-xcode:
 	$(XCODEBUILD) -project "$(MACOS_PROJECT)" -scheme TalosTests -configuration Debug -destination 'platform=macOS' \
@@ -96,4 +112,4 @@ ax-audit:
 	  mkdir -p "$(QA_DIR)" && $(SWIFT_QA) apps/macos/Tools/AXAudit.swift -o "$(QA_DIR)/ax-audit" && \
 	  "$(QA_DIR)/ax-audit" "$$pid"
 
-check: localization-check localization-coverage localization-test localization-format-eval agent-smoke test semantic-heldout
+check: localization-check localization-coverage localization-test localization-format-eval agent-smoke browser-bridge-test test semantic-heldout

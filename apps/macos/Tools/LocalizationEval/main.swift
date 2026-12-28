@@ -73,7 +73,8 @@ func key(_ code: CGKeyCode, flags: CGEventFlags) {
     let deadline = Date().addingTimeInterval(2)
     repeat {
         RunLoop.main.run(until: Date().addingTimeInterval(0.05))
-    } while fixture?.isActive != true && Date() < deadline
+    } while Date() < deadline && (fixture?.isActive != true ||
+        NSWorkspace.shared.frontmostApplication?.processIdentifier != fixture?.processIdentifier)
     guard let fixture, fixture.isActive, !fixture.isTerminated,
           NSWorkspace.shared.frontmostApplication?.processIdentifier == fixture.processIdentifier,
           let down = CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: true),
@@ -201,6 +202,9 @@ func launchApp(surface: String? = nil) -> NSRunningApplication? {
     var arguments = ["-n", "-a", appURL.path,
                      "--env", "HOME=\(fixtureHome.path)", "--env", "CFFIXED_USER_HOME=\(fixtureHome.path)"]
     if surfacesOnly { arguments.insert("-g", at: 0) }
+    if let profile = ProcessInfo.processInfo.environment["LLVM_PROFILE_FILE"] {
+        arguments += ["--env", "LLVM_PROFILE_FILE=\(profile)"]
+    }
     if let surface { arguments += ["--env", "TALOS_TEST_SURFACE=\(surface)"] }
     arguments += ["--args", "-AppleLanguages", "(fr)", "-AppleLocale", "fr_FR",
                   "-workspacePath", workspace.path, "-localURL", "http://127.0.0.1:1",
