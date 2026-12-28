@@ -85,15 +85,26 @@ staged review, planning, a manual skill, a user question, steering and a goal.
 The Chat Completions, Responses and Messages checks use local compatibility
 endpoints. Hosted credentials and hosted model behavior remain unverified.
 
-- Gemma 4 12B passed 14 of 14, including correct digits in both visual
-  tasks and verified completion of the multi-round goal.
-- Qwen 3.5 4B passed 14 of 14 on the repeat. An earlier edit returned an
+Results on [the verified app revision](https://github.com/james8464/Talos/commit/1231a5037354183af32b8763109f5458a79155bb)
+are listed alongside the earlier full runs in this review.
+
+| Ollama model | Earlier full run | App revision 1231a503 |
+| --- | ---: | ---: |
+| Gemma 4 12B | 14/14 | 14/14 |
+| Qwen 3.5 4B | 14/14 | 14/14 |
+| Qwen 3.5 2B | 10/14 | 9/14 |
+
+- Gemma 4 12B returned the correct digits in both visual tasks and verified
+  completion of the multi-round goal in both runs.
+- Qwen 3.5 4B passed every case on the final revision. An earlier edit returned an
   invalid response. A separate staged review failed during fixture setup
   when Git status competed for the index lock. Status now avoids optional
   locks, and staging finishes before the app starts polling.
-- Qwen 3.5 2B passed 10 of 14. It missed the exact answer after the basic
-  file read, manual skill and question. The goal paused as unverified after
-  one successful tool action.
+- Qwen 3.5 2B missed the exact answer after the basic file read, manual skill
+  and question in both runs. The goal paused as unverified after one
+  successful tool action. In the second run the multi-file edit also failed
+  the check for a correct, approved edit with the required reads and preserved ID.
+  The combined check does not identify which condition failed.
 
 ## 27 December 2026 — follow-up review
 
