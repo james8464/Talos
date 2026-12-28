@@ -4,6 +4,71 @@ This report separates exercised behavior from capability claims. Talos has not
 been certified equivalent to Codex, tested for uninterrupted multi-day model
 execution, or shown to control arbitrary applications perfectly.
 
+## 28 December 2026 — desktop workflow follow-up
+
+[App revision c3545985](https://github.com/james8464/Talos/commit/c3545985ad43264b05d35b0068803502e6ed9aad)
+adds the [workflows compared here](../../CODEX_PARITY.md#desktop-feature-review-28-december-2026).
+The earlier December results below describe previous builds.
+
+- `make check` passed 275 XCTest cases, 32 agent checks, 19 browser and
+  phone checks, eight localization tests and 64 plural formats. The French
+  coverage scan found no missing or bypassed UI strings. All five comparison
+  worksheet tests passed. The staged patch passed Gitleaks.
+- The loopback tests exercised side-chat isolation during an active turn,
+  opt-in context, inert tool text, cancellation, changed endpoints, attention
+  indicators and goal controls. A real project PTY retained shell state,
+  blocked a write in read-only mode, streamed output, handled interruption
+  and closed when permissions changed.
+- Git checks used disposable repositories and the system Git executable.
+  They exercised partial staging, nested folders, filenames with special
+  characters, missing or stale diffs, line endings and selective hunk updates.
+- The first search run missed the approval handler. The index previously
+  stopped at about 2,710 lines. After changing window planning and rebuilding
+  the cache, all 20 authored queries and all 15 held-out queries returned
+  an accepted file first. Twelve held-out queries returned the primary file
+  first. The queries and thresholds stayed the same.
+- `make localization-eval` passed on the debug app with an isolated
+  preferences domain, home directory and repository. It verified the main
+  window, menu bar, 25 additional views and 18 Settings pages in French.
+  The test opened the model picker from the small-model warning and
+  dismissed the warning. It searched for a project file by keyboard,
+  previewed it, added only its path to an existing draft and stepped
+  forward and backward through a transcript search. Earlier runs under
+  load reached the UI before its window appeared. The harness now waits
+  for the accessibility tree before interacting with the fixture.
+- The stress run passed 200 concurrent and queued turns using the scripted
+  provider. `make release-local` produced both arm64 and x86_64 slices.
+  Strict local ad hoc signature verification passed. The Intel slice was
+  cross-compiled. Developer ID distribution and notarization were outside
+  this test.
+
+### Local model runs
+
+The live tests ran `Tools/LiveAgent/run.py all` (also available through
+`make agent-all LIVE_MODEL='<id>'`) against each installed Ollama model listed below. The suite now includes a temporary side conversation with an exact
+random answer and an unchanged main transcript. It has 15 cases in total.
+The three compatibility endpoints were served locally. These checks make no
+claim about hosted providers or their credentials.
+
+| Local model | Final full run | Small-model notice |
+| --- | ---: | --- |
+| `gemma4:12b` | 15/15 | Off |
+| `qwen3.5:4b-q4_K_M` | 15/15 | On |
+| `qwen3.5:2b-q4_K_M` | 10/15 | On |
+
+An earlier 4B run passed 14/15. The model requested clarification on a goal
+that provided the needed file. It passed one of two isolated retries. After
+the goal instructions were clarified to check available files and results
+first, the next full run passed. One successful run cannot establish
+reliability or attribute the change to that wording alone.
+
+The 2B run missed the exact answer in the file read, manual skill and
+clarification cases. The edit reached the step limit, and the goal paused
+without verification. It passed the project edit, staged review and side
+chat. Model size alone cannot predict whether a particular task will succeed.
+The app uses an 8B threshold as an advisory hint and never blocks a model
+on that basis.
+
 ## 28 December 2026 — application verification
 
 The local run used Apple silicon, macOS 27.3.1 and Xcode 27.3. These results

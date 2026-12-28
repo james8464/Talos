@@ -183,7 +183,9 @@ func terminateApp() {
     guard let app = fixture else { return }
     fixture = nil
     if !app.isTerminated { app.terminate() }
-    for _ in 0..<30 where !app.isTerminated { usleep(100_000) }
+    for _ in 0..<30 where !app.isTerminated {
+        RunLoop.main.run(until: Date().addingTimeInterval(0.1))
+    }
     if !app.isTerminated { app.forceTerminate() }
 }
 
@@ -225,7 +227,24 @@ func launchApp(surface: String? = nil) -> NSRunningApplication? {
                 && $0.bundleURL?.resolvingSymlinksInPath().standardizedFileURL == appURL
         }) {
             fixture = app
-            return app
+            // Launch Services can return a PID well before SwiftUI publishes
+            // the first accessibility tree, especially on a cold launch.
+            if !surfacesOnly { activate(app.processIdentifier) }
+            let element = AXUIElementCreateApplication(app.processIdentifier)
+            let deadline = Date().addingTimeInterval(45)
+            repeat {
+                RunLoop.main.run(until: Date().addingTimeInterval(0.1))
+                if app.isTerminated { return nil }
+                guard app.isFinishedLaunching else { continue }
+                let roots = children(element)
+                if roots.contains(where: { string($0, kAXRoleAttribute) == "AXWindow" && !children($0).isEmpty }),
+                   surfacesOnly || roots.contains(where: { string($0, kAXRoleAttribute) == "AXMenuBar" }) {
+                    return app
+                }
+            } while Date() < deadline
+            print("Timed out waiting for the isolated app window.")
+            terminateApp()
+            return nil
         }
         usleep(250_000)
     }
@@ -238,7 +257,6 @@ guard let running = launchApp() else {
 }
 if !surfacesOnly { activate(running.processIdentifier) }
 var appElement: AXUIElement! = AXUIElementCreateApplication(running.processIdentifier)
-usleep(1_000_000)
 let fixtureHistory = fixtureHome.appendingPathComponent("Library/Application Support/Talos/sessions.json")
 for _ in 0..<200 where !FileManager.default.fileExists(atPath: fixtureHistory.path) { usleep(100_000) }
 guard FileManager.default.fileExists(atPath: fixtureHistory.path) else {
