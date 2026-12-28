@@ -19,7 +19,7 @@ struct Violation {
     let message: String
 }
 
-let bundleID = "app.talos.macos"
+let bundleID = "app.talos.localization." + UUID().uuidString
 let pageTitleKeys = [
     "General", "Projects", "Models", "Providers", "Tools", "Profiles",
     "Hooks", "Memory", "Chronicle", "Policy",
@@ -133,10 +133,10 @@ let pageTitles = pageTitleKeys.map(french)
 
 let surfacesOnly = CommandLine.arguments.contains("--surfaces-only")
 let defaultApp = "apps/macos/.build/Build/Products/Debug/Talos.app"
-let appURL = URL(fileURLWithPath: CommandLine.arguments.dropFirst().first(where: { $0 != "--surfaces-only" }) ?? defaultApp)
+let sourceApp = URL(fileURLWithPath: CommandLine.arguments.dropFirst().first(where: { $0 != "--surfaces-only" }) ?? defaultApp)
     .resolvingSymlinksInPath().standardizedFileURL
-guard Bundle(url: appURL)?.bundleIdentifier == bundleID else {
-    print("APP_NOT_FOUND: \(appURL.path)")
+guard Bundle(url: sourceApp)?.bundleIdentifier == "app.talos.macos" else {
+    print("APP_NOT_FOUND: \(sourceApp.path)")
     print("Build Talos or pass the path to the Talos.app you want to test.")
     exit(2)
 }
@@ -149,8 +149,23 @@ let fixtureHome = FileManager.default.temporaryDirectory
     .resolvingSymlinksInPath()
 // Project names are user data. A catalog key here would look like untranslated UI.
 let workspace = fixtureHome.appendingPathComponent("TalosFixture", isDirectory: true)
+let appURL = fixtureHome.appendingPathComponent("Talos.app", isDirectory: true)
 do {
     try FileManager.default.createDirectory(at: workspace, withIntermediateDirectories: true)
+    // cfprefsd may return the signed-in user's settings even with an
+    // isolated HOME. Never load personal connectors or update that domain.
+    try FileManager.default.copyItem(at: sourceApp, to: appURL)
+    let plist = appURL.appendingPathComponent("Contents/Info.plist")
+    let info = try PropertyListSerialization.propertyList(from: Data(contentsOf: plist), format: nil) as? [String: Any]
+    guard var updated = info else { finish(2) }
+    updated["CFBundleIdentifier"] = bundleID
+    try PropertyListSerialization.data(fromPropertyList: updated, format: .binary, options: 0).write(to: plist)
+    let sign = Process()
+    sign.executableURL = URL(fileURLWithPath: "/usr/bin/codesign")
+    sign.arguments = ["--force", "--sign", "-", appURL.path]
+    try sign.run()
+    sign.waitUntilExit()
+    guard sign.terminationStatus == 0 else { finish(2) }
     let git = Process()
     git.executableURL = URL(fileURLWithPath: "/usr/bin/git")
     git.arguments = ["init", "--quiet", "--template=", workspace.path]
@@ -173,6 +188,7 @@ func terminateApp() {
 
 func finish(_ code: Int32) -> Never {
     terminateApp()
+    UserDefaults.standard.removePersistentDomain(forName: bundleID)
     try? FileManager.default.removeItem(at: fixtureHome)
     exit(code)
 }
@@ -669,7 +685,32 @@ for page in pageTitles {
         }
         for child in children(element) { findRow(child, depth + 1) }
     }
-    findRow(appElement, 0)
+    findRow(settings, 0)
+    // SwiftUI can defer creating off-screen rows. Scroll only this
+    // fixture's sidebar, then require the actual row and window title.
+    if foundRow == nil,
+       let sidebar = findElement(settings, matching: { node in
+           let role = string(node, kAXRoleAttribute)
+           return role == "AXOutline" || role == "AXTable"
+       }) {
+        var node = sidebar
+        for _ in 0..<8 {
+            if let scrollBar = attr(node, kAXVerticalScrollBarAttribute) {
+                let bar = unsafeBitCast(scrollBar, to: AXUIElement.self)
+                for position in [1.0, 0.5, 0.0] {
+                    guard AXUIElementSetAttributeValue(bar, kAXValueAttribute as CFString,
+                                                       position as CFNumber) == .success else { break }
+                    usleep(350_000)
+                    visited.removeAll()
+                    findRow(settings, 0)
+                    if foundRow != nil { break }
+                }
+                break
+            }
+            guard let parent = attr(node, kAXParentAttribute) else { break }
+            node = unsafeBitCast(parent, to: AXUIElement.self)
+        }
+    }
     guard let row = foundRow else {
         violations.append(Violation(page: page, message: "Settings row not found"))
         continue

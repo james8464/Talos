@@ -320,6 +320,7 @@ private struct GeneralSettingsView: View {
 
             Section("Chats") {
                 Toggle("Use local AI for chat titles", isOn: $settings.automaticChatTitles)
+                    .accessibilityLabel("Use local AI for chat titles")
                 Text("Titles are created on this Mac. If local AI is unavailable, a short title is taken from your message. Renaming a chat always keeps your chosen title.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
@@ -704,6 +705,7 @@ private struct ToolsSettingsView: View {
                         Text(rounds.formatted()).tag(rounds)
                     }
                 }
+                .accessibilityLabel("Goal round limit")
                 Text("Applies to new goals and manual continuations. Longer runs can increase provider costs.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
@@ -1186,14 +1188,17 @@ private struct MCPSettingsView: View {
                         .foregroundStyle(.secondary)
                 }
                 ForEach(settings.mcpServers) { server in
+                    let displayName = server.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                        ? "MCP" : server.name
                     HStack(spacing: 8) {
-                        Toggle(server.name, isOn: Binding(
+                        Toggle(displayName, isOn: Binding(
                             get: { server.enabled },
                             set: { value in
                                 settings.setMCPEnabled(server, value)
                                 Task { await model.reloadMCP() }
                             }
                         ))
+                        .accessibilityLabel(Text(verbatim: displayName))
                         Text(server.url ?? ([server.command] + server.args).joined(separator: " "))
                             .font(.caption)
                             .foregroundStyle(.secondary)
@@ -1294,7 +1299,9 @@ private struct MCPSettingsView: View {
                 Picker("Connection", selection: $useHTTP) {
                     Text("Local command").tag(false)
                     Text("Remote URL").tag(true)
-                }.pickerStyle(.segmented)
+                }
+                .pickerStyle(.segmented)
+                .accessibilityLabel("Connection")
                 if useHTTP {
                     TextField("HTTP URL", text: $url)
                         .textFieldStyle(.roundedBorder).accessibilityLabel("MCP HTTP URL")
