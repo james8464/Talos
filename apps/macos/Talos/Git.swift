@@ -299,7 +299,9 @@ enum GitService {
     }
 
     static func status(in root: URL) async -> GitStatus {
-        let result = await run(["status", "--porcelain=v1", "-b", "-z"], in: root)
+        // Background status polling must never take the index lock from a
+        // simultaneous git add, checkout or commit.
+        let result = await run(["--no-optional-locks", "status", "--porcelain=v1", "-b", "-z"], in: root)
         guard result.code == 0 else { return GitStatus() }
         var status = GitStatus(isRepository: true)
         // NUL-delimited paths preserve spaces, newlines and non-ASCII names.

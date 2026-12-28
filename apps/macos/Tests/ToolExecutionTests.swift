@@ -650,6 +650,53 @@ final class ToolExecutionTests: XCTestCase {
         XCTAssertNil(newCheckpoint.before)
     }
 
+    func testNestedWorkspacePatchMatchesPreviewAndUndo() async throws {
+        let fixture = try TestWorkspace()
+        defer { fixture.remove() }
+        _ = try fixture.git(["init", "-b", "main"])
+        let folder = fixture.root.appendingPathComponent("src")
+        let paths = ["sample.txt", "src/sample.txt", "src/src/sample.txt"]
+        for path in paths { try fixture.write(path, "base\n") }
+        func contents() throws -> [String] {
+            try paths.map { try String(contentsOf: fixture.root.appendingPathComponent($0), encoding: .utf8) }
+        }
+        var context = ToolContext(workspace: folder.path, sandbox: .workspaceWrite, network: false,
+            enabledShell: false, enabledFileEdits: true, enabledComputerUse: false, enabledWeb: false,
+            enabledBrowser: false, enabledPlan: true, skills: [], mcpTools: [])
+        context.trackFileWrites = true
+        let runner = ToolRunner(context: context)
+        let patch = "--- a/src/sample.txt\n+++ b/src/sample.txt\n@@ -1 +1 @@\n-base\n+changed\n"
+        let call = ToolCall(name: "apply_patch", arguments: ["patch": .string(patch)])
+        let result = await runner.run(call)
+        XCTAssertEqual(result.status, .succeeded, result.output)
+        XCTAssertEqual(try contents(), ["base\n", "base\n", "changed\n"])
+        var history = EditHistory()
+        history.record(result, turnID: UUID())
+        XCTAssertEqual(history.latestPaths, ["src/sample.txt"])
+        try history.undo(in: folder)
+        XCTAssertEqual(try contents(), Array(repeating: "base\n", count: 3))
+        let reapplied = await runner.run(call)
+        let reversed = await runner.undoPatch(try XCTUnwrap(reapplied.patchCheckpoint))
+        XCTAssertEqual(reversed.status, .succeeded, reversed.output)
+        XCTAssertEqual(try contents(), Array(repeating: "base\n", count: 3))
+    }
+
+    func testBackgroundGitStatusDoesNotRefreshIndexOnDisk() async throws {
+        let fixture = try TestWorkspace()
+        defer { fixture.remove() }
+        _ = try fixture.git(["init", "-b", "main"])
+        try fixture.write("file", "staged\n")
+        _ = try fixture.git(["add", "--", "file"])
+        let index = fixture.root.appendingPathComponent(".git/index")
+        let before = try Data(contentsOf: index)
+        try FileManager.default.setAttributes([.modificationDate: Date(timeIntervalSince1970: 1)],
+                                             ofItemAtPath: fixture.root.appendingPathComponent("file").path)
+        let status = await GitService.status(in: fixture.root)
+        XCTAssertEqual(status.files.map(\.path), ["file"])
+        XCTAssertTrue(status.files.first?.staged == true)
+        XCTAssertEqual(try Data(contentsOf: index), before)
+    }
+
     func testPatchUndoPersistsAndRejectsConflictingEdits() async throws {
         let fixture = try TestWorkspace()
         defer { fixture.remove() }

@@ -363,6 +363,9 @@ struct DesktopApprovalFocus: Sendable {
 
 struct ToolRunner: Sendable {
     let context: ToolContext
+    // A cooperating editor can use a private named pasteboard. This is never
+    // supplied by a model or exposed as a tool argument.
+    var inputPasteboardName: NSPasteboard.Name? = nil
 
     static func requiresApproval(_ call: ToolCall) -> Bool {
         switch call.name {
@@ -916,11 +919,21 @@ struct ToolRunner: Sendable {
         var arguments = ["apply", "--whitespace=nowarn"]
         if reverse { arguments.append("--reverse") }
         arguments.append(patchURL.path)
-        let git = await runProcess(
-            "/usr/bin/git",
-            arguments,
-            directory: workspaceURL,
-            timeout: 30
+        // Git can discover a parent repository and strip the workspace
+        // prefix from diff paths. Apply and undo must address exactly the
+        // files shown in the preview and captured by EditHistory.
+        guard let physical = WorkspacePath.physicalPath(workspaceURL) else {
+            return .fail("The patch workspace is no longer available.")
+        }
+        let parent = (physical as NSString).deletingLastPathComponent
+        guard !parent.contains(":") else {
+            return .fail("Git cannot isolate a patch inside a parent path containing a colon.")
+        }
+        let command = shellCommand("/usr/bin/git", arguments)
+        let git = await Self.runProcessDirect(
+            command.0, command.1, directory: workspaceURL, timeout: 30,
+            environment: ["GIT_CEILING_DIRECTORIES": parent],
+            removingEnvironment: ["GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE"]
         )
         if git.code == 0 {
             return .ok(git.text.isEmpty ? (reverse ? "Patch reversed." : "Patch applied.") : git.text)
@@ -1313,29 +1326,46 @@ struct ToolRunner: Sendable {
             guard let text = call.string("text"), !text.isEmpty else {
                 return .fail("computer type requires text.")
             }
-            let pasteboard = NSPasteboard.general
+            guard let focus = approvalFocus ?? DesktopApprovalFocus.capture(for: call) else {
+                return .fail("The expected app is no longer frontmost. No text was sent.")
+            }
+            let pasteboard = inputPasteboardName.map { NSPasteboard(name: $0) } ?? .general
+            let snapshot = pasteboard.changeCount
             // Preserve all clipboard representations, including images/files.
-            let previous = pasteboard.pasteboardItems?.map { item in
-                item.types.compactMap { type in item.data(forType: type).map { (type, $0) } }
-            } ?? []
-            pasteboard.clearContents()
-            pasteboard.setString(text, forType: .string)
-            let ownChange = pasteboard.changeCount
+            var previous: [NSPasteboardItem] = []
+            for item in pasteboard.pasteboardItems ?? [] {
+                let copy = NSPasteboardItem()
+                for type in item.types {
+                    guard let data = item.data(forType: type), copy.setData(data, forType: type) else {
+                        return .fail("Could not preserve the clipboard. No text was sent.")
+                    }
+                }
+                previous.append(copy)
+            }
+            guard !Task.isCancelled, pasteboard.changeCount == snapshot else {
+                return .fail("Typing cancelled or the clipboard changed. No text was sent.")
+            }
+            let ownChange = pasteboard.clearContents()
             defer {
                 // Do not overwrite a clipboard change made by the user meanwhile.
                 if pasteboard.changeCount == ownChange {
                     pasteboard.clearContents()
-                    let items = previous.map { representations -> NSPasteboardItem in
-                        let item = NSPasteboardItem()
-                        for (type, data) in representations { item.setData(data, forType: type) }
-                        return item
-                    }
-                    pasteboard.writeObjects(items)
+                    if !previous.isEmpty { pasteboard.writeObjects(previous) }
                 }
             }
-            postKey(9, flags: .maskCommand, to: approvalFocus?.processID)
-            do { try await Task.sleep(nanoseconds: 150_000_000) }
-            catch { return .fail("Typing cancelled after paste was dispatched.") }
+            guard pasteboard.setString(text, forType: .string), pasteboard.changeCount == ownChange,
+                  postKey(9, flags: .maskCommand, to: focus) else {
+                return .fail("Could not prepare the clipboard or confirm the approved app. No paste was sent.")
+            }
+            // The target processes the posted shortcut asynchronously. Once
+            // dispatched, cancellation must not expose the previous clipboard
+            // to a paste still queued in the editor.
+            await withCheckedContinuation { continuation in
+                DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(150)) {
+                    continuation.resume()
+                }
+            }
+            if Task.isCancelled { return .fail("Typing cancelled after paste was dispatched.") }
             return .ok("Typed \(text.count) characters.")
 
         case "key":
@@ -1348,7 +1378,10 @@ struct ToolRunner: Sendable {
             guard let parsed = parseKey(key) else {
                 return .fail("Unknown key combination '\(key)'.")
             }
-            postKey(parsed.code, flags: parsed.flags, to: approvalFocus?.processID)
+            guard let focus = approvalFocus ?? DesktopApprovalFocus.capture(for: call),
+                  postKey(parsed.code, flags: parsed.flags, to: focus) else {
+                return .fail("Could not confirm the approved app or send the shortcut.")
+            }
             return .ok("Pressed \(key).")
 
         case "scroll":
@@ -1693,7 +1726,8 @@ struct ToolRunner: Sendable {
         _ arguments: [String],
         directory: URL,
         timeout: TimeInterval,
-        environment: [String: String] = [:]
+        environment: [String: String] = [:],
+        removingEnvironment: [String] = []
     ) async -> ProcessOutput {
         let cancelled = TimeoutFlag()
         return await withTaskCancellationHandler {
@@ -1703,6 +1737,7 @@ struct ToolRunner: Sendable {
                 process.arguments = arguments
                 process.currentDirectoryURL = directory
                 var executionEnvironment = ProcessInfo.processInfo.environment
+                for key in removingEnvironment { executionEnvironment.removeValue(forKey: key) }
                 executionEnvironment.merge(environment) { _, new in new }
                 executionEnvironment["PWD"] = directory.path
                 process.environment = executionEnvironment
@@ -1816,19 +1851,19 @@ struct ToolRunner: Sendable {
             : text
     }
 
-    private func postKey(_ code: CGKeyCode, flags: CGEventFlags, to processID: pid_t? = nil) {
+    @MainActor
+    private func postKey(_ code: CGKeyCode, flags: CGEventFlags, to focus: DesktopApprovalFocus) -> Bool {
         let source = CGEventSource(stateID: .hidSystemState)
-        let down = CGEvent(keyboardEventSource: source, virtualKey: code, keyDown: true)
-        down?.flags = flags
-        let up = CGEvent(keyboardEventSource: source, virtualKey: code, keyDown: false)
-        up?.flags = flags
-        if let processID {
-            down?.postToPid(processID)
-            up?.postToPid(processID)
-        } else {
-            down?.post(tap: .cghidEventTap)
-            up?.post(tap: .cghidEventTap)
-        }
+        guard let down = CGEvent(keyboardEventSource: source, virtualKey: code, keyDown: true),
+              let up = CGEvent(keyboardEventSource: source, virtualKey: code, keyDown: false),
+              !Task.isCancelled, let front = NSWorkspace.shared.frontmostApplication,
+              focus.decision(foreground: front.processIdentifier, talos: ProcessInfo.processInfo.processIdentifier,
+                             targetLaunchDate: front.launchDate) == .proceed else { return false }
+        down.flags = flags
+        up.flags = flags
+        down.postToPid(focus.processID)
+        up.postToPid(focus.processID)
+        return true
     }
 
     private func parseKey(_ raw: String) -> (code: CGKeyCode, flags: CGEventFlags)? {
