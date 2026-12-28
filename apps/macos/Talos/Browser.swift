@@ -161,26 +161,13 @@ final class BrowserController {
               (attribute(element, kAXFocusedAttribute) as? Bool) == true else {
             return .fail("The selected field could not be focused. Activate the browser and read the page again.")
         }
-        let pasteboard = NSPasteboard.general
-        let previous = pasteboard.pasteboardItems?.map { item in
-            item.types.compactMap { type in item.data(forType: type).map { (type, $0) } }
-        } ?? []
-        pasteboard.clearContents()
-        pasteboard.setString(text, forType: .string)
-        let ownChange = pasteboard.changeCount
-        defer {
-            if pasteboard.changeCount == ownChange {
-                pasteboard.clearContents()
-                let items = previous.map { representations -> NSPasteboardItem in
-                    let item = NSPasteboardItem()
-                    for (type, data) in representations { item.setData(data, forType: type) }
-                    return item
-                }
-                pasteboard.writeObjects(items)
-            }
+        let sent = await DesktopPaste.send(text, on: .general) {
+            guard NSWorkspace.shared.frontmostApplication?.processIdentifier == browserPID,
+                  checkedElement(index: index, snapshot: snapshot) != nil,
+                  (attribute(element, kAXFocusedAttribute) as? Bool) == true else { return false }
+            return postKey(0, flags: .maskCommand, to: browserPID) && postKey(9, flags: .maskCommand, to: browserPID)
         }
-        postKey(0, flags: .maskCommand, to: browserPID)
-        postKey(9, flags: .maskCommand, to: browserPID)
+        guard sent.status == .succeeded else { return sent }
         for _ in 0..<10 {
             do { try await Task.sleep(for: .milliseconds(50)) }
             catch { return .fail("Typing cancelled after paste was dispatched. Check the browser state.") }
@@ -368,14 +355,16 @@ final class BrowserController {
         return CGRect(origin: point, size: size)
     }
 
-    private func postKey(_ code: CGKeyCode, flags: CGEventFlags, to pid: pid_t) {
+    private func postKey(_ code: CGKeyCode, flags: CGEventFlags, to pid: pid_t) -> Bool {
         let source = CGEventSource(stateID: .hidSystemState)
-        let down = CGEvent(keyboardEventSource: source, virtualKey: code, keyDown: true)
-        down?.flags = flags
-        down?.postToPid(pid)
-        let up = CGEvent(keyboardEventSource: source, virtualKey: code, keyDown: false)
-        up?.flags = flags
-        up?.postToPid(pid)
+        guard let down = CGEvent(keyboardEventSource: source, virtualKey: code, keyDown: true),
+              let up = CGEvent(keyboardEventSource: source, virtualKey: code, keyDown: false),
+              !Task.isCancelled, NSWorkspace.shared.frontmostApplication?.processIdentifier == pid else { return false }
+        down.flags = flags
+        up.flags = flags
+        down.postToPid(pid)
+        up.postToPid(pid)
+        return true
     }
 
     private func recognizeText(at url: URL) async -> String {

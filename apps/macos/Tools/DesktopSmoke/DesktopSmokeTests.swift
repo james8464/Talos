@@ -15,7 +15,7 @@ private final class Editor: NSTextView {
     override func paste(_: Any?) {
         // Simulate an editor handling the queued shortcut after the caller
         // cancels. Restoring the previous pasteboard immediately is unsafe.
-        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(45)) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(360)) {
             self.readFixturePasteboard()
         }
     }
@@ -116,9 +116,18 @@ private struct DesktopSmoke {
         defer { board.releaseGlobally() }
         let binary = NSPasteboard.PasteboardType("app.talos.test-bytes")
         let data = Data([0, 1, 255])
+        let otherData = Data([3, 2, 1])
+        let first = NSPasteboardItem()
+        let second = NSPasteboardItem()
         board.clearContents()
-        guard board.setString("preserve me", forType: .string), board.setData(data, forType: binary) else {
+        guard first.setString("preserve me", forType: .string), first.setData(data, forType: binary),
+              second.setData(otherData, forType: binary), board.writeObjects([first, second]) else {
             throw Failure("Could not prepare named pasteboard")
+        }
+        func originalRestored() -> Bool {
+            guard let items = board.pasteboardItems, items.count == 2 else { return false }
+            return items[0].string(forType: .string) == "preserve me"
+                && items[0].data(forType: binary) == data && items[1].data(forType: binary) == otherData
         }
         let workspace = NSWorkspace.shared
         let previous = workspace.frontmostApplication
@@ -205,7 +214,7 @@ private struct DesktopSmoke {
         let typed = await tool.run(type, desktopApprovalFocus: focus)
         guard typed.status == .succeeded else { throw Failure("Typing rejected. " + typed.output) }
         try await wait("AX did not confirm the pasted text") { attribute(field, kAXValueAttribute) as? String == marker }
-        guard foreground(), board.string(forType: .string) == "preserve me", board.data(forType: binary) == data else {
+        guard foreground(), originalRestored() else {
             throw Failure("Focus or private pasteboard restoration failed")
         }
         let pressed = await tool.run(key, desktopApprovalFocus: focus)
@@ -226,22 +235,76 @@ private struct DesktopSmoke {
         print("PASS PID-directed typing and shortcut, AX readback, clipboard restoration and evidence rules")
         try checkCoordinates(field: field, file: home.appendingPathComponent("editor.png"))
 
-        guard foreground() else { throw Failure("Focus lost before cancellation check") }
-        let pending = Task { await tool.run(type, desktopApprovalFocus: focus) }
+        func dispatchPaste(before expected: String) async throws -> Task<ToolResult, Never> {
+            guard foreground(), attribute(field, kAXValueAttribute) as? String == expected else {
+                throw Failure("Unexpected editor focus or input before delayed paste")
+            }
+            let baseline = board.changeCount
+            let pending = Task { await tool.run(type, desktopApprovalFocus: focus) }
+            do {
+                // The runner mutates the board and posts the shortcut in one
+                // MainActor turn. Reading promised data here would consume it.
+                try await wait("Delayed paste was never dispatched") { board.changeCount != baseline }
+                guard foreground(), attribute(field, kAXValueAttribute) as? String == expected else {
+                    throw Failure("Lost focus or missed the delayed paste window")
+                }
+                return pending
+            } catch {
+                pending.cancel()
+                throw error
+            }
+        }
+
+        let pending = try await dispatchPaste(before: marker + " ")
         defer { pending.cancel() }
-        // The runner mutates the board and posts the shortcut in a single
-        // MainActor turn. Cancel before the editor reads it 45 ms later.
-        try await wait("A second paste was never dispatched") { board.string(forType: .string) == marker }
         pending.cancel()
         let stopped = await pending.value
-        guard stopped.status == .failed, stopped.output.contains("after paste was dispatched"),
-              board.string(forType: .string) == "preserve me", board.data(forType: binary) == data else {
+        guard stopped.status == .failed, stopped.output.contains("after paste was dispatched") else {
+            throw Failure("Cancellation did not report the already dispatched paste")
+        }
+        let afterCancellation = marker + " " + marker
+        try await wait("A cancelled paste exposed the old clipboard") {
+            attribute(field, kAXValueAttribute) as? String == afterCancellation
+        }
+        guard foreground(), originalRestored() else {
             throw Failure("A cancelled paste failed to restore the private pasteboard")
         }
-        try await wait("A cancelled paste exposed the old clipboard") {
-            attribute(field, kAXValueAttribute) as? String == marker + " " + marker
-        }
         print("PASS cancellation after dispatch preserves delayed input and restores the clipboard")
+
+        let active = try await dispatchPaste(before: afterCancellation)
+        defer { active.cancel() }
+        let overlap = await tool.run(type, desktopApprovalFocus: focus)
+        guard overlap.status == .failed else { throw Failure("Overlapping paste was accepted") }
+        let completed = await active.value
+        let afterOverlap = afterCancellation + marker
+        try await wait("Overlapping requests changed the pending input") {
+            attribute(field, kAXValueAttribute) as? String == afterOverlap
+        }
+        guard completed.status == .succeeded, foreground(), originalRestored() else {
+            throw Failure("Overlap affected the first paste or its clipboard restoration")
+        }
+        print("PASS concurrent paste rejected and multiple items and representations restored")
+
+        // Simulate a new copy only on the per-run board. The already posted
+        // shortcut reaches the editor after this synthetic change of ownership.
+        let changed = try await dispatchPaste(before: afterOverlap)
+        defer { changed.cancel() }
+        let replacement = "fresh fixture copy"
+        board.clearContents()
+        guard board.setString(replacement, forType: .string), board.setData(otherData, forType: binary) else {
+            throw Failure("Could not replace fixture pasteboard contents")
+        }
+        let replacementChange = board.changeCount
+        let interrupted = await changed.value
+        guard interrupted.status == .failed else { throw Failure("Replaced paste incorrectly reported success") }
+        try await wait("The delayed editor did not see the replacement copy") {
+            attribute(field, kAXValueAttribute) as? String == afterOverlap + replacement
+        }
+        guard foreground(), board.changeCount == replacementChange, board.string(forType: .string) == replacement,
+              board.data(forType: binary) == otherData else {
+            throw Failure("A newer clipboard was overwritten")
+        }
+        print("PASS delayed paste leaves a newer private clipboard untouched")
     }
 
     static func checkCoordinates(field: AXUIElement, file: URL) throws {

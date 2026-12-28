@@ -361,6 +361,85 @@ struct DesktopApprovalFocus: Sendable {
     }
 }
 
+/// Supply text on demand. A posted shortcut can sit in another application's
+/// event queue long after the tool is cancelled or the main thread is busy.
+private final class PasteText: NSObject, NSPasteboardItemDataProvider {
+    private let text: String
+    private let lock = NSLock()
+    private var supplied = false
+
+    init(_ text: String) {
+        self.text = text
+    }
+
+    var wasRead: Bool { lock.withLock { supplied } }
+
+    func pasteboard(_: NSPasteboard?, item: NSPasteboardItem, provideDataForType type: NSPasteboard.PasteboardType) {
+        if type == .string, item.setString(text, forType: type) {
+            lock.withLock { supplied = true }
+        }
+    }
+}
+
+@MainActor
+enum DesktopPaste {
+    private static var busy = false
+
+    /// The desktop and browser tools share the same clipboard. An overlapping
+    /// write could supply the wrong text to either destination.
+    static func send(_ text: String, on board: NSPasteboard, dispatch: () -> Bool) async -> ToolResult {
+        guard !busy else { return .fail("Another paste is in progress. Check the target before trying again.") }
+        busy = true
+        defer { busy = false }
+        let snapshot = board.changeCount
+        var previous: [NSPasteboardItem] = []
+        for item in board.pasteboardItems ?? [] {
+            let copy = NSPasteboardItem()
+            for type in item.types {
+                guard let data = item.data(forType: type), copy.setData(data, forType: type) else {
+                    return .fail("Could not preserve the clipboard. No text was sent.")
+                }
+            }
+            previous.append(copy)
+        }
+        let provider = PasteText(text)
+        let item = NSPasteboardItem()
+        guard item.setDataProvider(provider, forTypes: [.string]), !Task.isCancelled, board.changeCount == snapshot else {
+            return .fail("Typing cancelled or the clipboard changed. No text was sent.")
+        }
+        let ownChange = board.clearContents()
+        defer {
+            // A user copy during a paste always takes precedence.
+            if board.changeCount == ownChange {
+                board.clearContents()
+                if !previous.isEmpty { board.writeObjects(previous) }
+            }
+        }
+        guard board.writeObjects([item]), board.changeCount == ownChange, !Task.isCancelled, dispatch() else {
+            return .fail("Could not prepare the clipboard or confirm the approved app. No paste was sent.")
+        }
+
+        // Do not let task cancellation cut the wait short. After a read, give
+        // AppKit time to hand back the promised representation before restoring.
+        let deadline = ContinuousClock.now + .seconds(3)
+        while !provider.wasRead, board.changeCount == ownChange, ContinuousClock.now < deadline {
+            await pause(milliseconds: 25)
+        }
+        if provider.wasRead { await pause(milliseconds: 100) }
+        if Task.isCancelled { return .fail("Typing cancelled after paste was dispatched.") }
+        guard board.changeCount == ownChange, provider.wasRead else {
+            return .fail("Paste was dispatched but could not be confirmed. Check the target before trying again.")
+        }
+        return .ok("Supplied \(text.count) characters for paste. Check the target to verify the result.")
+    }
+
+    private static func pause(milliseconds: Int) async {
+        await withCheckedContinuation { continuation in
+            DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(milliseconds)) { continuation.resume() }
+        }
+    }
+}
+
 struct ToolRunner: Sendable {
     let context: ToolContext
     // A cooperating editor can use a private named pasteboard. This is never
@@ -1330,43 +1409,9 @@ struct ToolRunner: Sendable {
                 return .fail("The expected app is no longer frontmost. No text was sent.")
             }
             let pasteboard = inputPasteboardName.map { NSPasteboard(name: $0) } ?? .general
-            let snapshot = pasteboard.changeCount
-            // Preserve all clipboard representations, including images/files.
-            var previous: [NSPasteboardItem] = []
-            for item in pasteboard.pasteboardItems ?? [] {
-                let copy = NSPasteboardItem()
-                for type in item.types {
-                    guard let data = item.data(forType: type), copy.setData(data, forType: type) else {
-                        return .fail("Could not preserve the clipboard. No text was sent.")
-                    }
-                }
-                previous.append(copy)
+            return await DesktopPaste.send(text, on: pasteboard) {
+                postKey(9, flags: .maskCommand, to: focus)
             }
-            guard !Task.isCancelled, pasteboard.changeCount == snapshot else {
-                return .fail("Typing cancelled or the clipboard changed. No text was sent.")
-            }
-            let ownChange = pasteboard.clearContents()
-            defer {
-                // Do not overwrite a clipboard change made by the user meanwhile.
-                if pasteboard.changeCount == ownChange {
-                    pasteboard.clearContents()
-                    if !previous.isEmpty { pasteboard.writeObjects(previous) }
-                }
-            }
-            guard pasteboard.setString(text, forType: .string), pasteboard.changeCount == ownChange,
-                  postKey(9, flags: .maskCommand, to: focus) else {
-                return .fail("Could not prepare the clipboard or confirm the approved app. No paste was sent.")
-            }
-            // The target processes the posted shortcut asynchronously. Once
-            // dispatched, cancellation must not expose the previous clipboard
-            // to a paste still queued in the editor.
-            await withCheckedContinuation { continuation in
-                DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(150)) {
-                    continuation.resume()
-                }
-            }
-            if Task.isCancelled { return .fail("Typing cancelled after paste was dispatched.") }
-            return .ok("Typed \(text.count) characters.")
 
         case "key":
             guard ToolPermission.accessibility else {
