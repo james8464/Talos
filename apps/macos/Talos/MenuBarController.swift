@@ -104,7 +104,7 @@ final class MenuBarController: NSObject, ObservableObject {
     }
 }
 
-private struct MenuBarPanel: View {
+struct MenuBarPanel: View {
     @EnvironmentObject private var model: AppModel
     @EnvironmentObject private var settings: SettingsStore
     @Environment(\.openSettings) private var openSettings

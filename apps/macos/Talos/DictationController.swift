@@ -18,6 +18,21 @@ final class DictationController: ObservableObject {
     private var task: SFSpeechRecognitionTask?
     private var recordingID: UUID?
 
+    private let authorizeSpeech: @MainActor () async -> SFSpeechRecognizerAuthorizationStatus
+    private let authorizeMicrophone: @MainActor () async -> AVAuthorizationStatus
+
+    init(
+        authorizeSpeech: @escaping @MainActor () async -> SFSpeechRecognizerAuthorizationStatus = {
+            await DictationController.requestSpeechAuthorizationIfNeeded()
+        },
+        authorizeMicrophone: @escaping @MainActor () async -> AVAuthorizationStatus = {
+            await DictationController.requestMicrophoneAuthorizationIfNeeded()
+        }
+    ) {
+        self.authorizeSpeech = authorizeSpeech
+        self.authorizeMicrophone = authorizeMicrophone
+    }
+
     func start() {
         guard recordingID == nil else { return }
         let id = UUID()
@@ -125,7 +140,7 @@ final class DictationController: ObservableObject {
     }
 
     private func ensurePermissions(id: UUID) async -> Bool {
-        let speech = await Self.requestSpeechAuthorizationIfNeeded()
+        let speech = await authorizeSpeech()
         guard recordingID == id else { return false }
         speechStatus = speech
         guard speech == .authorized else {
@@ -133,11 +148,7 @@ final class DictationController: ObservableObject {
             return false
         }
 
-        var microphone = AVCaptureDevice.authorizationStatus(for: .audio)
-        if microphone == .notDetermined {
-            let granted = await AVCaptureDevice.requestAccess(for: .audio)
-            microphone = granted ? .authorized : .denied
-        }
+        let microphone = await authorizeMicrophone()
         guard recordingID == id else { return false }
         microphoneStatus = microphone
         guard microphone == .authorized else {
@@ -149,12 +160,16 @@ final class DictationController: ObservableObject {
 
     static func requestPermissions() async -> (speech: SFSpeechRecognizerAuthorizationStatus, microphone: AVAuthorizationStatus) {
         let speech = await requestSpeechAuthorizationIfNeeded()
-        var microphone = AVCaptureDevice.authorizationStatus(for: .audio)
-        if microphone == .notDetermined {
-            let granted = await AVCaptureDevice.requestAccess(for: .audio)
-            microphone = granted ? .authorized : .denied
+        guard speech == .authorized else {
+            return (speech, AVCaptureDevice.authorizationStatus(for: .audio))
         }
-        return (speech, microphone)
+        return (speech, await requestMicrophoneAuthorizationIfNeeded())
+    }
+
+    private static func requestMicrophoneAuthorizationIfNeeded() async -> AVAuthorizationStatus {
+        let current = AVCaptureDevice.authorizationStatus(for: .audio)
+        guard current == .notDetermined else { return current }
+        return await AVCaptureDevice.requestAccess(for: .audio) ? .authorized : .denied
     }
 
     static func currentPermissions() -> (speech: SFSpeechRecognizerAuthorizationStatus, microphone: AVAuthorizationStatus) {
@@ -200,7 +215,9 @@ final class DictationController: ObservableObject {
 
     /// Transcribes an audio file with the same on-device settings used for live dictation.
     static func transcribeFile(_ url: URL) async throws -> String {
+        try Task.checkCancellation()
         let speech = await requestSpeechAuthorizationIfNeeded()
+        try Task.checkCancellation()
         guard speech == .authorized else {
             throw NSError(
                 domain: "TalosDictation",

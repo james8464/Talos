@@ -39,8 +39,10 @@ def main(directory, ui):
     headless = directory / "lines.tsv"
     live = directory / "lines-live.tsv"
     headless.unlink(missing_ok=True)
+    partial = directory / "lines-partial.tsv"
     if ui:
         live.unlink(missing_ok=True)
+        partial.unlink(missing_ok=True)
     tests = products / "TalosTests.xctest"
     library = products / "Talos.app/Contents/MacOS/Talos.debug.dylib"
     host = products / "TalosNativeHost"
@@ -56,9 +58,14 @@ def main(directory, ui):
         driver = directory / "localization-eval"
         subprocess.run(["swiftc", root / "Tools/LocalizationEval/main.swift", "-o", driver], check=True)
         record(lines, directory, "workflows", library, [sys.executable, "-B", root / "Tools/WorkflowSmoke/run.py"], env)
+        # Preserve the last completed suite if another app takes focus.
+        # Only a successful full traversal can produce lines-live.tsv.
+        write_report(root, partial, lines)
         record(lines, directory, "desktop", library, [sys.executable, "-B", root / "Tools/DesktopSmoke/run.py", "--live"], env)
+        write_report(root, partial, lines)
         record(lines, directory, "localization", library, [driver, products / "Talos.app"], env)
         write_report(root, live, lines)
+        partial.unlink(missing_ok=True)
 
 
 def write_report(root, report, lines):
@@ -73,7 +80,7 @@ def write_report(root, report, lines):
     touched = sum(any(file.values()) for file in lines.values())
     print(f"Production Swift: {covered}/{total} mapped lines ({covered / total:.2%})")
     print(f"{touched} files exercised, {mapped - touched} with zero hits, {len(lines) - mapped} unmapped")
-    print(f"Per-file results and missed lines: {report}")
+    print(f"Per-file results and missed lines: {report}", flush=True)
 
 
 if __name__ == "__main__":

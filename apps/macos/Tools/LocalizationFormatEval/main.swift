@@ -24,6 +24,15 @@ for language in ["en", "fr"] {
         fatalError("Missing compiled localization: " + language)
     }
     let locale = Locale(identifier: language)
+    for (resources, templates) in [(0, 1), (1, 1), (1, 2), (21, 0)] {
+        let actual = String(localized: "Resources (\(resources)) · Templates (\(templates))",
+                            bundle: bundle, locale: locale)
+        let expected = language == "fr"
+            ? "Ressources (\(resources)) · Modèles (\(templates))"
+            : "Resources (\(resources)) · Templates (\(templates))"
+        guard actual == expected else { fatalError("\(language): expected \(expected), got \(actual)") }
+        checks += 1
+    }
     for label in labels {
         for count in [0, 1, 2, 21] {
             let forms = language == "fr" ? label.french : label.english

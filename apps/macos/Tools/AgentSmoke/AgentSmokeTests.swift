@@ -19,12 +19,14 @@ struct AgentSmoke {
         else { throw Failure("Smoke test requires an isolated, empty application support directory.") }
         if CommandLine.arguments.last == "--preferences" {
             try checkGestures()
+            try await checkDictationPermissions(home: home)
             try await checkSettingsCoverage(home: home)
             return
         }
         let defaults = UserDefaults.standard
         defaults.setVolatileDomain([
-            "reasoningByModel": Data("{}".utf8),
+            "reasoningByModel": Data("{}".utf8), "mcpServers": Data("[]".utf8),
+            "hooks": Data("[]".utf8), "agentProfiles": Data("[]".utf8), "activeProfile": "",
             "workspacePath": home.path, "localURL": endpoint, "selectedProvider": "local",
             "selectedModel": "fixture", "completionSound": false, "automaticChatTitles": false,
             "autoReviewTools": false, "notifyOnFinish": false, "enableComputerUse": false,

@@ -1776,18 +1776,18 @@
         }
       }
     },
-    "%@ resources · %@ templates" : {
+    "Resources (%lld) · Templates (%lld)" : {
       "localizations" : {
         "en" : {
           "stringUnit" : {
             "state" : "new",
-            "value" : "%1$@ resources · %2$@ templates"
+            "value" : "Resources (%1$lld) · Templates (%2$lld)"
           }
         },
         "fr" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "%1$@ ressources · %2$@ modèles"
+            "value" : "Ressources (%1$lld) · Modèles (%2$lld)"
           }
         }
       }

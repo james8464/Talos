@@ -3,6 +3,21 @@ import CoreGraphics
 import TalosToolParser
 
 final class ToolCoverageTests: XCTestCase {
+    func testZeroAndNegativeDiagnosticLimitsDoNotStartAServer() async {
+        let manager = LSPManager()
+        for limit in [0, Int.min] {
+            let result = await manager.diagnostics(paths: ["missing.swift"], limit: limit)
+            XCTAssertTrue(result.results.isEmpty && result.failures.isEmpty)
+        }
+    }
+
+    func testBrowserPositionsHandleOtherDisplaysAndInvalidFrames() {
+        XCTAssertEqual(BrowserElement.positionDescription(CGPoint(x: -13.75, y: 42.9)), "-13,42")
+        XCTAssertEqual(BrowserElement.positionDescription(CGPoint(x: CGFloat.nan, y: 0)), "unknown")
+        XCTAssertEqual(BrowserElement.positionDescription(CGPoint(x: 1, y: CGFloat.infinity)), "unknown")
+        XCTAssertEqual(BrowserElement.positionDescription(CGPoint(x: CGFloat.greatestFiniteMagnitude, y: 0)), "unknown")
+    }
+
     private func runner(_ fixture: TestWorkspace, sandbox: SandboxMode = .workspaceWrite,
                         shell: Bool = true, files: Bool = true, web: Bool = false,
                         browser: Bool = false, readOnly: Bool = false) -> ToolRunner {

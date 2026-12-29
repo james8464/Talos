@@ -523,6 +523,9 @@ actor LSPServer {
     }
 }
 
+/// Reuses a language server per project and language. Diagnostics arrive as
+/// notifications, while code actions and symbol lookups are request/response
+/// operations. An edit must still match the file the user reviewed.
 actor LSPManager {
     static let shared = LSPManager()
 
@@ -564,7 +567,7 @@ actor LSPManager {
     func diagnostics(paths: [String], timeout: Double = 12, limit: Int = 40) async -> (results: [LSPDiagnostic], failures: [String]) {
         var results: [LSPDiagnostic] = []
         var failures: [String] = []
-        for path in paths.prefix(limit) {
+        for path in paths.prefix(max(0, limit)) {
             if Task.isCancelled { break }
             do {
                 results.append(contentsOf: try await diagnostics(path: path, timeout: timeout))

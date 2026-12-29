@@ -32,8 +32,9 @@ struct Workflows {
             throw Failure("This test requires an empty, isolated home")
         }
         UserDefaults.standard.setVolatileDomain([
+            "mcpServers": Data("[]".utf8),
             "hooks": Data("[]".utf8), "agentProfiles": Data("[]".utf8), "activeProfile": "",
-            "workspacePath": home.appendingPathComponent("project").path, "localURL": "http://127.0.0.1:1", "selectedProvider": "local",
+            "workspacePath": home.appendingPathComponent("project").path, "localURL": "http://127.0.0.1:" + CommandLine.arguments[2], "selectedProvider": "local",
             "selectedModel": "fixture:2b", "completionSound": false, "automaticChatTitles": false,
             "autoReviewTools": false, "notifyOnFinish": false, "enableComputerUse": false,
             "enableShell": false, "enableWeb": false, "enableBrowser": false
@@ -47,6 +48,7 @@ struct Workflows {
         defer { ui.window.close() }
         try await ui.settingsWorkflows()
         try await ui.conversationWorkflows()
+        try await ui.toolDialogs()
     }
 }
 
@@ -157,6 +159,16 @@ final class WindowProbe {
                            provider: .local, model: "fixture:2b", sessionID: model.selectedID)
         try await show(SettingsView())
         for section in SettingsSection.allCases {
+            if section == .mcp {
+                let server = MCPServerConfig(name: "Offline fixture", enabled: false)
+                model.settings.addMCPServer(server)
+                model.mcpResources = [MCPResource(serverID: server.id, serverName: server.name, uri: "fixture://notes",
+                                                 name: "Notes", description: "Saved notes", mimeType: "text/plain")]
+                model.mcpResourceTemplates = [MCPResourceTemplate(
+                    serverID: server.id, serverName: server.name, uriTemplate: "fixture://notes/{id}",
+                    name: "Note by ID", description: "A single note", mimeType: "text/plain"
+                )]
+            }
             model.settingsSection = section
             try await settle()
             try await wait("settings \(section.title)") { window.title == section.title }
@@ -169,6 +181,17 @@ final class WindowProbe {
             ]
             if let heading = headings[section] { _ = try await expect(heading, role: "AXHeading") }
             switch section {
+            case .mcp:
+                _ = try await expect("fixture://notes")
+                let disclosure = try await expect("Resource templates", role: "AXDisclosureTriangle")
+                guard disclosure.enabled else { throw Failure("Resource templates are disabled") }
+                _ = try await expect("Resources (1) · Templates (1)")
+                guard let server = model.settings.mcpServers.first, !server.enabled else {
+                    throw Failure("Offline fixture unexpectedly activated")
+                }
+                model.settings.removeMCPServer(server)
+                model.mcpResources = []
+                model.mcpResourceTemplates = []
             case .profiles:
                 try await press("Save Current Settings as Profile…")
                 try await closeSheet("Save and Apply")

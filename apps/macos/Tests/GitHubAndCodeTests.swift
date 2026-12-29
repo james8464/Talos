@@ -673,3 +673,73 @@ final class GitHubAndCodeTests: XCTestCase {
         XCTAssertEqual(try String(contentsOf: file), "Inside")
     }
 }
+
+extension GitHubAndCodeTests {
+    func testGitHubLineCommentPreservesCommitPathAndRightSide() async throws {
+        let session = MockHTTPProtocol.session()
+        defer { session.invalidateAndCancel() }
+        let service = GitHubService(apiBase: "https://fixture.invalid/api/v3/", token: "fixture", session: session)
+        let repo = GitHubRepository(owner: "owner", name: "repo")
+        let comment = GitHubReviewCommentInput(path: "Sources/file with spaces.swift", line: 37, body: "Fixture comment")
+        for link in ["https://fixture.invalid/comment", ""] {
+            MockHTTPProtocol.registry.set { request in
+                XCTAssertEqual(request.httpMethod, "POST")
+                XCTAssertEqual(request.url?.path, "/api/v3/repos/owner/repo/pulls/12/comments")
+                let body = try MockHTTPProtocol.body(request)
+                XCTAssertEqual(body["commit_id"] as? String, "snapshot")
+                XCTAssertEqual(body["path"] as? String, comment.path)
+                XCTAssertEqual(body["line"] as? Int, 37)
+                XCTAssertEqual(body["side"] as? String, "RIGHT")
+                XCTAssertEqual(body["body"] as? String, comment.body)
+                return try MockHTTPResponse(201, link.isEmpty ? [:] : ["html_url": link])
+            }
+            let result = try await service.addReviewComment(repository: repo, number: 12, commitID: "snapshot", comment: comment)
+            XCTAssertEqual(result, link.isEmpty ? "Review comment added." : link)
+        }
+    }
+
+    func testGitHubMalformedSuccessRepliesDoNotBecomeEmptyListsOrDrafts() async throws {
+        let session = MockHTTPProtocol.session()
+        defer { session.invalidateAndCancel() }
+        let service = GitHubService(apiBase: "https://fixture.invalid", token: "fixture", session: session)
+        let repo = GitHubRepository(owner: "owner", name: "repo")
+        for (response, message) in [
+            (try MockHTTPResponse(200, ["default_branch": ""]), "no default branch"),
+            (try MockHTTPResponse(200, []), "unreadable response"),
+            (MockHTTPResponse(data: Data("not json".utf8)), "unreadable response")
+        ] {
+            MockHTTPProtocol.registry.set { _ in response }
+            do { _ = try await service.defaultBranch(repository: repo); XCTFail("Malformed branch accepted") }
+            catch { XCTAssertTrue(error.localizedDescription.contains(message)) }
+        }
+        MockHTTPProtocol.registry.set { _ in try MockHTTPResponse(200, [:]) }
+        do { _ = try await service.openPullRequests(repository: repo, branch: "topic"); XCTFail("Malformed list accepted") }
+        catch { XCTAssertTrue(error.localizedDescription.contains("unreadable response")) }
+        do {
+            _ = try await service.createPullRequest(repository: repo, title: "Fixture", body: "", head: "topic",
+                                                    base: "main", draft: true)
+            XCTFail("Malformed draft accepted")
+        } catch { XCTAssertTrue(error.localizedDescription.contains("unreadable pull request")) }
+        let detail = GitHubService.describe(error: [
+            "message": "Invalid comment", "errors": [["code": "missing_field"], ["resource": "ignored"]]
+        ], status: 422)
+        XCTAssertEqual(detail, "Invalid comment: missing_field")
+    }
+
+    func testOriginDetectionAndStaleCheckoutNeverPublish() async throws {
+        let workspace = try TestWorkspace()
+        defer { workspace.remove() }
+        _ = try workspace.git(["init", "-b", "main"])
+        _ = try workspace.git(["remote", "add", "origin", "https://github.com/fixture/example.git"])
+        let repo = await GitHubService.repository(in: workspace.root)
+        XCTAssertEqual(repo?.owner, "fixture")
+        XCTAssertEqual(repo?.name, "example")
+        _ = try workspace.git(["remote", "set-url", "origin", workspace.root.appendingPathComponent("missing.git").path])
+        _ = try workspace.git(["-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+                           "commit", "--allow-empty", "-m", "Temporary root"])
+        let stale = await GitHubService.push(in: workspace.root, branch: "topic")
+        XCTAssertThrowsError(try stale.get()) { XCTAssertTrue($0.localizedDescription.contains("checked out")) }
+        let missing = await GitHubService.push(in: workspace.root, branch: "main")
+        XCTAssertThrowsError(try missing.get()) { XCTAssertFalse($0.localizedDescription.contains("checked out")) }
+    }
+}

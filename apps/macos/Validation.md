@@ -4,6 +4,31 @@ This report separates exercised behavior from capability claims. Talos has not
 been certified equivalent to Codex, tested for uninterrupted multi-day model
 execution, or shown to control arbitrary applications perfectly.
 
+## 29 December 2026 — coverage follow-up
+
+The [previous run](https://github.com/james8464/Talos/commit/2fe0b7ea07ddf8dce4e250ac05d9b0f8301255f5) left 9,952 of 28,577 mapped Swift lines unexecuted. Both measurements count each production file and line once across targets. The line total changes with the code. Runs with real models are measured separately.
+
+The complete `make coverage-live` run reached **24,249 of 28,721 lines (84.43%)** across all 94 production Swift files. That leaves 4,472 missed lines, down 5,480 from the baseline. No production files were excluded. The largest reductions were in AppModel (1,051), MCP (541) and Tools (416). AppModel (478 missed), SettingsView (464), Tools (322) and ContentView (307) have the most remaining gaps. Line execution alone cannot establish branch coverage or correctness.
+
+The new checks caught stale workspace selection during commands, duplicate hook context during retries, sampling charged to the wrong chat after a switch, invalid PDF and diagnostics limits, and unexpected handling of unreadable history. A worktree test now waits for the new listing. The foreground keyboard driver verifies the disposable app identity and process after reacquiring focus.
+
+### Reproducing the checks
+
+- `make check semantic-eval` passed 352 native tests, 52 agent checks, 20 browser and phone tests, eight localization tests and 72 count formatting cases. Search placed an accepted file first for all 15 held-out and 20 development queries. The session suite uses disposable repositories, isolated preferences, a local MCP peer and a scripted model. It switches tasks during running commands and retries to check where edits, replies and usage land.
+- Run `make workflow-smoke` to navigate the 18 settings sections, edit profiles and memories, exercise the composer, and stage and unstage a real file in an isolated window. A loopback provider asks a question, receives the selection, and requests two edits. The driver checks the exact replacement and patch previews and verifies the file is unchanged after denial.
+- Run `make coverage-live` on a Mac with Accessibility permission. Keep the disposable windows in front during the keyboard checks. An interrupted pass may leave `lines-partial.tsv`. Only the completed suite writes `apps/macos/.build/qa/coverage/lines-live.tsv`.
+- The desktop run retained the screenshot when Vision timed out. Separate deterministic tests verified cancellation, a busy worker and recovery. Successful Vision recognition, physical microphone input, hosted credentials, signing and notarization were outside the verified results.
+
+### Local model runs
+
+Each model ran the same 15 synthetic cases via `make agent-all LIVE_MODEL=<name>` on the Debug builds under review. The cases include random values, image and PDF input, Swift edits with undo, three streaming transports and multi-turn tasks. Outcomes vary between runs.
+
+| Installed model | Passed | Result |
+| --- | ---: | --- |
+| `qwen3.5:4b-q4_K_M` | 15/15 | All cases passed. |
+| `qwen3.5:2b-q4_K_M` | 11/15 | Unexpected answers for the plain read, skill and question. The goal paused without verification. |
+| `gemma4:12b` | 15/15 | All cases passed. |
+
 ## 28 December 2026 — release verification
 
 [Distribution steps](Release.md) cover separate local and Developer ID packages. This pass used Apple silicon, macOS 27.3.1 and Xcode 27.3. It found and fixed draft loss, stale Git operations, goal recovery after compaction, side chat cancellation, replaced terminal roots, malformed stream handling, missing browser integration, slow pastes, incorrect tokenizer counts and delayed browser cancellation.

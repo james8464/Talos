@@ -11,6 +11,14 @@ struct BrowserElement {
     let value: String
     let frame: CGRect
     let element: AXUIElement
+
+    /// Accessibility frames come from another process. Preserve off-screen
+    /// coordinates, but report unknown positions without trapping on conversion.
+    static func positionDescription(_ point: CGPoint) -> String {
+        guard let x = Int(exactly: point.x.rounded(.towardZero)),
+              let y = Int(exactly: point.y.rounded(.towardZero)) else { return "unknown" }
+        return "\(x),\(y)"
+    }
 }
 
 /// Vision may block inside the system model compiler, even after cancellation.
@@ -134,7 +142,7 @@ final class BrowserController {
 
         snapshotURL = url ?? ""
         let elementLines = elements.map {
-            "[\($0.index)] \($0.role) \"\($0.label)\" value=\"\($0.value)\" @ \(Int($0.frame.origin.x)),\(Int($0.frame.origin.y))"
+            "[\($0.index)] \($0.role) \"\($0.label)\" value=\"\($0.value)\" @ \(BrowserElement.positionDescription($0.frame.origin))"
         }.joined(separator: "\n")
 
         let next = offset + elements.count
@@ -151,6 +159,10 @@ final class BrowserController {
         """)
     }
 
+    /// Indices are local to one filtered page of browser controls. A change
+    /// in window, URL or accessibility label invalidates a target even when
+    /// the caller supplies the last snapshot ID. Recheck after each suspension
+    /// before clicking, focusing a field or dispatching a paste.
     private func checkedElement(index: Int, snapshot: String?) -> BrowserElement? {
         guard ToolPermission.accessibility, elements.indices.contains(index), let id = snapshotID,
               snapshot == nil || snapshot.flatMap(UUID.init(uuidString:)) == id,

@@ -2,6 +2,35 @@
 import SwiftUI
 
 extension WindowProbe {
+    func toolDialogs() async throws {
+        guard model.choice.provider == .local, model.settings.localURL == "http://127.0.0.1:" + CommandLine.arguments[2] else {
+            throw Failure("The dialog tests require the isolated provider")
+        }
+        let file = model.projectURL.appendingPathComponent("Fixture.swift")
+        model.showInspector = false
+        model.settings.enableFileEdits = true
+        model.newSession()
+        try await show(ContentView())
+        guard model.submit("/agent UI question") else { throw Failure("Question not submitted") }
+        _ = try await expect("Choose a direction")
+        try await press("North")
+        try await closeSheet("Send answer")
+        try await wait("answer received by fixture") {
+            !self.model.hasActiveRuns && self.model.selected?.messages.last?.text == "Confirmed North"
+        }
+        for (prompt, label) in [("UI replacement", "Replace this exact text"), ("UI patch", "Patch preview")] {
+            model.newSession()
+            guard model.submit("/agent " + prompt) else { throw Failure("Edit not submitted") }
+            _ = try await expect(label)
+            _ = try await expect("Fixture.swift")
+            try await closeSheet("Deny")
+            try await wait("rejected edit") { !self.model.hasActiveRuns }
+            guard try String(contentsOf: file, encoding: .utf8) == "let version = 2\n",
+                  model.pendingApproval == nil else { throw Failure("Rejected edit affected the workspace") }
+        }
+        print("PASS native question response, replacement and patch previews, denial and unchanged file")
+    }
+
     func conversationWorkflows() async throws {
         let user = ChatMessage(role: .user, text: "Fixture request", attachments: ["Fixture.swift"])
         let reply = ChatMessage(role: .assistant, text: "Fixture reply\n\n```swift\nlet version = 2\n```", model: "fixture:2b")
@@ -33,6 +62,12 @@ extension WindowProbe {
         model.showModelPicker = false
         try await settle()
         model.showInspector = false
+        try await press("Edit queued message")
+        _ = try await expect("Edit Queued Message")
+        try await closeSheet()
+        guard model.selected?.queue == chat.queue else { throw Failure("Cancelled edit changed the queue") }
+        try await press("Remove queued message")
+        try await wait("queue removal") { model.selected?.queue.isEmpty == true }
         model.renameTarget = chat
         try await closeSheet("Save")
         model.editingMessage = MessageEditTarget(sessionID: chat.id, messageID: user.id, text: user.text, attachments: [])
@@ -57,6 +92,11 @@ extension WindowProbe {
         model.presentDebugSurface("hooktrust")
         try await closeSheet("Skip")
         guard model.pendingHookTrust == nil else { throw Failure("Skipped hook still pending") }
+        model.presentDebugSurface("mcpapp")
+        _ = try await expect("Sandboxed web view. External links open in your browser.")
+        try await press("Reload")
+        try await closeSheet("Close")
+        guard model.activeMCPApp == nil else { throw Failure("App panel remained open") }
         model.showProjectBrowser = true
         _ = try await expect("Fixture.swift")
         try await press("Refresh")
@@ -78,6 +118,31 @@ extension WindowProbe {
         guard try String(contentsOf: model.projectURL.appendingPathComponent("Fixture.swift"), encoding: .utf8) == "let version = 2\n" else {
             throw Failure("Staging changed the working file")
         }
+        try await show(DiagnosticsPanel())
+        _ = try await expect("Check Changed Files", role: "AXButton")
+        try await show(GitHubPanel(initialPath: "Fixture.swift"))
+        _ = try await expect("No GitHub origin remote was found.")
+        var opens = 0
+        var quits = 0
+        try await show(MenuBarPanel(onShow: { opens += 1 }, onQuit: { quits += 1 }))
+        _ = try await expect("Ready in project")
+        try await press("Open Talos")
+        try await press("New chat")
+        guard opens == 2, model.selectedID != chat.id else { throw Failure("New chat did not open from the menu") }
+        model.error = "Menu fixture failure"
+        _ = try await expect("Menu fixture failure")
+        try await press("Quit")
+        guard quits == 1 else { throw Failure("Quit callback missing") }
+        model.error = nil
+        let draft = DraftFixture()
+        draft.attachments = [model.projectURL.appendingPathComponent("Fixture.swift")]
+        try await show(ComposerFixture(draft: draft))
+        try await press("Remove Fixture.swift")
+        guard draft.attachments.isEmpty else { throw Failure("Removed attachment still in draft") }
+        try await press("Send message")
+        try await wait("local help command") {
+            draft.text.isEmpty && self.model.selected?.messages.last?.text.contains("/help") == true
+        }
         for (status, label) in [(RunCheckpoint.Status.failed, "Run failed"), (.cancelled, "Run stopped"),
                                 (.interrupted, "Run interrupted"), (.running, "Fixture request")] {
             checkpoint.status = status
@@ -87,5 +152,19 @@ extension WindowProbe {
             _ = try await expect(label)
         }
         print("PASS transcript, model picker, recovery, approvals, files, worktrees and staging")
+    }
+}
+
+private final class DraftFixture: ObservableObject {
+    @Published var text = "/help"
+    @Published var attachments = [URL]()
+}
+
+private struct ComposerFixture: View {
+    @ObservedObject var draft: DraftFixture
+    @FocusState private var focused: Bool
+
+    var body: some View {
+        ComposerView(draft: $draft.text, composerFocused: $focused, attachments: $draft.attachments)
     }
 }

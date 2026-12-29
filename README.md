@@ -141,9 +141,18 @@ to a real loopback listener.
 Swift line hits from XCTest, the agent driver and the native messaging host
 without counting shared files twice. See `apps/macos/.build/qa/coverage/lines.tsv`
 for each file's hit count, mapped line count and missed lines. The opt-in
-`make coverage-live` repeats those checks, then exercises the foreground
-French UI and disposable desktop editor. It writes `lines-live.tsv` in the
-same directory. Both reports exclude live model runs.
+`make coverage-live` also runs the native workflows, foreground French UI and
+disposable desktop editor. It writes `lines-live.tsv` in the same directory.
+If an app takes focus, the last completed interactive suite is saved in
+`lines-partial.tsv` when available. The full report still requires a successful
+run. The reports exclude live model runs. Use `make coverage-build` to compile
+the instrumented targets separately.
+
+`make workflow-smoke` runs the native workflows on their own. The driver
+navigates all settings sections, saves and edits profiles, manages memories,
+checks approval and recovery controls, and stages and unstages a change in
+a temporary Git repository. It reads and presses controls in its own hidden
+window without sending global keyboard or mouse events.
 
 On a Mac with Accessibility access, `make localization-surfaces` checks
 the French main window and 11 additional views in isolated Debug app instances.
@@ -154,7 +163,10 @@ the fixture to have keyboard focus.
 `make desktop-live` briefly activates a disposable AppKit editor and sends
 keyboard events to its process. It checks focus, cancellation, delayed
 paste, clipboard restoration and coordinate conversion using a private
-pasteboard and an image rendered by the editor. It needs Accessibility access.
+pasteboard and an image rendered by the editor. It also reads a simulated
+web area in that editor, checks stale snapshots, and tries text recognition
+on the rendered image. A recognition timeout and a successful transcription
+are reported separately. It needs Accessibility access.
 
 `make agent-stress` runs 200 scripted turns in overlapping pairs of chats,
 then verifies recovery in a new process. `make agent-live` uses an existing

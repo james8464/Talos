@@ -1236,7 +1236,7 @@ private struct MCPSettingsView: View {
             if !model.mcpResources.isEmpty || !model.mcpResourceTemplates.isEmpty {
             Section("Resources") {
                 HStack {
-                    Text("\(model.mcpResources.count) resources · \(model.mcpResourceTemplates.count) templates")
+                    Text(String(localized: "Resources (\(model.mcpResources.count)) · Templates (\(model.mcpResourceTemplates.count))"))
                         .font(.caption)
                         .foregroundStyle(.secondary)
                     Spacer()

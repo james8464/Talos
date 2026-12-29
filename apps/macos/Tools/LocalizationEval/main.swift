@@ -74,12 +74,26 @@ func isLocalized(_ text: String) -> Bool {
 func key(_ code: CGKeyCode, flags: CGEventFlags) {
     // NSRunningApplication caches activation state until the main run loop
     // processes updates. A sleeping command-line harness can miss launch.
-    let deadline = Date().addingTimeInterval(2)
+    let deadline = ContinuousClock.now + .seconds(3)
+    let retryAfter = ContinuousClock.now + .milliseconds(500)
+    var requestedActivation = false
     repeat {
         RunLoop.main.run(until: Date().addingTimeInterval(0.05))
-    } while Date() < deadline && (fixture?.isActive != true ||
-        NSWorkspace.shared.frontmostApplication?.processIdentifier != fixture?.processIdentifier)
-    guard let fixture, fixture.isActive, !fixture.isTerminated,
+        guard !surfacesOnly, let target = fixture, target.bundleIdentifier == bundleID, !target.isTerminated else {
+            print("The disposable test window is no longer available.")
+            finish(1)
+        }
+        if target.isActive, NSWorkspace.shared.frontmostApplication?.processIdentifier == target.processIdentifier {
+            break
+        }
+        // Closing a sheet or helper can temporarily return focus to its
+        // launcher. Request activation once, then recheck before sending input.
+        if !requestedActivation, ContinuousClock.now >= retryAfter {
+            requestedActivation = true
+            target.activate(options: [.activateAllWindows])
+        }
+    } while ContinuousClock.now < deadline
+    guard let fixture, fixture.bundleIdentifier == bundleID, fixture.isActive, !fixture.isTerminated,
           NSWorkspace.shared.frontmostApplication?.processIdentifier == fixture.processIdentifier,
           let down = CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: true),
           let up = CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: false) else {

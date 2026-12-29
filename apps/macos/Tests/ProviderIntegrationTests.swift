@@ -26,7 +26,12 @@ private final class ProviderFixture {
         self.openCode = openCode
         self.disconnected = disconnected
         self.checkPayload = checkPayload
-        let type = path == "/api/chat" ? "application/x-ndjson" : "text/event-stream"
+        let type: String
+        switch path {
+        case "/api/chat": type = "application/x-ndjson"
+        case "/api/generate", "/api/show", "/api/tags", "/models", "/v1/models": type = "application/json"
+        default: type = "text/event-stream"
+        }
         response = Data(("HTTP/1.1 \(status) Fixture\r\nContent-Type: \(type)\r\n"
                          + headers + "Connection: close\r\n\r\n").utf8) + (wireBody ?? Data(body.utf8))
     }
@@ -73,22 +78,34 @@ private final class ProviderFixture {
                 .flatMap { Int($0.dropFirst(15).trimmingCharacters(in: .whitespaces)) } ?? 0
             let body = request[boundary.upperBound...]
             guard body.count >= length else { self.receive(connection, request); return }
-            XCTAssertTrue(head.hasPrefix("post \(self.path) http/1.1"))
-            if self.path == "/api/chat" {
+            let catalog = ["/api/tags", "/models", "/v1/models"].contains(self.path)
+            let method = catalog ? "get" : "post"
+            XCTAssertTrue(head.hasPrefix("\(method) \(self.path) http/1.1"))
+            if self.path.hasPrefix("/api/") {
                 XCTAssertFalse(head.contains("authorization:"))
+                XCTAssertFalse(head.contains("x-api-key:"))
+            } else if self.path.hasPrefix("/v1/") {
+                XCTAssertTrue(head.contains("x-api-key: fixture"))
+                XCTAssertTrue(head.contains("anthropic-version: 2023-06-01"))
             } else {
-                XCTAssertTrue(head.contains(self.path == "/v1/messages" ? "x-api-key: fixture" : "authorization: bearer fixture"))
+                XCTAssertTrue(head.contains("authorization: bearer fixture"))
             }
-            let payload = try? JSONSerialization.jsonObject(with: body) as? [String: Any]
             if self.path == "/responses" {
                 XCTAssertEqual(head.contains("origin: https://opencode.ai"), self.openCode)
                 XCTAssertEqual(head.contains("referer: https://opencode.ai/"), self.openCode)
                 XCTAssertEqual(head.contains("x-opencode-session:"), self.openCode)
             }
-            XCTAssertEqual(payload?["model"] as? String, self.expectedModel)
-            XCTAssertEqual(payload?["stream"] as? Bool, true)
-            XCTAssertNotNil(payload?[self.path == "/responses" ? "input" : "messages"])
-            if let payload { self.checkPayload?(payload) }
+            if catalog {
+                XCTAssertTrue(body.isEmpty)
+            } else {
+                let payload = try? JSONSerialization.jsonObject(with: body) as? [String: Any]
+                XCTAssertEqual(payload?["model"] as? String, self.expectedModel)
+                if self.path != "/api/generate" && self.path != "/api/show" {
+                    XCTAssertEqual(payload?["stream"] as? Bool, true)
+                    XCTAssertNotNil(payload?[self.path == "/responses" ? "input" : "messages"])
+                }
+                if let payload { self.checkPayload?(payload) }
+            }
             connection.send(content: self.response, completion: .contentProcessed { [weak self] _ in
                 guard let expectation = self?.disconnected else { connection.cancel(); return }
                 connection.receive(minimumIncompleteLength: 1, maximumLength: 1) { _, _, complete, error in
@@ -790,5 +807,147 @@ extension ProviderIntegrationTests {
         XCTAssertNil(MCPServerConfig.parseArguments("anything 'unclosed"))
         XCTAssertNil(MCPServerConfig.parseArguments("anything \\"))
         XCTAssertEqual(MCPServerConfig.parseArguments("   "), [])
+    }
+}
+
+extension ProviderIntegrationTests {
+    func testHostedModelCatalogsUseProviderAuthPathsAndRejectUnavailableLists() async throws {
+        for anthropic in [false, true] {
+            func models(_ body: String, status: Int = 200) async throws -> [String] {
+                let fixture = try ProviderFixture(anthropic ? "/v1/models" : "/models", body: body, status: status)
+                defer { fixture.stop() }
+                let url = try await fixture.start().absoluteString
+                if anthropic {
+                    return try await AnthropicClient(baseURL: url + "/v1/", apiKey: "fixture").models()
+                }
+                return try await OpenAICompatibleClient(baseURL: url + "/", apiKey: "fixture").models()
+            }
+            let catalog = try await models(#"{"data":[{"id":"one"},{"id":"two"}]}"#)
+            XCTAssertEqual(catalog, ["one", "two"])
+            do { _ = try await models("private body", status: 401); XCTFail("Authentication failure accepted") }
+            catch let error as ProviderError {
+                XCTAssertTrue(error.localizedDescription.contains("401"))
+                XCTAssertFalse(error.localizedDescription.contains("private body"))
+            }
+            do { _ = try await models(#"{"data":[{}]}"#); XCTFail("Malformed list accepted") }
+            catch is DecodingError {}
+        }
+    }
+
+    func testOllamaTagsWarningsAndMetadataFailureHandling() async throws {
+        let data = #"{"models":[{"name":"small","size":2048,"details":{"parameter_size":" 3B "}},{"name":"unknown"}]}"#
+        let tags = try ProviderFixture("/api/tags", body: data)
+        defer { tags.stop() }
+        let client = OllamaClient(baseURL: try await tags.start())
+        let models = try await client.models()
+        XCTAssertEqual(models.map(\.id), ["small", "unknown"])
+        XCTAssertTrue(models.first?.detail.hasPrefix("3B · ") == true)
+        XCTAssertEqual(models.last?.detail, "")
+        let choice = ModelChoice(provider: .local, id: "small")
+        let unsupported = OllamaModelInfo(capabilities: [], contextLength: nil, parameterSize: "3B")
+        let supported = OllamaModelInfo(capabilities: ["tools"], contextLength: nil, parameterSize: "3B")
+        let notices = [nil, unsupported, supported].compactMap { LocalAgentNotice.resolve(choice: choice, chatOnly: false, info: $0) }
+        XCTAssertEqual(notices, [.unknown, .unadvertised, .advertised])
+        XCTAssertEqual(Set(notices.map(\.message)).count, 3)
+        XCTAssertNil(LocalAgentNotice.resolve(choice: choice, chatOnly: true, info: supported))
+        for path in ["/api/tags", "/api/show"] {
+            let fixture = try ProviderFixture(path, body: "private body", status: 503)
+            defer { fixture.stop() }
+            let client = OllamaClient(baseURL: try await fixture.start())
+            do {
+                if path == "/api/tags" { _ = try await client.models() }
+                else { _ = try await client.show(model: "fixture-model") }
+                XCTFail("Ollama service error ignored")
+            } catch let error as TalosError {
+                XCTAssertFalse(error.localizedDescription.contains("private body"))
+                XCTAssertTrue(error.localizedDescription.contains("Ollama"))
+            }
+        }
+        XCTAssertThrowsError(try OllamaClient.decodeInfo(Data("[]".utf8)))
+    }
+
+    func testOllamaChatTitlesAreLoopbackOnlyAndUseBoundedNonStreamingGeneration() async throws {
+        let remote = OllamaClient(baseURL: try XCTUnwrap(URL(string: "https://fixture.invalid")))
+        let skipped = try await remote.chatTitle(model: "fixture-model", prompt: "fixture", instructions: "label", keepAlive: "1m")
+        XCTAssertNil(skipped)
+        for status in [200, 503] {
+            let fixture = try ProviderFixture("/api/generate", body: #"{"response":"Title: Fixture summary"}"#, status: status) { body in
+                XCTAssertEqual(body["prompt"] as? String, "fixture")
+                XCTAssertEqual(body["system"] as? String, "label")
+                XCTAssertEqual(body["keep_alive"] as? String, "1m")
+                XCTAssertEqual(body["stream"] as? Bool, false)
+                XCTAssertEqual(body["think"] as? Bool, false)
+                XCTAssertNil(body["tools"])
+                XCTAssertEqual((body["options"] as? [String: Any])?["num_predict"] as? Int, 40)
+            }
+            defer { fixture.stop() }
+            let client = OllamaClient(baseURL: try await fixture.start())
+            let title = try await client.chatTitle(model: "fixture-model", prompt: "fixture", instructions: "label", keepAlive: "1m")
+            XCTAssertEqual(title, status == 200 ? "Fixture summary" : nil)
+        }
+    }
+
+    func testResponsesAndOllamaSendApprovedUserImageOnly() async throws {
+        let workspace = try TestWorkspace()
+        defer { workspace.remove() }
+        let encoded = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+        let image = workspace.root.appendingPathComponent("pixel.png")
+        try XCTUnwrap(Data(base64Encoded: encoded)).write(to: image)
+        let manifest = ImageLoader.fingerprints([image.path])
+        let settings = GenerationSettings(temperature: 0, maxTokens: 64, reasoning: nil, keepAlive: "1m", allowImages: true)
+        for api in [API.responses, .ollama] {
+            let fixture = try ProviderFixture(api.rawValue, body: api.delta + api.end) { payload in
+                if api == .responses {
+                    let input = payload["input"] as? [[String: Any]]
+                    let user = input?.first?["content"] as? [[String: String]]
+                    XCTAssertEqual(user?.last?["type"], "input_image")
+                    XCTAssertEqual(user?.last?["image_url"], "data:image/png;base64," + encoded)
+                    let assistant = input?.last?["content"] as? [[String: String]]
+                    XCTAssertEqual(assistant, [["type": "output_text", "text": " "]])
+                } else {
+                    let messages = payload["messages"] as? [[String: Any]]
+                    XCTAssertEqual(messages?.first?["images"] as? [String], [encoded])
+                    XCTAssertNil(messages?.last?["images"])
+                }
+            }
+            defer { fixture.stop() }
+            let url = try await fixture.start()
+            let turns = [Role.user, .assistant].map {
+                ChatTurn(role: $0, text: "", attachments: [image.path], mediaFingerprints: manifest)
+            }
+            let stream: AsyncThrowingStream<ModelStreamEvent, Error>
+            if api == .responses {
+                stream = OpenAIResponsesClient(baseURL: url.absoluteString, apiKey: "fixture")
+                    .stream(model: "fixture-model", messages: turns, settings: settings)
+            } else {
+                let messages = turns.map { turn -> ChatMessage in
+                    var message = ChatMessage(role: turn.role, text: turn.text)
+                    message.attachments = turn.attachments
+                    message.mediaFingerprints = turn.mediaFingerprints
+                    return message
+                }
+                stream = OllamaClient(baseURL: url).stream(model: "fixture-model", messages: messages, settings: settings)
+            }
+            for try await _ in stream {}
+        }
+    }
+
+    func testProviderNotesAccountsAndMalformedBaseURLErrors() async throws {
+        XCTAssertTrue(Provider.allCases.allSatisfy { !$0.providerNote.isEmpty })
+        XCTAssertNil(Provider.local.keyAccount)
+        XCTAssertEqual(Set(Provider.allCases.compactMap(\.keyAccount)).count, 4)
+        let bad = "http://["
+        let settings = GenerationSettings(temperature: 0, maxTokens: 64, reasoning: nil, keepAlive: "1m")
+        let chat = OpenAICompatibleClient(baseURL: bad, apiKey: "fixture")
+        let anthropic = AnthropicClient(baseURL: bad, apiKey: "fixture")
+        let responses = OpenAIResponsesClient(baseURL: bad, apiKey: "fixture")
+        do { _ = try await chat.models(); XCTFail() } catch is ProviderError {}
+        do { _ = try await anthropic.models(); XCTFail() } catch is ProviderError {}
+        for stream in [chat.stream(model: "fixture", messages: [], settings: settings),
+                       anthropic.stream(model: "fixture", messages: [], settings: settings),
+                       responses.stream(model: "fixture", messages: [], settings: settings)] {
+            do { for try await _ in stream {}; XCTFail("Invalid URL accepted") }
+            catch let error as ProviderError { XCTAssertTrue(error.localizedDescription.contains("invalid")) }
+        }
     }
 }
