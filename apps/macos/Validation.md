@@ -14,7 +14,7 @@ The new checks caught stale workspace selection during commands, duplicate hook 
 
 ### Reproducing the checks
 
-- `make check semantic-eval` passed 365 native tests, 54 agent checks, 20 browser and phone tests, eight localization tests and 72 count formatting cases. Search placed an accepted file first for all 15 held-out and 20 development queries. The session suite uses disposable repositories, isolated preferences, a local MCP peer and a scripted model. It switches tasks during running commands and retries to check where edits, replies and usage land.
+- `make check semantic-eval` passed 366 native tests, 54 agent checks, 20 browser and phone tests, eight localization tests and 72 count formatting cases. Search placed an accepted file first for all 15 held-out and 20 development queries. The session suite uses disposable repositories, isolated preferences, a local MCP peer and a scripted model. It switches tasks during running commands and retries to check where edits, replies and usage land.
 - Run `make workflow-smoke` to navigate the 18 settings sections, edit profiles and memories, exercise the composer, and stage and unstage a real file in an isolated window. A loopback provider asks a question, receives the selection, and requests two edits. The driver checks the exact replacement and patch previews and verifies the file is unchanged after denial.
 - Run `make coverage-live` on a Mac with Accessibility permission. Keep the disposable windows in front during the keyboard checks. An interrupted pass may leave `lines-partial.tsv`. Only the completed suite writes `apps/macos/.build/qa/coverage/lines-live.tsv`.
 - The provider fixture verified six streaming routes through AppModel. Local handlers tested GitHub review drafts across authentication failures, changed branches and changed endpoints. The suite also exercised failed plugin updates, token replacement on a loopback listener and two rapid Markdown exports.
@@ -22,13 +22,17 @@ The new checks caught stale workspace selection during commands, duplicate hook 
 
 ### Local model runs
 
-Each model completed two runs of the same 15 synthetic cases via `make agent-all LIVE_MODEL=<name>` on the Debug builds under review. The cases include random values, image and PDF input, Swift edits with undo, three streaming transports and multi-turn tasks. Both runs produced the same pass counts and missed cases. Results may vary on other runs.
+Each model completed four runs of the same 15 synthetic cases via `make agent-all LIVE_MODEL=<name>` on the Debug builds under review. The cases include random values, image and PDF input, Swift edits with undo, three streaming transports and multi-turn tasks. All four runs produced the same pass counts and missed cases. Results may vary on other runs.
 
 | Installed model | Passed per run | Result |
 | --- | ---: | --- |
 | `qwen3.5:4b-q4_K_M` | 15/15 | All cases passed. |
 | `qwen3.5:2b-q4_K_M` | 11/15 | Unexpected answers for the plain read, skill and question. The goal paused without verification. |
 | `gemma4:12b` | 15/15 | All cases passed. |
+
+In a separate diagnostic run, the 2B model returned the requested digits with extra text in its plain, skill and question replies. Its goal response omitted the required verification marker. Talos paused the goal. The exact-answer checks remain in place.
+
+An additional `read` case outside the 15-case suite exposed a 4B compatibility issue. The model nested a valid read request in a single JSON string. After the parser change, the same model passed the case three times with fresh values. The parser validates advertised tools and argument types after unwrapping one layer. Conflicting fields and wrapped edits are rejected. The separate guided edit passed on all three models. The 2B model missed the exact-answer check on the additional read, while the 12B model passed it.
 
 ## 28 December 2026 — release verification
 

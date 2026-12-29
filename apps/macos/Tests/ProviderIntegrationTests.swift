@@ -319,6 +319,35 @@ final class ProviderIntegrationTests: XCTestCase {
         XCTAssertThrowsError(try parse("write_file", ["arguments": #"{"path":"a","content":"b"}"#]))
     }
 
+    func testOllamaSingleWrappedReadStillRequiresAnAdvertisedValidSchema() throws {
+        func decode(_ name: String, _ object: String, tools: NativeFileTools = .readOnly,
+                    extra: [String: String] = [:]) throws -> ToolCall {
+            var stream = LocalResponseStream(tools: tools)
+            var fields = extra
+            fields["arguments"] = object
+            let function: [String: Any] = ["name": name, "arguments": fields]
+            let event: [String: Any] = ["message": ["tool_calls": [["function": function]]], "done": false]
+            let partial = try stream.receive(JSONSerialization.data(withJSONObject: event))
+            XCTAssertEqual(partial, "")
+            let result = try stream.receive(Data(#"{"done":true,"done_reason":"stop"}"#.utf8))
+            let parsed = ToolParser.extractAll(from: result)
+            XCTAssertEqual(parsed.calls.count, 1)
+            return try XCTUnwrap(parsed.calls.first)
+        }
+        let path = #"{"path":"sample.txt"}"#
+        XCTAssertEqual(try decode("read_file", path).string("path"), "sample.txt")
+        XCTAssertEqual(try decode("list_files", #"{"depth":2}"#).int("depth"), 2)
+        XCTAssertEqual(try decode("search_files", #"{"query":"example","literal":true}"#).string("query"), "example")
+        XCTAssertThrowsError(try decode("read_file", path, tools: .disabled.interactive(enablePlan: false)))
+        XCTAssertThrowsError(try decode("read_file", path, extra: ["path": "other.txt"]))
+        for malformed in ["[]", "{", "{}", #"{"path":false}"#, #"{"path":"a","start_line":true}"#,
+                          #"{"arguments":"{\"path\":\"a\"}"}"#, String(repeating: " ", count: 65_537) + path] {
+            XCTAssertThrowsError(try decode("read_file", malformed))
+        }
+        XCTAssertThrowsError(try decode("apply_patch", #"{"patch":"example"}"#, tools: .readWrite))
+        XCTAssertThrowsError(try decode("write_file", #"{"path":"a","content":"b"}"#, tools: .readWrite))
+    }
+
     func testInteractiveSchemasAndOllamaPlanRoundTrip() throws {
         let plan = NativeFileTools.readOnly.interactive(enablePlan: true)
         let questions = NativeFileTools.disabled.interactive(enablePlan: false)

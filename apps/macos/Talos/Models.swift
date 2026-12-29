@@ -1360,11 +1360,11 @@ struct LocalResponseStream {
             guard let name = function["name"] as? String,
                   !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
                   var arguments = function["arguments"] as? [String: Any] else { throw invalid }
-            // Some local models put the question's JSON in a single extra
-            // "arguments" string. Accept one layer for advertised interactions
-            // only. Never reinterpret an edit or merge conflicting fields.
-            if tools != .disabled, name == "ask_user" || name == "update_plan",
-               arguments.count == 1, let wrapped = arguments["arguments"] as? String {
+            // Some local models encode a read or interaction inside a single
+            // "arguments" string. Unwrap once before normal schema validation.
+            // Never reinterpret writes or merge conflicting fields.
+            if tools != .disabled, arguments.count == 1, let wrapped = arguments["arguments"] as? String,
+               ["ask_user", "update_plan", "read_file", "list_files", "search_files"].contains(name) {
                 guard wrapped.utf8.count <= 64 * 1024,
                       let object = try? JSONSerialization.jsonObject(with: Data(wrapped.utf8)) as? [String: Any]
                 else { throw invalid }
