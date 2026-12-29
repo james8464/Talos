@@ -329,7 +329,6 @@ struct ComposerView: View {
             }
             .padding(.top, 8)
             .animation(reduceMotion ? nil : .easeOut(duration: 0.15), value: composerFocused.wrappedValue)
-
         }
         .animation(reduceMotion ? nil : .smooth(duration: 0.2), value: attachments)
         .animation(reduceMotion ? nil : .smooth(duration: 0.16), value: slashMatches.map(\.id))

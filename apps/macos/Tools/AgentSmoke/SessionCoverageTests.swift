@@ -20,6 +20,7 @@ func checkSessionCoverage(_ model: AppModel, home: URL) async throws {
     try await suite.repository()
     try await suite.mcpApp()
     try await suite.commandDestinations()
+    try suite.exports()
 }
 
 @MainActor
@@ -176,6 +177,36 @@ private struct SessionChecks {
         try check(model.submit("/clear") && model.selected?.messages.isEmpty == true &&
                   model.selected?.plan.isEmpty == true, "Clear left stale state")
         print("PASS command routing, invalid input, settings and transcript summaries")
+    }
+
+    func exports() throws {
+        model.newChat(in: root)
+        let directory = home.appendingPathComponent(".talos/exports")
+        let output = "First line\n```\nlast line"
+        model.selected?.title = "Résumé / A"
+        model.selected?.messages = [
+            ChatMessage(role: .system, text: "hidden fixture"),
+            ChatMessage(role: .user, text: "fixture input"),
+            ChatMessage(role: .tool, text: output, toolName: "read_file"),
+            ChatMessage(role: .assistant, text: "fixture output", model: "fixture")
+        ]
+        func export() throws -> URL {
+            try command("/export", contains: "Exported to ")
+            let reply = try selected().messages.last?.text ?? ""
+            let path = String(reply.dropFirst("Exported to ".count))
+            let url = URL(fileURLWithPath: path)
+            try check(WorkspacePath.contains(url, in: directory) && url.pathExtension == "md", "Export location")
+            return url
+        }
+        let first = try export()
+        let second = try export()
+        let contents = try String(contentsOf: first, encoding: .utf8)
+        try check(first != second && FileManager.default.fileExists(atPath: second.path) &&
+                  contents.contains("# Résumé / A") && !contents.contains("hidden fixture") &&
+                  contents.contains("## User\n\nfixture input") && contents.contains("## fixture\n\nfixture output") &&
+                  !contents.contains("Exported to "), "Repeated export overwrote a transcript or exposed internal text")
+        try check(contents.contains("### Tool · read_file\n\n````\n" + output + "\n````"), "Tool output broke the Markdown fence")
+        print("PASS rapid Markdown exports, nested code fences and system message omission")
     }
 
     func queue() async throws {

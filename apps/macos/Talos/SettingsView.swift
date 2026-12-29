@@ -939,6 +939,7 @@ private struct SkillsSettingsView: View {
 }
 
 private struct PluginsSettingsView: View {
+    @State private var expandedCatalogs = Set<String>()
     @EnvironmentObject private var model: AppModel
     @EnvironmentObject private var settings: SettingsStore
     @State private var notice: String?
@@ -1046,7 +1047,14 @@ private struct PluginsSettingsView: View {
                 }
 
                 ForEach(model.plugins.catalogs) { catalog in
-                    DisclosureGroup {
+                    let expanded = Binding(
+                        get: { expandedCatalogs.contains(catalog.id) },
+                        set: { value in
+                            if value { expandedCatalogs.insert(catalog.id) }
+                            else { expandedCatalogs.remove(catalog.id) }
+                        }
+                    )
+                    DisclosureGroup(isExpanded: expanded) {
                         ForEach(catalog.plugins) { plugin in
                             marketplaceRow(plugin, catalog: catalog)
                         }
@@ -1057,6 +1065,8 @@ private struct PluginsSettingsView: View {
                                 .font(.caption2)
                                 .foregroundStyle(.secondary)
                         }
+                        .accessibilityElement(children: .combine)
+                        .accessibilityAction { expanded.wrappedValue.toggle() }
                     }
                 }
 
@@ -1303,7 +1313,6 @@ private struct MCPSettingsView: View {
                     }
                 }
             }
-
             }
 
             Section {
@@ -1772,7 +1781,6 @@ private struct UsageChart: View {
             .cornerRadius(1.5)
             .accessibilityLabel(day.date.formatted(date: .abbreviated, time: .omitted))
             .accessibilityValue("\(day.tokens) tokens")
-
             }
             if average > 0 {
                 RuleMark(y: .value("Average", average))

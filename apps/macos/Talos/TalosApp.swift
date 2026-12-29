@@ -152,7 +152,6 @@ final class TalosAppDelegate: NSObject, NSApplicationDelegate {
         }
         return .terminateLater
     }
-
 }
 
 @main
@@ -307,5 +306,4 @@ struct TalosApp: App {
                 .environmentObject(model.usage)
         }
     }
-
 }

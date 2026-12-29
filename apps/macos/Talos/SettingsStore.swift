@@ -205,7 +205,6 @@ final class SettingsStore: ObservableObject {
         }
     }
 
-
     @Published var customGesturesEnabled: Bool {
         didSet { defaults.set(customGesturesEnabled, forKey: "customGesturesEnabled") }
     }
@@ -304,7 +303,6 @@ final class SettingsStore: ObservableObject {
         pluginCatalogPublicKey = defaults.string(forKey: "pluginCatalogPublicKey") ?? ""
         browserCDPEndpoint = defaults.string(forKey: "browserCDPEndpoint") ?? "http://127.0.0.1:9222"
         autoReviewTools = defaults.object(forKey: "autoReviewTools") as? Bool ?? true
-
 
         customGesturesEnabled = defaults.bool(forKey: "customGesturesEnabled")
         gesturesRequireOption = defaults.object(forKey: "gesturesRequireOption") as? Bool ?? true
@@ -582,7 +580,6 @@ final class SettingsStore: ObservableObject {
         "\(choice.provider.rawValue)|\(choice.id)"
     }
 }
-
 
 enum AppAppearance: String, CaseIterable, Identifiable {
     case system, light, dark

@@ -8,22 +8,23 @@ execution, or shown to control arbitrary applications perfectly.
 
 The [previous run](https://github.com/james8464/Talos/commit/2fe0b7ea07ddf8dce4e250ac05d9b0f8301255f5) left 9,952 of 28,577 mapped Swift lines unexecuted. Both measurements count each production file and line once across targets. The line total changes with the code. Runs with real models are measured separately.
 
-The complete `make coverage-live` run reached **24,249 of 28,721 lines (84.43%)** across all 94 production Swift files. That leaves 4,472 missed lines, down 5,480 from the baseline. No production files were excluded. The largest reductions were in AppModel (1,051), MCP (541) and Tools (416). AppModel (478 missed), SettingsView (464), Tools (322) and ContentView (307) have the most remaining gaps. Line execution alone cannot establish branch coverage or correctness.
+The complete `make coverage-live` run reached **25,056 of 28,809 lines (86.97%)** across all 94 production Swift files. That leaves 3,753 missed lines, down 6,199 from the baseline. No production files were excluded. The largest reductions were in AppModel (1,140), MCP (540), Tools (529) and SettingsView (458). The largest remaining gaps are in AppModel (389), ContentView (307), SettingsView (268) and Tools (209). Line execution alone cannot establish branch coverage or correctness.
 
 The new checks caught stale workspace selection during commands, duplicate hook context during retries, sampling charged to the wrong chat after a switch, invalid PDF and diagnostics limits, and unexpected handling of unreadable history. A worktree test now waits for the new listing. The foreground keyboard driver verifies the disposable app identity and process after reacquiring focus.
 
 ### Reproducing the checks
 
-- `make check semantic-eval` passed 352 native tests, 52 agent checks, 20 browser and phone tests, eight localization tests and 72 count formatting cases. Search placed an accepted file first for all 15 held-out and 20 development queries. The session suite uses disposable repositories, isolated preferences, a local MCP peer and a scripted model. It switches tasks during running commands and retries to check where edits, replies and usage land.
+- `make check semantic-eval` passed 365 native tests, 54 agent checks, 20 browser and phone tests, eight localization tests and 72 count formatting cases. Search placed an accepted file first for all 15 held-out and 20 development queries. The session suite uses disposable repositories, isolated preferences, a local MCP peer and a scripted model. It switches tasks during running commands and retries to check where edits, replies and usage land.
 - Run `make workflow-smoke` to navigate the 18 settings sections, edit profiles and memories, exercise the composer, and stage and unstage a real file in an isolated window. A loopback provider asks a question, receives the selection, and requests two edits. The driver checks the exact replacement and patch previews and verifies the file is unchanged after denial.
 - Run `make coverage-live` on a Mac with Accessibility permission. Keep the disposable windows in front during the keyboard checks. An interrupted pass may leave `lines-partial.tsv`. Only the completed suite writes `apps/macos/.build/qa/coverage/lines-live.tsv`.
-- The desktop run retained the screenshot when Vision timed out. Separate deterministic tests verified cancellation, a busy worker and recovery. Successful Vision recognition, physical microphone input, hosted credentials, signing and notarization were outside the verified results.
+- The provider fixture verified six streaming routes through AppModel. Local handlers tested GitHub review drafts across authentication failures, changed branches and changed endpoints. The suite also exercised failed plugin updates, token replacement on a loopback listener and two rapid Markdown exports.
+- The desktop test read the expected digits from the private editor image with Vision's fast recognition. Accurate recognition timed out on this machine. Deterministic tests verified timeout, cancellation, a busy worker and recovery. Tests recorded pointer events in memory. Real browser scrolling, physical microphone input, hosted credentials, Developer ID signing and notarization remain unverified.
 
 ### Local model runs
 
-Each model ran the same 15 synthetic cases via `make agent-all LIVE_MODEL=<name>` on the Debug builds under review. The cases include random values, image and PDF input, Swift edits with undo, three streaming transports and multi-turn tasks. Outcomes vary between runs.
+Each model completed two runs of the same 15 synthetic cases via `make agent-all LIVE_MODEL=<name>` on the Debug builds under review. The cases include random values, image and PDF input, Swift edits with undo, three streaming transports and multi-turn tasks. Both runs produced the same pass counts and missed cases. Results may vary on other runs.
 
-| Installed model | Passed | Result |
+| Installed model | Passed per run | Result |
 | --- | ---: | --- |
 | `qwen3.5:4b-q4_K_M` | 15/15 | All cases passed. |
 | `qwen3.5:2b-q4_K_M` | 11/15 | Unexpected answers for the plain read, skill and question. The goal paused without verification. |

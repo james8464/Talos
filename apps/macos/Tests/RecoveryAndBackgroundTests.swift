@@ -506,7 +506,6 @@ final class RecoveryAndBackgroundTests: XCTestCase {
         XCTAssertFalse(store.saveDraft(draft))
         XCTAssertEqual(store.items.first?.text, "Updated preference")
     }
-
 }
 
 extension RecoveryAndBackgroundTests {

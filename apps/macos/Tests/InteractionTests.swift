@@ -258,7 +258,6 @@ final class InteractionTests: XCTestCase {
         // Removing an attachment must restore the text tokenizer, too.
         XCTAssertEqual(cache.count(model: "b", texts: ["Hello"], hasAttachments: false, calculate: calculate), 5)
     }
-
 }
 
 extension InteractionTests {

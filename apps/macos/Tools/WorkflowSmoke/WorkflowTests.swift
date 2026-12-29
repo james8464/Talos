@@ -39,7 +39,7 @@ struct Workflows {
             "autoReviewTools": false, "notifyOnFinish": false, "enableComputerUse": false,
             "enableShell": false, "enableWeb": false, "enableBrowser": false
         ], forName: UserDefaults.argumentDomain)
-        let model = AppModel()
+        let model = AppModel(remoteServer: RemoteServer(loopbackOnly: true))
         guard model.hooks.hooks.isEmpty, model.profiles.profiles.isEmpty,
               model.memories.items.isEmpty, WorkspacePath.canonical(model.projectURL) == WorkspacePath.canonical(home.appendingPathComponent("project")) else {
             throw Failure("Unexpected workflow data (hooks \(model.hooks.hooks.count), profiles \(model.profiles.profiles.count), memories \(model.memories.items.count))")
@@ -49,6 +49,8 @@ struct Workflows {
         try await ui.settingsWorkflows()
         try await ui.conversationWorkflows()
         try await ui.toolDialogs()
+        try await ui.gitHubWorkflows()
+        try await ui.providerWorkflows()
     }
 }
 
@@ -109,7 +111,7 @@ final class WindowProbe {
         var result = [Control]()
         func visit(_ element: AXUIElement, _ depth: Int = 0) {
             guard depth < 32, result.count < 2500 else { return }
-            let text = ["AXTitle", "AXDescription", "AXValue", "AXHelp"].compactMap { attribute(element, $0) as? String }
+            let text = ["AXTitle", "AXDescription", "AXValue", "AXHelp", "AXPlaceholderValue"].compactMap { attribute(element, $0) as? String }
             result.append(Control(element: element, role: attribute(element, "AXRole") as? String ?? "", text: text))
             for child in attribute(element, "AXChildren") as? [AXUIElement] ?? [] {
                 visit(child, depth + 1)
@@ -129,7 +131,8 @@ final class WindowProbe {
             try await settle()
         } while ContinuousClock.now < deadline
         let visible = controls().filter { ["AXButton", "AXHeading", "AXStaticText"].contains($0.role) }
-        throw Failure("Missing \(text). Visible labels \(visible.flatMap(\.text).suffix(26))")
+        let labels = visible.flatMap(\.text).filter { !$0.contains("#token=") }
+        throw Failure("Missing \(text). Visible labels \(labels.suffix(26))")
     }
 
     func press(_ text: String, role: String = "AXButton") async throws {
@@ -234,12 +237,16 @@ final class WindowProbe {
             case .skills:
                 try await press("Create Example Skill")
                 try await press("Reload")
+            case .remote:
+                try await phoneControl()
             case .plugins:
+                try await marketplace()
                 try await press("Create Example Plugin")
                 try await press("Reload")
             default: break
             }
         }
+        try await searchSettings()
         for provider in Provider.allCases {
             try await show(ProviderEditor(provider: provider))
             _ = try await expect(provider.title)

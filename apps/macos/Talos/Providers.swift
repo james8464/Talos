@@ -89,7 +89,6 @@ enum Provider: String, Codable, CaseIterable, Identifiable {
             ? String(localized: "Requests go to your configured Ollama server. Conversation history is stored on this Mac.")
             : String(localized: "Requests go to your configured provider endpoint. Conversation history is stored on this Mac; credentials are kept in Keychain.")
     }
-
 }
 
 struct ModelChoice: Identifiable, Hashable {

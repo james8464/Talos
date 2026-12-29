@@ -149,7 +149,6 @@ struct RunCheckpoint: Codable, Equatable {
             && matchesDestination(workspace: workspace, endpoint: endpoint)
     }
 
-
     mutating func transition(to status: Status, tool: String? = nil, detail: String? = nil,
                              pauseReason: PauseReason? = nil) {
         self.status = status

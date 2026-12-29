@@ -23,6 +23,8 @@ class LocalModel(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def do_GET(self):
+        if self.path == "/v1/models":
+            return self.reply({"data": [{"id": "fixture-a"}, {"id": "fixture-b"}, {"id": "fixture-a"}]})
         if self.path == "/api/tags":
             return self.reply({"models": [{"name": "fixture:2b", "size": 1234567,
                                            "details": {"parameter_size": "2B"}}]})

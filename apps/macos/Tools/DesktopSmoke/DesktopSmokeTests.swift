@@ -13,6 +13,7 @@ private struct Failure: Error {
 @MainActor
 private final class Editor: NSTextView {
     @objc func acknowledge(_ sender: NSButton) {
+        cacheEditorImage()
         sender.title = "Acknowledged"
         sender.isEnabled = false
     }
@@ -29,6 +30,10 @@ private final class Editor: NSTextView {
         guard let identifier = Bundle.main.bundleIdentifier else { return }
         let board = NSPasteboard(name: .init(identifier))
         _ = readSelection(from: board, type: .string)
+        cacheEditorImage()
+    }
+
+    private func cacheEditorImage() {
         guard let bitmap = bitmapImageRepForCachingDisplay(in: bounds) else { return }
         cacheDisplay(in: bounds, to: bitmap)
         let file = Bundle.main.bundleURL.deletingLastPathComponent().appendingPathComponent("editor.png")
@@ -96,6 +101,7 @@ private struct DesktopSmoke {
         page.setAccessibilityURL(URL(string: fixtureURL))
         let text = Editor(frame: NSRect(x: 10, y: 10, width: 380, height: 80))
         text.isRichText = false
+        text.font = .systemFont(ofSize: 22)
         text.setAccessibilityLabel("Fixture input")
         let title = NSTextField(labelWithString: "Isolated page text")
         title.frame = NSRect(x: 10, y: 100, width: 175, height: 24)
@@ -373,7 +379,7 @@ private struct DesktopSmoke {
         let input = await run("read", ["query": .string("Fixture input")])
         let inputID = try snapshot(input)
         guard input.output.contains("[0] TextArea") else { throw Failure("Missing fixture input") }
-        let value = "Browser value Δ"
+        let value = "Browser value 2468 Δ"
         let typed = await run("type", ["index": .number(0), "snapshot_id": .string(inputID), "text": .string(value)])
         guard typed.status == .succeeded, attribute(field, kAXValueAttribute) as? String == value else {
             throw Failure("Browser typing did not update the private editor")
@@ -406,11 +412,11 @@ private struct DesktopSmoke {
                   !screenshot.output.contains("OCR failed"), FileManager.default.fileExists(atPath: path) else {
                 throw Failure("Private editor image OCR failed")
             }
-            if screenshot.output.contains("OCR timed out") {
-                print("PASS browser retained the private editor image after Vision timed out")
-            } else {
-                print("PASS browser OCR on private editor image")
+            guard let recognized = screenshot.output.components(separatedBy: "Page text from screenshot:\n").last,
+                  recognized.contains("2468") else {
+                throw Failure("Browser OCR missed the private editor digits")
             }
+            print("PASS browser OCR read the private editor digits")
         } else if !ToolPermission.screenRecording && screenshot.status == .failed {
             print("PASS browser capture refused without Screen Recording permission")
         } else {

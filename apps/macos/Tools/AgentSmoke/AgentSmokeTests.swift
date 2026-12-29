@@ -32,6 +32,10 @@ struct AgentSmoke {
             "autoReviewTools": false, "notifyOnFinish": false, "enableComputerUse": false,
             "enableShell": false, "enableWeb": false, "enableBrowser": false
         ], forName: UserDefaults.argumentDomain)
+        if CommandLine.arguments.last == "--routes" {
+            try await checkProviderRoutes(endpoint: endpoint)
+            return
+        }
         let source = home.appendingPathComponent("source.swift")
         let output = home.appendingPathComponent("result.txt")
         try "let smokeValue = 42".write(to: source, atomically: true, encoding: .utf8)

@@ -3,6 +3,246 @@ import CoreGraphics
 import TalosToolParser
 
 final class ToolCoverageTests: XCTestCase {
+    func testCaptureUsesSelectedDisplayAndRejectsMalformedSelectors() throws {
+        let primary = CGRect(x: 0, y: 0, width: 800, height: 600)
+        let left = CGRect(x: -500, y: 0, width: 500, height: 400)
+        func request(_ arguments: [String: ToolValue]) throws -> ScreenshotRequest {
+            try ScreenshotRequest(ToolCall(name: "computer", arguments: arguments), displays: [primary, left, nil])
+        }
+        XCTAssertEqual(try request([:]).bounds, primary)
+        let crop: [String: ToolValue] = ["display": .number(2), "region_x": .number(-50), "region_y": .number(380),
+                                         "region_width": .number(50), "region_height": .number(20)]
+        let valid = try request(crop)
+        XCTAssertEqual(valid.displayBounds, left)
+        XCTAssertEqual(valid.bounds, CGRect(x: -50, y: 380, width: 50, height: 20))
+        for display: ToolValue in [.number(0), .number(1.5), .number(3), .number(4), .null, .string("unknown")] {
+            XCTAssertThrowsError(try request(["display": display]))
+        }
+        XCTAssertThrowsError(try request(["region_x": .number(0)]))
+        for width: ToolValue in [.number(0), .number(51), .number(3.5), .string("bad")] {
+            var invalid = crop
+            invalid["region_width"] = width
+            XCTAssertThrowsError(try request(invalid))
+        }
+    }
+
+    func testURLLaunchReportsRejectedRequestsAndRequiresAnAbsoluteURL() {
+        var requests = [URL]()
+        for raw in [nil, "relative/path", "https://", "https:///missing-host", ""] {
+            let result = ToolRunner.openDesktopURL(raw) { requests.append($0); return true }
+            XCTAssertEqual(result.status, .failed)
+        }
+        XCTAssertTrue(requests.isEmpty)
+        let url = "https://example.invalid/a"
+        let accepted = ToolRunner.openDesktopURL(url) { requests.append($0); return true }
+        let rejected = ToolRunner.openDesktopURL(url) { requests.append($0); return false }
+        XCTAssertEqual(accepted.status, .succeeded)
+        XCTAssertEqual(rejected.status, .failed)
+        XCTAssertEqual(requests.map(\.absoluteString), [url, url])
+    }
+
+    @MainActor
+    func testPointerRejectsMalformedInputBeforeMovingTheCursor() async {
+        let pointer = DesktopPointer(post: { _ in XCTFail("Unexpected event") },
+                                     matchesApp: { _ in true }, moveIndicator: { _ in XCTFail() })
+        let invalid: [[String: ToolValue]] = [
+            ["button": .string("other")], ["button": .number(2)], ["modifiers": .string("cmd+")],
+            ["modifiers": .string("+shift")], ["modifiers": .string("shift++alt")], ["modifiers": .array([])],
+            ["modifiers": .string("ctrl+meta")], ["click_count": .string("invalid")],
+            ["click_count": .number(0)], ["click_count": .number(1.2)], ["click_count": .number(4)]
+        ]
+        for arguments in invalid {
+            let call = ToolCall(name: "computer", arguments: arguments)
+            let result = await pointer.perform("click", at: .zero, end: nil, call: call)
+            XCTAssertEqual(result.status, .failed)
+        }
+        let call = ToolCall(name: "computer", arguments: [:])
+        let drag = await pointer.perform("drag", at: .zero, end: nil, call: call)
+        XCTAssertEqual(drag.status, .failed)
+        let missing = await pointer.perform("move", at: nil, end: nil, call: call)
+        XCTAssertEqual(missing.status, .failed)
+        for args: [String: ToolValue] in [[:], ["x": .number(1), "dy": .number(2)],
+                                         ["dx": .string("invalid")], ["dy": .number(0)]] {
+            let scroll = await pointer.perform("scroll", at: nil, end: nil, call: ToolCall(name: "computer", arguments: args))
+            XCTAssertEqual(scroll.status, .failed)
+        }
+    }
+
+    @MainActor
+    func testPointerRetainsButtonsModifiersCoordinatesAndClickSequence() async {
+        var events: [CGEvent] = []
+        let pointer = DesktopPointer(post: { events.append($0) }, matchesApp: { $0 == "Editor" }, moveIndicator: { _ in })
+        let point = CGPoint(x: -42, y: 300)
+        let call = ToolCall(name: "computer", arguments: [
+            "button": .string("Right"), "click_count": .number(2), "modifiers": .string("shift+alt"),
+            "expected_app": .string("Editor")
+        ])
+        let click = await pointer.perform("click", at: point, end: nil, call: call)
+        XCTAssertEqual(click.status, .succeeded)
+        XCTAssertEqual(events.map(\.type), [.mouseMoved, .rightMouseDown, .rightMouseUp, .rightMouseDown, .rightMouseUp])
+        XCTAssertEqual(events.dropFirst().map { $0.getIntegerValueField(.mouseEventClickState) }, [1, 1, 2, 2])
+        XCTAssertTrue(events.dropFirst().allSatisfy { $0.flags == [.maskShift, .maskAlternate] && $0.location == point })
+        events.removeAll()
+        let scroll = ToolCall(name: "computer", arguments: ["dx": .number(-12), "dy": .number(24)])
+        let scrolled = await pointer.perform("scroll", at: point, end: nil, call: scroll)
+        XCTAssertEqual(scrolled.status, .succeeded)
+        XCTAssertEqual(events.map(\.type), [.mouseMoved, .scrollWheel])
+        XCTAssertEqual(events.last?.location, point)
+        let move = await pointer.perform("move", at: .zero, end: nil, call: call)
+        XCTAssertEqual(move.status, .succeeded)
+        XCTAssertEqual(events.last?.type, .mouseMoved)
+    }
+
+    @MainActor
+    func testDragReleasesButtonAtLastConfirmedPointWhenFocusChanges() async {
+        var events: [CGEvent] = []
+        var path: [CGPoint] = []
+        var focused = true
+        let pointer = DesktopPointer(post: { events.append($0) }, matchesApp: { _ in focused },
+                                     moveIndicator: { path.append($0); focused = false })
+        let end = CGPoint(x: 60, y: 120)
+        let call = ToolCall(name: "computer", arguments: ["button": .string("middle"), "duration_ms": .number(100),
+                                                          "expected_app": .string("Editor")])
+        let interrupted = await pointer.perform("drag", at: .zero, end: end, call: call)
+        XCTAssertEqual(interrupted.status, .failed)
+        XCTAssertEqual(events.map(\.type), [.mouseMoved, .otherMouseDown, .otherMouseDragged, .otherMouseUp])
+        XCTAssertEqual(path, [CGPoint(x: 10, y: 20)])
+        XCTAssertEqual(events.last?.location, path.last)
+        events.removeAll()
+        let complete = ToolCall(name: "computer", arguments: ["duration_ms": .number(50)])
+        let finished = await pointer.perform("drag", at: .zero, end: end, call: complete)
+        XCTAssertEqual(finished.status, .succeeded)
+        XCTAssertEqual(path.last, end)
+        XCTAssertEqual(events.last?.type, .leftMouseUp)
+        XCTAssertEqual(events.last?.location, end)
+    }
+
+    @MainActor
+    func testCancellingAPointerGestureNeverLeavesTheButtonDown() async {
+        for action in ["drag", "click"] {
+            let task = Task { @MainActor in
+                var events: [CGEventType] = []
+                let pointer = DesktopPointer(post: { event in
+                    events.append(event.type)
+                    if event.type == .leftMouseDown { withUnsafeCurrentTask { $0?.cancel() } }
+                }, matchesApp: { _ in true }, moveIndicator: { _ in XCTFail() })
+                let call = ToolCall(name: "computer", arguments: ["click_count": .number(2)])
+                let result = await pointer.perform(action, at: .zero, end: CGPoint(x: 18, y: 40), call: call)
+                XCTAssertEqual(result.status, .failed)
+                XCTAssertTrue(result.output.contains("cancelled"))
+                XCTAssertEqual(events, [.mouseMoved, .leftMouseDown, .leftMouseUp])
+            }
+            await task.value
+        }
+    }
+
+    @MainActor
+    func testClickChecksFocusAgainBetweenClicks() async {
+        var events: [CGEventType] = []
+        let pointer = DesktopPointer(post: { events.append($0.type) },
+                                     matchesApp: { _ in !events.contains(.leftMouseUp) },
+                                     moveIndicator: { _ in XCTFail() })
+        let call = ToolCall(name: "computer", arguments: ["click_count": .number(2), "expected_app": .string("Editor")])
+        let result = await pointer.perform("click", at: .zero, end: nil, call: call)
+        XCTAssertEqual(result.status, .failed)
+        XCTAssertTrue(result.output.contains("app changed"))
+        XCTAssertEqual(events, [.mouseMoved, .leftMouseDown, .leftMouseUp])
+    }
+
+    func testSearchLimitsAndFailuresAcrossGitAndStandaloneDirectories() async throws {
+        let fixture = try TestWorkspace()
+        defer { fixture.remove() }
+        let tool = runner(fixture)
+        try fixture.write("two.txt", "one\ntwo\ntwo\n")
+        await invoke(tool, "search_files", ["query": .string("missing")], containing: "No matches")
+        await invoke(tool, "search_files", ["query": .string("[")], .failed)
+        _ = try fixture.git(["init", "-q"])
+        _ = try fixture.git(["add", "two.txt"])
+        await invoke(tool, "search_files", ["query": .string("two"), "glob": .string("../*.txt")],
+                     .failed, containing: "relative")
+        await invoke(tool, "search_files", ["query": .string("[")], .failed)
+        let result = await invoke(tool, "search_files", ["query": .string("two"), "limit": .number(1)],
+                                  containing: "truncated")
+        XCTAssertTrue(result.output.contains("two.txt:2:two"))
+        XCTAssertFalse(result.output.contains("two.txt:3:two"))
+    }
+
+    func testPatchValidationRejectsWrongWorkspaceAndReadOnlySandbox() async throws {
+        let fixture = try TestWorkspace()
+        defer { fixture.remove() }
+        let tool = runner(fixture)
+        await invoke(tool, "apply_patch", [:], .failed, containing: "requires a patch")
+        let patch = "--- a/file\n+++ b/file\n@@ -1 +1 @@\n-before\n+after\n"
+        let wrong = await tool.undoPatch(PatchCheckpoint(patch: patch, workspace: fixture.root.appendingPathComponent("other").path))
+        XCTAssertEqual(wrong.status, .failed)
+        await invoke(runner(fixture, sandbox: .readOnly), "apply_patch", ["patch": .string(patch)], .failed, containing: "read-only")
+        let nested = try TestWorkspace(root: fixture.root.appendingPathComponent("parent:folder/nested"))
+        await invoke(runner(nested), "apply_patch", ["patch": .string(patch)], .failed, containing: "colon")
+    }
+
+    @MainActor
+    func testMissingBrowserWindowAndUnsupportedProtocolActionsAreRecoverable() async throws {
+        let fixture = try TestWorkspace()
+        defer { fixture.remove() }
+        var tool = runner(fixture, browser: true)
+        tool.browserController = BrowserController(applications: { [] })
+        await invoke(tool, "browser", ["action": .string("navigate"), "url": .string("https://example.invalid")],
+                     .failed, containing: "window")
+        await invoke(tool, "browser_cdp", ["action": .string("unknown")], .failed, containing: "Unknown")
+        await invoke(tool, "browser", ["action": .string("scroll"), "dy": .number(1)], .failed, containing: "disabled")
+    }
+
+    func testBrowserScrollRequiresAnApprovedBrowserAndKeepsTheExpectedApp() async throws {
+        let fixture = try TestWorkspace()
+        defer { fixture.remove() }
+        let tool = runner(fixture, browser: true, computer: true)
+        let args: [String: ToolValue] = ["action": .string("scroll"), "dy": .number(50),
+                                         "expected_app": .string("com.apple.Safari")]
+        let call = ToolCall(name: "browser", arguments: args)
+        XCTAssertTrue(DesktopApprovalFocus.matchesTarget(call, bundleID: "com.apple.Safari", name: "Safari"))
+        XCTAssertFalse(DesktopApprovalFocus.matchesTarget(call, bundleID: "com.google.Chrome", name: "Chrome"))
+        XCTAssertFalse(DesktopApprovalFocus.matchesTarget(call, bundleID: "com.example.Editor", name: "Editor"))
+        await invoke(tool, "browser", args, .failed, containing: "before scrolling")
+        await invoke(tool, "computer", [:], .failed, containing: "requires an action")
+        await invoke(tool, "computer", ["action": .string("key")], .failed, containing: "expected_app")
+        await invoke(tool, "computer", ["action": .string("move"), "expected_app": .number(1)],
+                     .failed, containing: "frontmost")
+    }
+
+    func testBrowserPromptMatchesAvailableComputerActions() throws {
+        let fixture = try TestWorkspace()
+        defer { fixture.remove() }
+        for enabled in [false, true] {
+            let tool = runner(fixture, browser: true, computer: enabled)
+            let browser = try XCTUnwrap(ToolPrompt.system(context: tool.context).split(separator: "\n")
+                .first { $0.hasPrefix("- browser:") })
+            for action in ["key", "scroll", "back", "forward", "reload"] {
+                XCTAssertEqual(browser.contains("\"\(action)\""), enabled)
+            }
+            for action in ["read", "click", "type", "navigate", "screenshot"] {
+                XCTAssertTrue(browser.contains("\"\(action)\""))
+            }
+        }
+    }
+
+    func testProcessCancellationBeforeLaunchAndMissingExecutable() async throws {
+        let fixture = try TestWorkspace()
+        defer { fixture.remove() }
+        let file = fixture.root.appendingPathComponent("untouched")
+        let cancelled = await Task {
+            withUnsafeCurrentTask { $0?.cancel() }
+            return await ToolRunner.runProcessDirect("/usr/bin/touch", [file.path], directory: fixture.root, timeout: 1)
+        }.value
+        XCTAssertEqual(cancelled.code, -1)
+        XCTAssertFalse(cancelled.timedOut)
+        XCTAssertTrue(cancelled.text.contains("Cancelled"))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: file.path))
+        let missing = await ToolRunner.runProcessDirect(file.path, [], directory: fixture.root, timeout: 1)
+        XCTAssertEqual(missing.code, -1)
+        XCTAssertFalse(missing.timedOut)
+        XCTAssertFalse(missing.text.isEmpty)
+    }
+
     func testZeroAndNegativeDiagnosticLimitsDoNotStartAServer() async {
         let manager = LSPManager()
         for limit in [0, Int.min] {
@@ -20,9 +260,9 @@ final class ToolCoverageTests: XCTestCase {
 
     private func runner(_ fixture: TestWorkspace, sandbox: SandboxMode = .workspaceWrite,
                         shell: Bool = true, files: Bool = true, web: Bool = false,
-                        browser: Bool = false, readOnly: Bool = false) -> ToolRunner {
+                        browser: Bool = false, computer: Bool = false, readOnly: Bool = false) -> ToolRunner {
         var context = ToolContext(workspace: fixture.root.path, sandbox: sandbox, network: web,
-                                  enabledShell: shell, enabledFileEdits: files, enabledComputerUse: false,
+                                  enabledShell: shell, enabledFileEdits: files, enabledComputerUse: computer,
                                   enabledWeb: web, enabledBrowser: browser, enabledPlan: true, skills: [], mcpTools: [])
         context.readOnly = readOnly
         context.trackFileWrites = true

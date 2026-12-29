@@ -231,7 +231,7 @@ final class AppModel: ObservableObject {
     @Published var showWorktreeSheet = false
     @Published var showBackgroundTasks = false
 
-    let settings = SettingsStore()
+    let settings: SettingsStore
     let usage = UsageStore()
     let projects = ProjectStore()
     let plugins = PluginStore()
@@ -243,7 +243,7 @@ final class AppModel: ObservableObject {
     let memories = MemoryStore()
     let chronicle = ChronicleStore()
     let mcp = MCPManager()
-    let remote = RemoteServer()
+    let remote: RemoteServer
     private let defaults = UserDefaults.standard
     private var sessionPersistence = SessionPersistence()
     private var titleTasks: [UUID: Task<Void, Never>] = [:]
@@ -251,7 +251,9 @@ final class AppModel: ObservableObject {
     private var approvalContinuation: CheckedContinuation<ApprovalDecision, Never>?
     private let openCodeSessionID = UUID().uuidString
 
-    init() {
+    init(credentials: SettingsStore.CredentialAccess = .keychain, remoteServer: RemoteServer? = nil) {
+        remote = remoteServer ?? RemoteServer()
+        settings = SettingsStore(credentials: credentials)
         // Settings panels read these nested stores through AppModel.
         let changes: [ObservableObjectPublisher] = [
             chronicle.objectWillChange, projects.objectWillChange, skills.objectWillChange,
@@ -2630,7 +2632,9 @@ final class AppModel: ObservableObject {
             .lowercased()
             .replacingOccurrences(of: #"[^a-z0-9]+"#, with: "-", options: .regularExpression)
             .trimmingCharacters(in: CharacterSet(charactersIn: "-"))
-        let name = ".talos/exports/\(slug.isEmpty ? "task" : slug)-\(formatter.string(from: Date())).md"
+        // Two exports can share a title and a timestamp, even across chats.
+        let stamp = formatter.string(from: Date())
+        let name = ".talos/exports/\(slug.isEmpty ? "task" : slug)-\(stamp)-\(UUID().uuidString.prefix(8)).md"
         var lines = [
             "# \(session.title)",
             "",
@@ -2645,7 +2649,15 @@ final class AppModel: ObservableObject {
             case .assistant:
                 lines.append("## \(message.model ?? "Assistant")\n\n\(message.text)\n")
             case .tool:
-                lines.append("### Tool · \(message.toolName ?? "tool")\n\n```\n\(message.text)\n```\n")
+                // A tool can return Markdown containing its own code fences.
+                var width = 3
+                var run = 0
+                for byte in message.text.utf8 {
+                    run = byte == 96 ? run + 1 : 0
+                    width = max(width, run + 1)
+                }
+                let fence = String(repeating: "`", count: width)
+                lines.append("### Tool · \(message.toolName ?? "tool")\n\n\(fence)\n\(message.text)\n\(fence)\n")
             case .system:
                 break
             }
@@ -4521,7 +4533,6 @@ final class AppModel: ObservableObject {
         )
     }
 }
-
 
 extension AppModel {
     func auditDocument() -> [String: Any] {

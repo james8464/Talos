@@ -1025,7 +1025,6 @@ final class ToolExecutionTests: XCTestCase {
         XCTAssertTrue(result.output.contains("output truncated"))
         XCTAssertLessThan(result.output.count, 31_000)
     }
-
 }
 
 extension ToolExecutionTests {

@@ -350,7 +350,6 @@ struct GitHubService: Sendable {
             draft: row["draft"] as? Bool ?? false
         )
     }
-
 }
 
 private final class GitHubRedirectGuard: NSObject, URLSessionTaskDelegate {

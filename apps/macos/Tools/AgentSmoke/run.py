@@ -117,8 +117,36 @@ class Fixture(BaseHTTPRequestHandler):
     def do_GET(self):
         self.respond({"models": [{"name": "fixture"}, {"name": "fixture-specialist"}]})
 
+    def hosted_route(self, request):
+        provider, operation = self.path[1:].split("/v1/")
+        assert request["stream"] is True
+        assert bool(self.headers.get("x-opencode-session")) == (provider == "openCode")
+        if operation == "messages":
+            assert self.headers.get("x-api-key") == "fixture-" + provider
+        else:
+            assert self.headers.get("Authorization") == "Bearer fixture-" + provider
+        text = provider + " via " + operation
+        if operation == "responses":
+            events = [{"type": "response.output_text.delta", "delta": text},
+                      {"type": "response.completed", "response": {"status": "completed"}}]
+        elif operation == "messages":
+            events = [{"type": "content_block_delta", "delta": {"type": "text_delta", "text": text}},
+                      {"type": "message_stop"}]
+        else:
+            assert operation == "chat/completions"
+            assert ("temperature" in request) == (provider != "openAI")
+            events = [{"choices": [{"delta": {"content": text}}]}, "[DONE]"]
+        body = "".join("data: " + (e if isinstance(e, str) else json.dumps(e)) + "\n\n" for e in events).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
     def do_POST(self):
         request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        if self.path.startswith(("/openAI/", "/anthropic/", "/gemini/", "/openCode/")):
+            return self.hosted_route(request)
         if self.path == "/v1/chat/completions":
             assert self.headers.get("Authorization") == "Bearer fixture-current"
             assert request["model"] == "fixture"
@@ -394,7 +422,7 @@ if __name__ == "__main__":
             environment["TALOS_TOKENIZER_DIR"] = str(resources)
             subprocess.run([binary, home, str(server.server_port), *flags], cwd=home, timeout=45 + 4 * cycles,
                            check=True, env=environment)
-        for mode in ("--sessions", "--preferences"):
+        for mode in ("--sessions", "--preferences", "--routes"):
             with tempfile.TemporaryDirectory() as independent:
                 directory = str(Path(independent).resolve())
                 server.home = Path(directory)

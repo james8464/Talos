@@ -83,6 +83,7 @@ struct ProviderEditor: View {
                             SecureField("API key", text: $key)
                                 .textFieldStyle(.roundedBorder)
                                 .accessibilityLabel("API key")
+                                .disabled(busy)
                             Button(LocalizedStringKey(settings.savedKeys.contains(provider) ? "Replace" : "Save")) {
                                 Task { await saveKey() }
                             }
@@ -191,6 +192,10 @@ struct ProviderEditor: View {
             found = []
             notice = nil
         }
+        .onChange(of: settings.key(for: provider)) {
+            // A discovered list belongs to one account at one endpoint.
+            found = []
+        }
     }
 
     private var status: String {
@@ -238,6 +243,7 @@ struct ProviderEditor: View {
 
     private func loadSavedKey() async {
         guard !busy else { return }
+        let previous = model.choice
         busy = true
         defer { busy = false }
         do {
@@ -247,30 +253,30 @@ struct ProviderEditor: View {
                 return
             }
             notice = nil
-            await selectAvailableModel()
+            await selectAvailableModel(ifUnchanged: previous)
         } catch {
             notice = String(localized: "Keychain unavailable")
         }
     }
 
-    private func selectAvailableModel() async {
-        let previous = model.choice
+    private func selectAvailableModel(ifUnchanged previous: ModelChoice) async {
         let target = ModelChoice(provider: provider, id: settings.model(for: provider))
         await model.refreshChoices()
         guard model.choice == previous, model.choices.contains(target),
-              settings.key(for: provider) != nil else { return }
+              settings.model(for: provider) == target.id, settings.key(for: provider) != nil else { return }
         model.choose(target)
     }
 
     private func importOpenCode() async {
         guard !busy else { return }
+        let previous = model.choice
         busy = true
         defer { busy = false }
         do {
             let imported = try await Task.detached { try OpenCodeAuth.readKey() }.value
             settings.useOpenCodeLogin(imported)
             notice = nil
-            await selectAvailableModel()
+            await selectAvailableModel(ifUnchanged: previous)
         } catch {
             notice = error.localizedDescription
         }

@@ -423,7 +423,9 @@ final class BrowserController {
 
     private nonisolated static func recognizeText(at url: URL) -> String {
         let request = VNRecognizeTextRequest()
-        request.recognitionLevel = .accurate
+        // Start with interactive recognition. Compiling the accurate model can
+        // exceed the entire screenshot deadline, even on short lines of text.
+        request.recognitionLevel = .fast
         request.usesLanguageCorrection = true
         let handler = VNImageRequestHandler(url: url, options: [:])
         do {

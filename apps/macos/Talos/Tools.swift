@@ -210,14 +210,17 @@ enum ToolPrompt {
             }
         }
         if context.enabledComputerUse {
-            lines.append("- computer: {\"action\":\"screenshot\"|\"frontmost_app\"|\"list_windows\"|\"move\"|\"click\"|\"drag\"|\"type\"|\"key\"|\"scroll\"|\"activate_app\"|\"open_url\", ...} Control the Mac. Screenshot takes display and optionally region_x, region_y, region_width, region_height in global desktop points. Use a tight region for small controls. Move/click/drag take x,y, drag also takes end_x,end_y and optional duration_ms. Supply capture_id to interpret points as pixels from that screenshot. Click/drag accept left, right, or middle button and modifiers (e.g. shift+alt). Scroll takes dx,dy and optional x,y. Always specify expected_app (name or bundle ID) for key and type. For keyboard input use {\"action\":\"key\",\"key\":\"cmd+shift+p\",\"expected_app\":\"bundle ID\"} or {\"action\":\"type\",\"text\":\"...\",\"expected_app\":\"bundle ID\"}. Activate the intended app first and wait for confirmation.")
+            lines.append("- computer: {\"action\":\"screenshot\"|\"frontmost_app\"|\"list_windows\"|\"move\"|\"click\"|\"drag\"|\"type\"|\"key\"|\"scroll\"|\"activate_app\"|\"open_url\", ...} Control the Mac. Screenshot takes display and optionally region_x, region_y, region_width, region_height in global desktop points. Use a tight region for small controls. Use integer coordinates and dimensions. Move/click/drag take x,y, drag also takes end_x,end_y and optional duration_ms. Click accepts click_count from 1 to 3. Supply capture_id to interpret points as pixels from that screenshot. Click/drag accept left, right, or middle button and modifiers (e.g. shift+alt). Scroll takes dx,dy and optional x,y. Always specify expected_app (name or bundle ID) for key and type. For keyboard input use {\"action\":\"key\",\"key\":\"cmd+shift+p\",\"expected_app\":\"bundle ID\"} or {\"action\":\"type\",\"text\":\"...\",\"expected_app\":\"bundle ID\"}. Activate the intended app first and wait for confirmation.")
         }
         if context.enabledWeb && context.network {
             lines.append("- web_fetch: {\"url\":\"https://...\"} Fetch a page as text.")
             lines.append("- web_search: {\"query\":\"...\"} Search the web.")
         }
         if context.enabledBrowser {
-            lines.append("- browser: {\"action\":\"read\"|\"click\"|\"type\"|\"navigate\"|\"screenshot\"|\"key\"|\"scroll\"|\"back\"|\"forward\"|\"reload\", ...} Control a supported browser window. Run read before click/type. Pass expected_url to read when the intended URL is known. Read returns page text, indexed elements, and a snapshot ID. Click takes index and snapshot_id; type also takes text. Navigate takes url; screenshot returns OCR text; key takes key.")
+            let inputActions = context.enabledComputerUse ? "|\"key\"|\"scroll\"|\"back\"|\"forward\"|\"reload\"" : ""
+            let inputHelp = context.enabledComputerUse
+                ? " Key takes key. Scroll takes dx,dy. Activate the intended browser before requesting keyboard input or scrolling." : ""
+            lines.append("- browser: {\"action\":\"read\"|\"click\"|\"type\"|\"navigate\"|\"screenshot\"\(inputActions), ...} Control a supported browser window. Run read before click/type. Pass expected_url to read when the intended URL is known. Read returns page text, indexed elements, and a snapshot ID. Click takes index and snapshot_id; type also takes text. Navigate takes url; screenshot includes OCR text when available.\(inputHelp)")
             lines.append("- browser_cdp: {\"action\":\"status\"|\"read\"|\"navigate\"|\"eval\"|\"click\"|\"type\"|\"screenshot\", ...} Control Chrome through the DevTools Protocol when Chrome runs with --remote-debugging-port. Pass expected_url to target exactly one current page. read returns page text and selectors; click takes selector or text; type takes selector and text; eval takes a JavaScript expression; navigate takes url.")
         }
         if context.enabledFileEdits && context.enabledSemanticIndex {
@@ -316,7 +319,7 @@ struct DesktopApprovalFocus: Sendable {
 
     @MainActor
     static func capture(for call: ToolCall) -> Self? {
-        guard call.requiresKeyboardTarget,
+        guard call.requiresKeyboardTarget || (call.name == "browser" && call.string("action") == "scroll"),
               let front = NSWorkspace.shared.frontmostApplication,
               front.processIdentifier != ProcessInfo.processInfo.processIdentifier,
               matchesTarget(call, bundleID: front.bundleIdentifier, name: front.localizedName) else { return nil }
@@ -1302,7 +1305,7 @@ struct ToolRunner: Sendable {
         if call.requiresKeyboardTarget && call.string("expected_app") == nil {
             return .fail("Keyboard input requires expected_app.")
         }
-        if let approvalFocus, ToolPermission.accessibility, call.requiresKeyboardTarget {
+        if let approvalFocus, ToolPermission.accessibility, call.requiresKeyboardTarget || action == "scroll" {
             do {
                 guard try await approvalFocus.prepareForInput() else {
                     return .fail("The approved app changed focus or relaunched. Read the current desktop before sending input.")
@@ -1313,8 +1316,8 @@ struct ToolRunner: Sendable {
         }
         guard !Task.isCancelled else { return .fail("Computer action cancelled.") }
         let foreground = NSWorkspace.shared.frontmostApplication
-        if let expected = call.string("expected_app"), needsAccessibility,
-           foreground?.bundleIdentifier != expected && foreground?.localizedName != expected {
+        if needsAccessibility, call.arguments["expected_app"] != nil,
+           !DesktopApprovalFocus.matchesTarget(call, bundleID: foreground?.bundleIdentifier, name: foreground?.localizedName) {
             return .fail("The expected app is no longer frontmost. Read the current desktop before sending input.")
         }
         if let approvalFocus, foreground?.processIdentifier != approvalFocus.processID {
@@ -1330,26 +1333,13 @@ struct ToolRunner: Sendable {
             guard ToolPermission.screenRecording else {
                 return .fail("Screen Recording is not enabled for Talos. Enable it in System Settings, then try again.")
             }
-            let screens = NSScreen.screens
-            let displayIndex = call.int("display") ?? 1
-            guard displayIndex > 0, displayIndex <= screens.count,
-                  let displayBounds = ComputerActivityController.bounds(for: screens[displayIndex - 1]) else {
-                return .fail("Choose a connected display number from 1 to \(screens.count).")
+            let request: ScreenshotRequest
+            do {
+                request = try ScreenshotRequest(call, displays: NSScreen.screens.map { ComputerActivityController.bounds(for: $0) })
+            } catch {
+                return .fail(error.localizedDescription)
             }
-            let keys = ["region_x", "region_y", "region_width", "region_height"]
-            let values = keys.compactMap(call.int)
-            let region: CGRect?
-            if keys.contains(where: { call.arguments[$0] != nil }) {
-                guard values.count == 4, values[2] > 0, values[3] > 0 else {
-                    return .fail("A capture region requires x, y, width and height, with positive dimensions.")
-                }
-                region = CGRect(x: values[0], y: values[1], width: values[2], height: values[3])
-            } else {
-                region = nil
-            }
-            guard let bounds = ComputerGeometry.captureBounds(region: region, display: displayBounds) else {
-                return .fail("The capture region must lie wholly inside the selected display.")
-            }
+            let bounds = request.bounds
             let directory = FileManager.default.temporaryDirectory.appendingPathComponent("TalosScreenshots")
             try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
             let path = directory.appendingPathComponent("talos-\(UUID().uuidString).png")
@@ -1370,7 +1360,7 @@ struct ToolRunner: Sendable {
                 return .fail("The screenshot file could not be read.")
             }
             let id = ComputerActivityController.shared.registerCapture(
-                displayBounds: displayBounds, bounds: bounds, pixels: CGSize(width: width, height: height)
+                displayBounds: request.displayBounds, bounds: bounds, pixels: CGSize(width: width, height: height)
             )
             return .ok(
                 "Screenshot \(id.uuidString), \(width)x\(height) pixels. Desktop bounds: x=\(Int(bounds.minX)), y=\(Int(bounds.minY)), width=\(Int(bounds.width)), height=\(Int(bounds.height)) points. For image pixels, pass capture_id=\(id.uuidString). Without capture_id, pass global desktop points.",
@@ -1400,14 +1390,13 @@ struct ToolRunner: Sendable {
             }
             return .ok(lines.joined(separator: "\n"))
 
-        case "move", "click", "drag":
+        case "move", "click", "drag", "scroll":
             guard ToolPermission.accessibility else {
                 return .fail("Accessibility is not enabled for Talos. Enable it in System Settings, then try again.")
             }
-            guard let point else {
-                return .fail("Provide valid x and y desktop points, or pixels from a fresh screenshot with capture_id.")
-            }
-            return await performPointerAction(action, at: point, call: call)
+            let end = action == "drag" ? desktopPoint(call, xKey: "end_x", yKey: "end_y") : nil
+            let pointer = DesktopPointer.system(target: action == "scroll" ? approvalFocus?.processID : nil)
+            return await pointer.perform(action, at: point, end: end, call: call)
 
         case "type":
             guard ToolPermission.accessibility else {
@@ -1440,23 +1429,6 @@ struct ToolRunner: Sendable {
             }
             return .ok("Pressed \(key).")
 
-        case "scroll":
-            guard ToolPermission.accessibility else {
-                return .fail("Accessibility is not enabled for Talos. Enable it in System Settings, then try again.")
-            }
-            if call.arguments["x"] != nil || call.arguments["y"] != nil || call.arguments["capture_id"] != nil {
-                guard let point else { return .fail("Provide a valid scroll position.") }
-                guard postMouse(.mouseMoved, at: point) else { return .fail("Could not create the pointer event.") }
-            }
-            let dx = Int32(clamping: call.int("dx") ?? 0)
-            let dy = Int32(clamping: call.int("dy") ?? 0)
-            guard let event = CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 2, wheel1: dy, wheel2: dx, wheel3: 0) else {
-                return .fail("Could not create the scroll event.")
-            }
-            if let point { event.location = point }
-            event.post(tap: .cghidEventTap)
-            return .ok("Scrolled by \(dx),\(dy).")
-
         case "activate_app":
             guard let name = call.string("app"), !name.isEmpty else {
                 return .fail("computer activate_app requires app.")
@@ -1476,11 +1448,7 @@ struct ToolRunner: Sendable {
             return .fail("\(app.localizedName ?? name) did not become frontmost.")
 
         case "open_url":
-            guard let raw = call.string("url"), let url = URL(string: raw) else {
-                return .fail("computer open_url requires a URL.")
-            }
-            NSWorkspace.shared.open(url)
-            return .ok("Opened \(raw).")
+            return Self.openDesktopURL(call.string("url")) { NSWorkspace.shared.open($0) }
 
         default:
             return .fail("Unknown computer action '\(action)'.")
@@ -1489,7 +1457,7 @@ struct ToolRunner: Sendable {
 
     @MainActor
     private func desktopPoint(_ call: ToolCall, xKey: String, yKey: String) -> CGPoint? {
-        guard let x = call.int(xKey), let y = call.int(yKey) else { return nil }
+        guard let x = call.desktopInteger(xKey), let y = call.desktopInteger(yKey) else { return nil }
         let point = CGPoint(x: x, y: y)
         if call.arguments["capture_id"] != nil {
             guard let text = call.string("capture_id"), let id = UUID(uuidString: text) else { return nil }
@@ -1498,75 +1466,13 @@ struct ToolRunner: Sendable {
         return NSScreen.screens.contains { ComputerActivityController.bounds(for: $0)?.contains(point) == true } ? point : nil
     }
 
-    @MainActor
-    private func frontmostAppMatches(_ target: String) -> Bool {
-        guard let app = NSWorkspace.shared.frontmostApplication else { return false }
-        return app.bundleIdentifier == target || app.localizedName == target
-    }
-
-    @MainActor
-    private func performPointerAction(_ action: String, at point: CGPoint, call: ToolCall) async -> ToolResult {
-        if action == "move" {
-            return postMouse(.mouseMoved, at: point) ? .ok("Moved the pointer.") : .fail("Could not move the pointer.")
+    static func openDesktopURL(_ raw: String?, using open: (URL) -> Bool) -> ToolResult {
+        guard let raw, let url = URL(string: raw), let scheme = url.scheme,
+              !["http", "https"].contains(scheme.lowercased()) || url.host?.isEmpty == false else {
+            return .fail("computer open_url requires an absolute URL.")
         }
-        let buttons: [String: (CGMouseButton, CGEventType, CGEventType, CGEventType)] = [
-            "left": (.left, .leftMouseDown, .leftMouseUp, .leftMouseDragged),
-            "middle": (.center, .otherMouseDown, .otherMouseUp, .otherMouseDragged),
-            "right": (.right, .rightMouseDown, .rightMouseUp, .rightMouseDragged)
-        ]
-        let buttonName = call.string("button")?.lowercased() ?? "left"
-        guard let (button, down, up, dragged) = buttons[buttonName],
-              let flags = Self.modifierFlags(call.string("modifiers")?.split(separator: "+").map(String.init) ?? []) else {
-            return .fail("Use left, right or middle with valid modifier keys.")
-        }
-        let end = desktopPoint(call, xKey: "end_x", yKey: "end_y")
-        guard action != "drag" || end != nil else { return .fail("Drag requires valid end_x and end_y.") }
-        guard postMouse(.mouseMoved, at: point) else { return .fail("Could not position the pointer.") }
-        if action == "drag", let end {
-            let duration = min(2_000, max(100, call.int("duration_ms") ?? 400))
-            let points = ComputerGeometry.dragPoints(from: point, to: end, steps: duration / 16)
-            guard postMouse(down, at: point, button: button, flags: flags) else { return .fail("Could not start the drag.") }
-            var last = point
-            defer { _ = postMouse(up, at: last, button: button, flags: flags) }
-            for next in points {
-                do { try await Task.sleep(for: .milliseconds(duration / points.count)) }
-                catch { return .fail("Drag cancelled after dispatch. Check the application state.") }
-                if let expected = call.string("expected_app"), !frontmostAppMatches(expected) {
-                    return .fail("The app changed during the drag. Check the application state.")
-                }
-                guard postMouse(dragged, at: next, button: button, flags: flags) else { return .fail("Could not continue the drag.") }
-                last = next
-                ComputerActivityController.shared.moveIndicator(to: next)
-            }
-            return .ok("Dragged with the \(buttonName) button.")
-        }
-        let count = min(max(call.int("click_count") ?? 1, 1), 3)
-        for click in 1...count {
-            guard !Task.isCancelled else { return .fail("Click cancelled. Check the application state.") }
-            if let expected = call.string("expected_app"), !frontmostAppMatches(expected) {
-                return .fail("The app changed before the click.")
-            }
-            guard postMouse(down, at: point, button: button, flags: flags, click: click),
-                  postMouse(up, at: point, button: button, flags: flags, click: click) else {
-                return .fail("Could not dispatch the click.")
-            }
-            if click < count {
-                do { try await Task.sleep(for: .milliseconds(80)) }
-                catch { return .fail("Click cancelled. Check the application state.") }
-            }
-        }
-        return .ok("Clicked \(buttonName) at \(point.x),\(point.y).")
-    }
-
-    private func postMouse(_ type: CGEventType, at point: CGPoint, button: CGMouseButton = .left,
-                           flags: CGEventFlags = [], click: Int = 1) -> Bool {
-        guard let event = CGEvent(mouseEventSource: nil, mouseType: type, mouseCursorPosition: point, mouseButton: button) else {
-            return false
-        }
-        event.flags = flags
-        event.setIntegerValueField(.mouseEventClickState, value: Int64(click))
-        event.post(tap: .cghidEventTap)
-        return true
+        guard open(url) else { return .fail("The system could not open \(raw).") }
+        return .ok("Opened \(raw).")
     }
 
     @MainActor
@@ -1647,11 +1553,19 @@ struct ToolRunner: Sendable {
                 "expected_app": .string(bundleID)
             ]), approvalFocus: focus)
         case "scroll":
-            return await runComputer(ToolCall(name: "computer", arguments: [
-                "action": .string("scroll"),
-                "dx": .number(Double(call.int("dx") ?? 0)),
-                "dy": .number(Double(call.int("dy") ?? 0)),
-            ]))
+            guard context.enabledComputerUse else { return .fail("Computer use is disabled in Settings.") }
+            // Global wheel events may land in a different application under
+            // the pointer. Require the browser captured before approval.
+            guard let focus = approvalFocus,
+                  let browser = NSRunningApplication(processIdentifier: focus.processID),
+                  let bundleID = browser.bundleIdentifier,
+                  DesktopApprovalFocus.matchesTarget(call, bundleID: bundleID, name: browser.localizedName) else {
+                return .fail("Activate the intended Safari or Chrome window before scrolling.")
+            }
+            var arguments = call.arguments.filter { ["dx", "dy"].contains($0.key) }
+            arguments["action"] = .string("scroll")
+            arguments["expected_app"] = .string(bundleID)
+            return await runComputer(ToolCall(name: "computer", arguments: arguments), approvalFocus: focus)
         default:
             return .fail("Unknown browser action '\(action)'.")
         }
@@ -1957,7 +1871,7 @@ struct ToolRunner: Sendable {
         ",": 43, "/": 44, "n": 45, "m": 46, ".": 47, "`": 50,
     ]
 
-    private static func modifierFlags(_ modifiers: some Sequence<String>) -> CGEventFlags? {
+    fileprivate static func modifierFlags(_ modifiers: some Sequence<String>) -> CGEventFlags? {
         var flags: CGEventFlags = []
         for modifier in modifiers {
             switch modifier.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
@@ -1970,7 +1884,168 @@ struct ToolRunner: Sendable {
         }
         return flags
     }
+}
 
+private extension ToolCall {
+    // Rounding a coordinate can move a click or crop onto a different target.
+    func desktopInteger(_ key: String) -> Int? {
+        if case .number(let value) = arguments[key] { return Int(exactly: value) }
+        return int(key)
+    }
+}
+
+struct ScreenshotRequest {
+    let displayBounds: CGRect
+    let bounds: CGRect
+
+    init(_ call: ToolCall, displays: [CGRect?]) throws {
+        let index = call.arguments["display"] == nil ? 1 : call.desktopInteger("display")
+        guard let index, index > 0, index <= displays.count, let display = displays[index - 1] else {
+            throw ToolError.message("Choose a connected display number from 1 to \(displays.count).")
+        }
+        let keys = ["region_x", "region_y", "region_width", "region_height"]
+        var region: CGRect?
+        if keys.contains(where: { call.arguments[$0] != nil }) {
+            let values = keys.compactMap(call.desktopInteger)
+            guard values.count == keys.count, values[2] > 0, values[3] > 0 else {
+                throw ToolError.message("A capture region requires integer x, y, width and height, with positive dimensions.")
+            }
+            region = CGRect(x: values[0], y: values[1], width: values[2], height: values[3])
+        }
+        guard let capture = ComputerGeometry.captureBounds(region: region, display: display) else {
+            throw ToolError.message("The capture region must lie wholly inside the selected display.")
+        }
+        displayBounds = display
+        bounds = capture
+    }
+}
+
+/// Keep event creation separate from global dispatch. An isolated runner can
+/// observe the sequence, including the button release after an interrupted drag.
+@MainActor
+struct DesktopPointer {
+    let post: (CGEvent) -> Void
+    let matchesApp: (String) -> Bool
+    let moveIndicator: (CGPoint) -> Void
+
+    static func system(target: pid_t?) -> Self {
+        Self(
+            post: { event in
+                if let target { event.postToPid(target) }
+                else { event.post(tap: .cghidEventTap) }
+            },
+            matchesApp: { target in
+                guard let app = NSWorkspace.shared.frontmostApplication else { return false }
+                return app.bundleIdentifier == target || app.localizedName == target
+            },
+            moveIndicator: { ComputerActivityController.shared.moveIndicator(to: $0) }
+        )
+    }
+
+    func perform(_ action: String, at point: CGPoint?, end: CGPoint?, call: ToolCall) async -> ToolResult {
+        guard !Task.isCancelled else { return .fail("Pointer action cancelled.") }
+        if action == "scroll" {
+            let dx = call.desktopInteger("dx")
+            let dy = call.desktopInteger("dy")
+            guard call.arguments["dx"] == nil || dx != nil, call.arguments["dy"] == nil || dy != nil,
+                  (dx ?? 0) != 0 || (dy ?? 0) != 0 else {
+                return .fail("Scroll requires a nonzero integer dx or dy.")
+            }
+            if point == nil, ["x", "y", "capture_id"].contains(where: { call.arguments[$0] != nil }) {
+                return .fail("Provide a valid scroll position.")
+            }
+            let horizontal = Int32(clamping: dx ?? 0)
+            let vertical = Int32(clamping: dy ?? 0)
+            guard let event = CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 2,
+                                      wheel1: vertical, wheel2: horizontal, wheel3: 0) else {
+                return .fail("Could not create the scroll event.")
+            }
+            if let point {
+                guard postMouse(.mouseMoved, at: point) else { return .fail("Could not create the pointer event.") }
+                event.location = point
+            }
+            post(event)
+            return .ok("Scrolled by \(horizontal),\(vertical).")
+        }
+        guard let point else {
+            return .fail("Provide valid x and y desktop points, or pixels from a fresh screenshot with capture_id.")
+        }
+        if action == "move" {
+            return postMouse(.mouseMoved, at: point) ? .ok("Moved the pointer.") : .fail("Could not move the pointer.")
+        }
+        let buttons: [String: (CGMouseButton, CGEventType, CGEventType, CGEventType)] = [
+            "left": (.left, .leftMouseDown, .leftMouseUp, .leftMouseDragged),
+            "middle": (.center, .otherMouseDown, .otherMouseUp, .otherMouseDragged),
+            "right": (.right, .rightMouseDown, .rightMouseUp, .rightMouseDragged)
+        ]
+        let buttonName = call.string("button")?.lowercased() ?? "left"
+        let modifiers = call.string("modifiers")?.split(separator: "+", omittingEmptySubsequences: false).map(String.init)
+        guard let (button, down, up, dragged) = buttons[buttonName],
+              call.arguments["button"] == nil || call.string("button") != nil,
+              call.arguments["modifiers"] == nil || call.string("modifiers") != nil,
+              let flags = ToolRunner.modifierFlags(modifiers ?? []) else {
+            return .fail("Use left, right or middle with valid modifier keys.")
+        }
+        guard action == "click" || action == "drag" else { return .fail("Unknown pointer action.") }
+        let count = call.arguments["click_count"] == nil ? 1 : call.desktopInteger("click_count")
+        guard let count, (1...3).contains(count) else { return .fail("Click count must be an integer from 1 to 3.") }
+        guard action != "drag" || end != nil else { return .fail("Drag requires valid end_x and end_y.") }
+        guard postMouse(.mouseMoved, at: point) else { return .fail("Could not position the pointer.") }
+        if action == "drag", let end {
+            let duration = min(2_000, max(100, call.int("duration_ms") ?? 400))
+            let points = ComputerGeometry.dragPoints(from: point, to: end, steps: duration / 16)
+            // Reserve the release before sending a button-down event, even
+            // if event creation or the next suspension fails mid-gesture.
+            guard let release = mouseEvent(up, at: point, button: button, flags: flags),
+                  postMouse(down, at: point, button: button, flags: flags) else {
+                return .fail("Could not start the drag.")
+            }
+            defer { post(release) }
+            for next in points {
+                do { try await Task.sleep(for: .milliseconds(duration / points.count)) }
+                catch { return .fail("Drag cancelled after dispatch. Check the application state.") }
+                if let expected = call.string("expected_app"), !matchesApp(expected) {
+                    return .fail("The app changed during the drag. Check the application state.")
+                }
+                guard postMouse(dragged, at: next, button: button, flags: flags) else { return .fail("Could not continue the drag.") }
+                release.location = next
+                moveIndicator(next)
+            }
+            return .ok("Dragged with the \(buttonName) button.")
+        }
+        for click in 1...count {
+            guard !Task.isCancelled else { return .fail("Click cancelled. Check the application state.") }
+            if let expected = call.string("expected_app"), !matchesApp(expected) {
+                return .fail("The app changed before the click.")
+            }
+            guard let press = mouseEvent(down, at: point, button: button, flags: flags, click: click),
+                  let release = mouseEvent(up, at: point, button: button, flags: flags, click: click) else {
+                return .fail("Could not dispatch the click.")
+            }
+            post(press)
+            post(release)
+            if click < count {
+                do { try await Task.sleep(for: .milliseconds(80)) }
+                catch { return .fail("Click cancelled. Check the application state.") }
+            }
+        }
+        return .ok("Clicked \(buttonName) at \(point.x),\(point.y).")
+    }
+
+    private func postMouse(_ type: CGEventType, at point: CGPoint, button: CGMouseButton = .left,
+                           flags: CGEventFlags = []) -> Bool {
+        guard let event = mouseEvent(type, at: point, button: button, flags: flags) else { return false }
+        post(event)
+        return true
+    }
+
+    private func mouseEvent(_ type: CGEventType, at point: CGPoint, button: CGMouseButton,
+                            flags: CGEventFlags, click: Int = 1) -> CGEvent? {
+        let event = CGEvent(mouseEventSource: nil, mouseType: type, mouseCursorPosition: point, mouseButton: button)
+        event?.flags = flags
+        event?.setIntegerValueField(.mouseEventClickState, value: Int64(click))
+        return event
+    }
 }
 
 extension NSRunningApplication {
@@ -2026,7 +2101,6 @@ private final class TimeoutFlag: @unchecked Sendable {
         return value
     }
 }
-
 
 /// The pipe callback and process worker share only this bounded buffer.
 private final class ProcessCapture: @unchecked Sendable {

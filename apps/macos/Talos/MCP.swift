@@ -245,7 +245,6 @@ struct MCPElicitationResponse: Sendable {
     }
 }
 
-
 typealias MCPElicitationHandler = @Sendable (MCPElicitationRequest) async -> MCPElicitationResponse
 
 // MARK: - OAuth
@@ -877,7 +876,6 @@ actor MCPElicitationBroker {
     }
 }
 
-
 enum MCPError: LocalizedError {
     case message(String)
 
@@ -1073,7 +1071,6 @@ extension MCPTransport {
     private func sendResult(id: Any, error: [String: Any]) async throws {
         try await respond(["jsonrpc": "2.0", "id": id, "error": error])
     }
-
 }
 
 actor MCPClient: MCPTransport {
@@ -1452,7 +1449,6 @@ actor MCPHTTPClient: MCPTransport {
         guard !isStream, !payload.isEmpty else { return nil }
         return try JSONSerialization.jsonObject(with: payload) as? [String: Any]
     }
-
 }
 
 actor MCPManager {
