@@ -1,10 +1,14 @@
 # Talos
 
-Talos is a Mac client for Ollama, OpenAI, Anthropic, Gemini and OpenCode Go. Each answer shows which model wrote it. Talos adds no persona. It supplies tool instructions, any applicable project guidance and enabled memories.
+Talos is a Mac app for working with local and hosted language models. I wanted to be able to ask the same question of a model on my Mac and one running elsewhere, then look back through the chat and know which one wrote each reply.
+
+You can run a model locally with Ollama or connect OpenAI, Anthropic, Gemini or OpenCode Go. If you just want to see how two answers compare, the worksheet below runs in a browser without an API key.
 
 [Build on macOS](#build) · [Projects and tools](#projects-and-tools) · [Codex feature guide](CODEX_PARITY.md) · [Privacy](#privacy)
 
 ## Compare two models
+
+Would you pick the same answer if you couldn’t see the model names?
 
 [Download the comparison worksheet](https://github.com/james8464/Talos/raw/refs/heads/main/comparison.html) and open it on your Mac. Try **Revenue growth**, **Debugging Python** or **Project planning**. Each question has two sample replies, a worked answer and three checks. No key or installation needed.
 
@@ -252,6 +256,9 @@ requests. It falls back to text for older calls, large arguments, limited
 context and unsupported formats, including Anthropic extended thinking.
 Hosted provider tests use fixtures. Check compatibility with your model.
 
+<details>
+<summary>Troubleshooting local models</summary>
+
 ## Local model reliability
 
 The model writes the reply and chooses which tools to request. Talos runs
@@ -276,6 +283,8 @@ Select a model and press **Continue** to resume. Talos keeps the original
 approval settings and never changes providers automatically. Detection
 covers common English phrasing and can miss other wording.
 
+</details>
+
 ## Working across chats
 
 - **⌥⌘S** or `/side` opens a temporary conversation. Use `/side <question>`
@@ -294,6 +303,9 @@ covers common English phrasing and can miss other wording.
   earlier text and return to the draft. Attachments stay as they are.
 - **⌃⇧M** or `/reasoning` shows options supported by the selected model.
   The Help menu lists chat, project and text size shortcuts.
+
+<details>
+<summary>Running several chats, undoing changes and adding project context</summary>
 
 ## Concurrent chats and undo
 
@@ -366,6 +378,8 @@ per user message. A PDF can contribute up to eight rendered pages.
 Queued messages wait for manual sending when their original model, endpoint or
 workspace cannot be confirmed. Configure provider URLs at the final endpoint
 because inference requests reject HTTP redirects.
+
+</details>
 
 ## Projects and tools
 
