@@ -21,6 +21,7 @@ extension WindowProbe {
         for (prompt, label) in [("UI replacement", "Replace this exact text"), ("UI patch", "Patch preview")] {
             model.newSession()
             guard model.submit("/agent " + prompt) else { throw Failure("Edit not submitted") }
+            try await wait("edit approval") { self.model.pendingApproval != nil }
             _ = try await expect(label)
             _ = try await expect("Fixture.swift")
             try await closeSheet("Deny")

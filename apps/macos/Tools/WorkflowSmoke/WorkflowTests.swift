@@ -125,13 +125,18 @@ final class WindowProbe {
     func expect(_ text: String, role: String? = nil, enabled: Bool = false,
                 timeout: Duration = .seconds(4)) async throws -> Control {
         let deadline = ContinuousClock.now + timeout
-        repeat {
-            if let item = controls().first(where: {
+        // The last settle may cross the deadline. Inspect that snapshot too,
+        // and use the same snapshot for diagnostics on failure.
+        var snapshot = controls()
+        while true {
+            if let item = snapshot.first(where: {
                 (role == nil || $0.role == role) && $0.text.contains(text) && (!enabled || $0.enabled)
             }) { return item }
+            guard ContinuousClock.now < deadline else { break }
             try await settle()
-        } while ContinuousClock.now < deadline
-        let visible = controls().filter { ["AXButton", "AXHeading", "AXStaticText"].contains($0.role) }
+            snapshot = controls()
+        }
+        let visible = snapshot.filter { ["AXButton", "AXHeading", "AXStaticText"].contains($0.role) }
         let labels = visible.flatMap(\.text).filter { !$0.contains("#token=") }
         throw Failure("Missing \(text). Visible labels \(labels.suffix(26))")
     }

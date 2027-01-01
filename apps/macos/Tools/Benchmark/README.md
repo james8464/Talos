@@ -20,3 +20,16 @@ Both clients attempted the same 100 fixtures on revision `48c09ee1`. The Codex C
 Each category contains 25 cases. Talos had 69 invalid responses, four incorrect results, one structural mismatch and five runner errors. The runner counted all five errors as misses. Codex had two incorrect results. Both passed the same 21 cases. The clients ran concurrently with other tests, so timings include contention. Model, runtime and tool differences prevent attributing this gap to the client alone.
 
 The comparison command pairs by fixture digest. It reports changes relative to the first file and computes the nearest-rank 95th percentile across all attempts. A later revision distinguishes paused turns without an assistant reply from driver errors. Neither outcome earns credit.
+
+## Follow-up runs
+
+The same 100 fixtures were run twice more with the same local model and scoring rules. No attempts were replaced.
+
+| Talos revision | Repair | Feature | Refactor | Trace | Total | Median | p95 |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `139e0d53` | 5 | 4 | 3 | 0 | 12 | 8.72 s | 15.93 s |
+| `76bb6628` | 11 | 12 | 16 | 0 | 39 | 9.14 s | 13.45 s |
+
+The second run exposed a recurring format error. The model often supplied a full return statement when asked for an expression. The latest revision clarifies the requested form during generation. It preserves the model’s answer. These are development results on a known suite, so they do not establish generalization to new tasks.
+
+On the latest run, 16 tasks passed on both the baseline and latest revisions, 23 newly passed and five previously passing cases failed. The 61 misses comprised 38 invalid answers, 15 wrong results, five incomplete sessions, two structural mismatches and one unchanged answer. The trace category remains unresolved. Repeated runs on independent project tasks are needed to assess reliability.
