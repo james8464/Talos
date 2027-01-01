@@ -581,6 +581,17 @@ final class GitHubAndCodeTests: XCTestCase {
         XCTAssertTrue(SemanticIndex.chunkRanges([]).isEmpty)
     }
 
+    func testShortModuleBoostIsExactAndWeakerThanLongNames() {
+        let query = SemanticIndex.exactTerms(in: "Git worktree management by a provider")
+        XCTAssertEqual(SemanticIndex.filenameBoost("providers", query: query), 0)
+        let short = SemanticIndex.filenameBoost("git", query: query)
+        XCTAssertGreaterThan(short, 0)
+        XCTAssertLessThan(short, SemanticIndex.filenameBoost("worktree", query: query))
+        XCTAssertEqual(SemanticIndex.filenameBoost("github", query: query), 0)
+        XCTAssertEqual(SemanticIndex.filenameBoost("git", query: ["github"]), 0)
+        XCTAssertEqual(SemanticIndex.filenameBoost("io", query: ["io"]), 0)
+    }
+
     func testRelatedFilesUseOnlyIndexedPaths() async throws {
         let fixture = try TestWorkspace()
         defer { fixture.remove() }

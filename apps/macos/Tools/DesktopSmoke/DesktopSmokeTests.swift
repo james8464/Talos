@@ -226,6 +226,13 @@ private struct DesktopSmoke {
               ToolRunner.requiresApproval(type), ToolRunner.requiresApproval(key),
               !ToolRunner.requiresApproval(inspect) else { throw Failure("Approval targeting failed") }
 
+        // An AX focus notification may precede the editor's first value.
+        try await wait("Private editor did not expose its initial value") {
+            attribute(field, kAXValueAttribute) as? String != nil
+        }
+        guard attribute(field, kAXValueAttribute) as? String == "" else {
+            throw Failure("Private editor was not initially empty")
+        }
         let wrong = call("key", target: identifier + ".other")
         let stale = DesktopApprovalFocus(processID: pid, launchDate: .distantPast)
         let rejected = await tool.run(wrong, desktopApprovalFocus: focus)
@@ -234,10 +241,15 @@ private struct DesktopSmoke {
             withUnsafeCurrentTask { $0?.cancel() }
             return await tool.run(type, desktopApprovalFocus: focus)
         }.value
-        guard rejected.status == .failed, expired.status == .failed, cancelled.status == .failed,
-              cancelled.output.contains("cancelled"), attribute(field, kAXValueAttribute) as? String == "" else {
-            throw Failure("Rejected input changed the editor")
+        guard rejected.status == .failed else { throw Failure("Wrong target accepted") }
+        guard expired.status == .failed else { throw Failure("Stale launch accepted") }
+        guard cancelled.status == .failed, cancelled.output.contains("cancelled") else {
+            throw Failure("Cancelled input did not report cancellation")
         }
+        guard foreground(), let after = attribute(field, kAXValueAttribute) as? String else {
+            throw Failure("Lost private editor focus or AX value after rejecting input")
+        }
+        guard after.isEmpty else { throw Failure("Rejected input changed the editor") }
         print("PASS wrong target, stale launch and cancellation leave the field empty")
 
         guard foreground() else { throw Failure("Focus lost before typing") }

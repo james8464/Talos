@@ -196,6 +196,7 @@ actor SemanticIndex {
         let index = try build(root: root, force: false)
         let queryFloats = queryVector
         let queryTokens = Self.tokens(trimmed)
+        let exactTerms = Self.exactTerms(in: trimmed)
         let componentNames = Self.explicitComponentNames(in: trimmed)
 
         // File-level corpus statistics. Rare query terms should matter more than
@@ -251,7 +252,7 @@ actor SemanticIndex {
                 if componentNames.contains(basename) {
                     exactNameBoost = 0.30
                 } else {
-                    exactNameBoost = basename.count >= 5 && queryTokens.contains(basename) ? 0.10 : 0
+                    exactNameBoost = Self.filenameBoost(basename, query: exactTerms)
                 }
                 signals = (
                     coverage(fileTokens[chunk.path] ?? []).weighted,
@@ -737,6 +738,20 @@ actor SemanticIndex {
             value.removeLast()
         }
         return value
+    }
+
+    // A normalized token can be shared by "provider" and "providers". Only
+    // apply an exact filename bonus to the actual words the user entered.
+    static func exactTerms(in query: String) -> Set<String> {
+        Set(query.lowercased().split { !$0.isLetter && !$0.isNumber && $0 != "_" }
+            .map(String.init).filter { $0.count >= 3 && !stopWords.contains($0) })
+    }
+
+    // Short module names (Git, MCP, LSP) are useful evidence too. Require an
+    // matching query token and give these less weight than longer component names.
+    static func filenameBoost(_ basename: String, query: Set<String>) -> Double {
+        guard basename.count >= 3, query.contains(basename) else { return 0 }
+        return basename.count >= 5 ? 0.10 : 0.05
     }
 
     static func explicitComponentNames(in query: String) -> Set<String> {
