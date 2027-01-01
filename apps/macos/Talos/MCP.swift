@@ -876,6 +876,19 @@ actor MCPElicitationBroker {
     }
 }
 
+// JSONSerialization bridges true and false to NSNumber, which also casts
+// to Int. A Boolean must never complete the pending request for ID 1 or 0.
+private enum MCPRequestID {
+    static func integer(_ value: Any?) -> Int? {
+        guard let number = value as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID() else { return nil }
+        return number as? Int
+    }
+
+    static func accepts(_ value: Any) -> Bool {
+        value is String || integer(value) != nil
+    }
+}
+
 enum MCPError: LocalizedError {
     case message(String)
 
@@ -1266,7 +1279,7 @@ actor MCPClient: MCPTransport {
     private func receiveLine(_ data: Data) {
         guard let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return }
         if let method = object["method"] as? String {
-            if let rawID = object["id"], rawID is NSNumber || rawID is String {
+            if let rawID = object["id"], MCPRequestID.accepts(rawID) {
                 let params = object["params"] as? [String: Any] ?? [:]
                 Task { [weak self] in
                     await self?.handleServerRequest(
@@ -1278,7 +1291,7 @@ actor MCPClient: MCPTransport {
             }
             return
         }
-        if let id = object["id"] as? Int {
+        if let id = MCPRequestID.integer(object["id"]) {
             timers.removeValue(forKey: id)?.cancel()
             if let continuation = pending.removeValue(forKey: id) {
                 if let error = object["error"] as? [String: Any] {
@@ -1366,7 +1379,7 @@ actor MCPHTTPClient: MCPTransport {
             "id": id,
             "method": method,
             "params": params ?? [:],
-        ]), reply["id"] as? Int == id, reply["method"] == nil else {
+        ]), MCPRequestID.integer(reply["id"]) == id, reply["method"] == nil else {
             throw MCPError.message("\(config.name) sent no matching JSON-RPC reply.")
         }
         if let error = reply["error"] as? [String: Any] {
@@ -1438,10 +1451,10 @@ actor MCPHTTPClient: MCPTransport {
             if isStream, let event = try? JSONSerialization.jsonObject(with: payload) as? [String: Any] {
                 payload.removeAll(keepingCapacity: true)
                 if let method = event["method"] as? String {
-                    if let id = event["id"], id is NSNumber || id is String {
+                    if let id = event["id"], MCPRequestID.accepts(id) {
                         await handleServerRequest(id: id, method: method, params: event["params"] as? [String: Any] ?? [:])
                     }
-                } else if event["id"] as? Int == requestID {
+                } else if MCPRequestID.integer(event["id"]) == requestID {
                     return event
                 }
             }

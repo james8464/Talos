@@ -157,6 +157,35 @@ final class MCPTransportTests: XCTestCase {
         catch { XCTAssertTrue(error.localizedDescription.contains("No result")) }
     }
 
+    func testHTTPRejectsInvalidRepliesAndStoppedConnections() async throws {
+        let session = MockHTTPProtocol.session()
+        defer { session.invalidateAndCancel() }
+        let endpoint = try XCTUnwrap(URL(string: "https://mcp.invalid"))
+        for (status, body, reason) in [
+            (200, #"{"id":true,"result":{}}"#, "no matching"),
+            (200, #"{"id":1.5,"result":{}}"#, "no matching"),
+            (200, #"{"id":"1","result":{}}"#, "no matching"),
+            (200, #"{"id":1,"error":{"message":"unavailable"}}"#, "unavailable"),
+            (200, #"{"id":1,"result":[]}"#, "handshake"),
+            (503, "", "503"),
+            (204, "", "no matching")
+        ] {
+            let client = MCPHTTPClient(config: .init(name: "Fixture"), endpoint: endpoint, session: session)
+            MockHTTPProtocol.registry.set { _ in MockHTTPResponse(status, data: Data(body.utf8)) }
+            do {
+                try await client.start()
+                XCTFail("Invalid initialize response was accepted")
+            } catch {
+                XCTAssertTrue(error.localizedDescription.contains(reason), error.localizedDescription)
+            }
+            await client.stop()
+            do {
+                _ = try await client.listTools()
+                XCTFail("Stopped client sent another request")
+            } catch is CancellationError {}
+        }
+    }
+
     func testEventStreamDispatchesServerRequestAndMatchesMultilineReply() async throws {
         let session = MockHTTPProtocol.session()
         defer { session.invalidateAndCancel() }
@@ -173,6 +202,8 @@ final class MCPTransportTests: XCTestCase {
             let id = try XCTUnwrap(body["id"] as? Int)
             let events = """
             : keepalive
+
+            data: {"id":true,"result":{"tools":[{"name":"unrelated"}]}}
 
             data: {"method":"ping","id":"ping"}
 
