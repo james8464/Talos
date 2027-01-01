@@ -303,7 +303,44 @@ actor SemanticIndex {
         return (hits, index.status(workspace: key, embedding: Self.embeddingName(embedding)))
     }
 
-    private static let cacheVersion = 4
+    /// Infer direct neighbors from exact file stems in indexed source. This
+    /// avoids rescanning the workspace and never follows a path in source text.
+    /// References can occur in comments, so report these as hints.
+    func related(workspace: URL, path: String, limit: Int) throws -> String {
+        let root = workspace.resolvingSymlinksInPath().standardizedFileURL
+        let index = try build(root: root, force: false)
+        let relative = path.hasPrefix("./") ? String(path.dropFirst(2)) : path
+        guard index.fileTokens[relative] != nil else {
+            throw SemanticIndexError.message("Choose an indexed workspace-relative source file.")
+        }
+        let paths = index.fileTokens.keys.sorted()
+        let hints = try Self.neighbors(path: relative, paths: paths, chunks: index.chunks, limit: limit)
+        return hints.isEmpty ? "No unambiguous filename references found." :
+            "Possible dependencies from indexed text. Verify them in source.\n" + hints.joined(separator: "\n")
+    }
+
+    static func neighbors(path: String, paths: [String], chunks: [SemanticChunk], limit: Int) throws -> [String] {
+        func stem(_ file: String) -> String { ((file as NSString).lastPathComponent as NSString).deletingPathExtension }
+        let byStem = Dictionary(grouping: paths, by: stem)
+        let target = stem(path)
+        var results = Set<String>()
+        let bound = min(max(1, limit), 50)
+        for chunk in chunks {
+            try Task.checkCancellation()
+            if chunk.path == path {
+                for symbol in chunk.text.split(whereSeparator: { !$0.isLetter && !$0.isNumber && $0 != "_" }) {
+                    guard let match = byStem[String(symbol)], match.count == 1, match[0] != path else { continue }
+                    results.insert("References: " + match[0])
+                }
+            } else if byStem[target]?.count == 1, chunk.text.contains(target),
+                      chunk.text.split(whereSeparator: { !$0.isLetter && !$0.isNumber && $0 != "_" }).contains(Substring(target)) {
+                results.insert("Referenced by: " + chunk.path)
+            }
+        }
+        return Array(results.sorted().prefix(bound))
+    }
+
+    private static let cacheVersion = 5
     private static let maximumFileSize = 300_000
     private static let maximumChunksPerFile = 160
 
@@ -565,23 +602,22 @@ actor SemanticIndex {
         var chunks: [SemanticChunk] = []
         for range in Self.chunkRanges(lines) {
             let body = lines[range].joined(separator: "\n")
-            if body.count >= 80 {
-                let meaningful = body.trimmingCharacters(in: .whitespacesAndNewlines)
-                if meaningful.count >= 40,
-                   meaningful.contains(where: { $0.isLetter }),
-                   let vector = Self.embeddingVector(for: path + "\n" + String(body.prefix(1_500)), embedding: embedding) {
-                    chunks.append(SemanticChunk(
-                        path: path,
-                        startLine: range.lowerBound + 1,
-                        endLine: range.upperBound,
-                        text: meaningful,
-                        vector: vector,
-                        tokens: Self.tokens(path + "\n" + meaningful),
-                        pathTokens: pathTokens,
-                        basenameTokens: basenameTokens,
-                        declarations: Self.declarations(meaningful)
-                    ))
-                }
+            // Keep tiny source files, but suppress short fragments of longer documents.
+            let meaningful = body.trimmingCharacters(in: .whitespacesAndNewlines)
+            if (meaningful.count >= 40 && body.count >= 80) || text.utf8.count < 80,
+               meaningful.contains(where: { $0.isLetter }),
+               let vector = Self.embeddingVector(for: path + "\n" + String(body.prefix(1_500)), embedding: embedding) {
+                chunks.append(SemanticChunk(
+                    path: path,
+                    startLine: range.lowerBound + 1,
+                    endLine: range.upperBound,
+                    text: meaningful,
+                    vector: vector,
+                    tokens: Self.tokens(path + "\n" + meaningful),
+                    pathTokens: pathTokens,
+                    basenameTokens: basenameTokens,
+                    declarations: Self.declarations(meaningful)
+                ))
             }
         }
         return chunks

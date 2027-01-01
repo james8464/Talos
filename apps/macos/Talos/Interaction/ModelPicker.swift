@@ -181,6 +181,11 @@ private struct ModelPickerPopover: View {
                         .lineLimit(1)
                 }
                 Spacer(minLength: 4)
+                if choice == model.suggestedLocalModel {
+                    Label("Passed model checks", systemImage: "checkmark.circle")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
                 if model.isSmallModel(choice) {
                     Label("Small model", systemImage: "exclamationmark.triangle")
                         .font(.caption)

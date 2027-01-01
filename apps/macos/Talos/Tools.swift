@@ -224,7 +224,7 @@ enum ToolPrompt {
             lines.append("- browser_cdp: {\"action\":\"status\"|\"read\"|\"navigate\"|\"eval\"|\"click\"|\"type\"|\"screenshot\", ...} Control Chrome through the DevTools Protocol when Chrome runs with --remote-debugging-port. Pass expected_url to target exactly one current page. read returns page text and selectors; click takes selector or text; type takes selector and text; eval takes a JavaScript expression; navigate takes url.")
         }
         if context.enabledFileEdits && context.enabledSemanticIndex {
-            lines.append("- search_codebase: {\"query\":\"...\",\"limit\":8,\"path\":\".\"} Semantic search over the workspace using on-device embeddings. Use it to find concepts when you do not know the file or exact identifier; use search_files for exact strings. action \"status\" reports the index; action \"rebuild\" refreshes it.")
+            lines.append("- search_codebase: {\"query\":\"...\",\"limit\":8,\"path\":\".\"} Semantic search over the workspace using on-device embeddings. Use it to find concepts when you do not know the file or exact identifier; use search_files for exact strings. action \"related\" with a file path finds likely dependencies and callers; action \"status\" reports the index; action \"rebuild\" refreshes it.")
         }
         if context.enabledFileEdits && context.enabledLSP {
             let reads = "- lsp: {\"action\":\"diagnostics\",\"path\":\".\"} Run a language server. Actions: diagnostics (file or directory), symbols (file), code_actions (file, line, character)"
@@ -242,7 +242,7 @@ enum ToolPrompt {
             lines.append("- subagent: {\"task\":\"...\",\"label\":\"...\",\"max_steps\":8} Delegate focused research to a fresh read-only context. It returns a report with the files and facts it found. Nested delegation is allowed up to two levels. Use it for broad exploration, reviews, or questions that would clutter this conversation.")
         }
         if !context.readOnly {
-            lines.append("- fanout: {\"tasks\":[{\"task\":\"...\",\"label\":\"...\"}],\"max_concurrency\":3,\"max_steps\":6} Run independent read-only research tasks in parallel and return one report per task. Use it only when tasks do not depend on each other.")
+            lines.append("- fanout: {\"tasks\":[{\"task\":\"...\",\"label\":\"...\"}],\"max_concurrency\":3,\"max_steps\":6} Run independent read-only research tasks in parallel and return one report per task. Optional after arrays list earlier task numbers (starting at 1) that must succeed first. Reports stay isolated.")
         }
         let skills = context.skills.filter(\.modelInvocable)
         if !skills.isEmpty {
@@ -1042,6 +1042,15 @@ struct ToolRunner: Sendable {
         let index = semanticIndex ?? .shared
         let action = (call.string("action") ?? "search").lowercased()
         switch action {
+        case "related":
+            guard let path = call.string("path"), !path.isEmpty else {
+                return .fail("Related files require a workspace-relative path.")
+            }
+            do {
+                return .ok(try await index.related(workspace: workspaceURL, path: path, limit: call.int("limit") ?? 12))
+            } catch {
+                return .fail(error.localizedDescription)
+            }
         case "status", "rebuild":
             do {
                 let status: SemanticIndexStatus

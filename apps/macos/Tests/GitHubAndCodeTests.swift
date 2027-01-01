@@ -533,6 +533,19 @@ final class GitHubAndCodeTests: XCTestCase {
         XCTAssertEqual(SemanticIndex.declarationScore(implementation, query: []), 0)
     }
 
+    func testDependencyHintsOmitAmbiguousAndPartialIdentifiers() throws {
+        let paths = ["Store.swift", "UI.swift", "lib/Cache.swift", "other/Cache.swift", "File.swift", "Main.swift"]
+        let snippets = ["let file = File(); let cache = Cache()", "Store()", "", "", "Restored StoreKit", "Store.load()"]
+        let chunks = zip(paths, snippets).map { path, text in
+            SemanticChunk(path: path, startLine: 1, endLine: 1, text: text, vector: [], tokens: [],
+                          pathTokens: [], basenameTokens: [], declarations: [])
+        }
+        let result = try SemanticIndex.neighbors(path: "Store.swift", paths: paths, chunks: chunks, limit: 10)
+        XCTAssertEqual(result, ["Referenced by: Main.swift", "Referenced by: UI.swift", "References: File.swift"])
+        XCTAssertEqual(try SemanticIndex.neighbors(path: "Store.swift", paths: paths, chunks: chunks, limit: 1),
+                       ["Referenced by: Main.swift"])
+    }
+
     func testSemanticIndexFindsThreeLetterWordsInTheirPluralForms() {
         XCTAssertTrue(SemanticIndex.tokens("adds").contains("add"))
         XCTAssertTrue(SemanticIndex.tokens("log").isSubset(of: SemanticIndex.tokens("logs")))
@@ -566,6 +579,23 @@ final class GitHubAndCodeTests: XCTestCase {
         let limit = String(repeating: "a", count: 4_000)
         XCTAssertEqual(SemanticIndex.chunkRanges([limit, limit + "b", limit]), [0..<1, 2..<3])
         XCTAssertTrue(SemanticIndex.chunkRanges([]).isEmpty)
+    }
+
+    func testRelatedFilesUseOnlyIndexedPaths() async throws {
+        let fixture = try TestWorkspace()
+        defer { fixture.remove() }
+        let project = try TestWorkspace(root: fixture.root.appendingPathComponent("sources"))
+        let index = SemanticIndex(cacheDirectory: fixture.root.appendingPathComponent("cache"))
+        let status = await index.status(workspace: project.root)
+        guard status.embedding != "unavailable" else { throw XCTSkip("System word embeddings are unavailable.") }
+        try project.write("Formatter.swift", "struct Formatter { let value: String }\n")
+        try project.write("Display.swift", "let display = Formatter(value: \"hello\")\n")
+        let result = try await index.related(workspace: project.root, path: "./Formatter.swift", limit: 2)
+        XCTAssertTrue(result.contains("Display.swift"), result)
+        do {
+            _ = try await index.related(workspace: project.root, path: "../Formatter.swift", limit: 2)
+            XCTFail("Accepted unknown path")
+        } catch is SemanticIndexError {}
     }
 
     func testSemanticIndexRespectsGitIgnoresAndDropsNewlyIgnoredContents() async throws {

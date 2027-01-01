@@ -8,6 +8,7 @@ struct ProviderEditor: View {
 
     let provider: Provider
 
+    @State private var checking: LocalModel?
     @State private var key = ""
     @State private var found: [String] = []
     @State private var busy = false
@@ -49,6 +50,9 @@ struct ProviderEditor: View {
                                 Task { await model.refreshChoices() }
                             }
                         }
+                        Text("Check exact replies, JSON and file calls with synthetic requests. No files are read.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
                         ForEach(model.localModels) { local in
                             HStack {
                                 VStack(alignment: .leading, spacing: 2) {
@@ -60,6 +64,18 @@ struct ProviderEditor: View {
                                     }
                                 }
                                 Spacer()
+                                if let check = model.localCheck(for: local.name) {
+                                    Text("\(check.score)/3")
+                                        .monospacedDigit()
+                                        .help("Exact reply · JSON · File call")
+                                }
+                                if checking == local {
+                                    ProgressView().controlSize(.small)
+                                    Button("Cancel") { checking = nil }
+                                } else {
+                                    Button("Check model") { checking = local }
+                                        .disabled(checking != nil || model.hasActiveRuns)
+                                }
                                 if model.choice == ModelChoice(provider: .local, id: local.name) {
                                     Text("Selected")
                                         .font(.caption)
@@ -192,6 +208,19 @@ struct ProviderEditor: View {
             found = []
             notice = nil
         }
+        .task(id: checking) {
+            guard let entry = checking else { return }
+            notice = nil
+            defer { if !Task.isCancelled, checking == entry { checking = nil } }
+            do {
+                try await model.checkLocalModel(entry)
+            } catch is CancellationError {
+                return
+            } catch {
+                if !Task.isCancelled { notice = error.localizedDescription }
+            }
+        }
+        .onChange(of: settings.localURL) { checking = nil }
         .onChange(of: settings.key(for: provider)) {
             // A discovered list belongs to one account at one endpoint.
             found = []

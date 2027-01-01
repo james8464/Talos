@@ -45,7 +45,14 @@ class LocalModel(BaseHTTPRequestHandler):
             "UI replacement": ("write_file", {"path": "Fixture.swift", "old_text": "version = 2",
                                               "content": "version = 3"}),
         }
-        if last in calls:
+        if last.startswith("Return only these digits"):
+            message = {"content": last.split()[-1]}
+        elif last.startswith("Return a JSON object with one key value"):
+            message = {"content": json.dumps({"value": last.split(".")[0].split()[-1]})}
+        elif last.startswith("Call read_file once with path probe-"):
+            message = {"content": "", "tool_calls": [{"function": {
+                "name": "read_file", "arguments": {"path": last.split()[5].removesuffix(".")}}}]}
+        elif last in calls:
             name, arguments = calls[last]
             message = {"content": "", "tool_calls": [{"function": {"name": name, "arguments": arguments}}]}
         else:

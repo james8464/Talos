@@ -5,6 +5,7 @@ struct FanOutTask: Identifiable, Sendable {
     let label: String
     let task: String
     var specialist: Specialist? = nil
+    var after: [Int] = []
 }
 
 enum FanOutStatus: String, Sendable {
@@ -85,40 +86,47 @@ struct FanOutEngine {
             return FanOutOutcome(results: [], concurrency: 0, duration: 0,
                                  validationError: "fanout requires between 1 and 32 tasks per call.")
         }
+        // One-based references must point backwards. This rules out cycles
+        // before scheduling any provider request.
+        for (i, task) in tasks.enumerated() {
+            guard Set(task.after).count == task.after.count,
+                  task.after.allSatisfy({ $0 > 0 && $0 <= i }) else {
+                return FanOutOutcome(results: [], concurrency: 0, duration: 0,
+                                     validationError: "Each dependency must be a distinct earlier task number.")
+            }
+        }
         let limit = min(max(1, maxConcurrency), tasks.count)
         let results = await withTaskGroup(of: (Int, FanOutResult).self) { group in
-            var next = 0
-            var results: [(Int, FanOutResult)] = []
-            while next < limit, !Task.isCancelled {
-                let index = next
-                group.addTask { (index, await self.runTask(self.tasks[index])) }
-                next += 1
-            }
-            while let result = await group.next() {
-                results.append(result)
-                if next < tasks.count, !Task.isCancelled {
-                    let index = next
-                    group.addTask { (index, await self.runTask(self.tasks[index])) }
-                    next += 1
+            var waiting = Set(tasks.indices)
+            var finished = [Int: FanOutResult]()
+            var active = 0
+            while !waiting.isEmpty || active > 0 {
+                for i in tasks.indices where waiting.contains(i) && active < limit {
+                    let task = tasks[i]
+                    let inputs = task.after.compactMap { finished[$0 - 1] }
+                    guard Task.isCancelled || inputs.count == task.after.count else { continue }
+                    waiting.remove(i)
+                    if Task.isCancelled || inputs.contains(where: { $0.status != .succeeded }) {
+                        finished[i] = FanOutResult(
+                            id: task.id, label: task.label, task: task.task, status: .cancelled,
+                            summary: "", steps: [], usage: TokenUsage(prompt: 0, completion: 0, estimated: false),
+                            duration: 0, error: Task.isCancelled ? "Cancelled before starting." : "Prerequisite failed."
+                        )
+                        continue
+                    }
+                    // A dependency is an ordering constraint only. Never forward
+                    // a report to a different specialist or provider implicitly.
+                    group.addTask { (i, await self.runTask(task)) }
+                    active += 1
+                }
+                if let (index, result) = await group.next() {
+                    finished[index] = result
+                    active -= 1
                 }
             }
-            // A cancellation stops scheduling. Retain each queued task in the report.
-            for index in next..<tasks.count {
-                let task = tasks[index]
-                results.append((index, FanOutResult(
-                    id: task.id, label: task.label, task: task.task, status: .cancelled,
-                    summary: "", steps: [], usage: TokenUsage(prompt: 0, completion: 0, estimated: false),
-                    duration: 0, error: "Cancelled before starting."
-                )))
-            }
-            return results
+            return tasks.indices.compactMap { finished[$0] }
         }
-
-        return FanOutOutcome(
-            results: results.sorted { $0.0 < $1.0 }.map { $0.1 },
-            concurrency: limit,
-            duration: Date().timeIntervalSince(started)
-        )
+        return FanOutOutcome(results: results, concurrency: limit, duration: Date().timeIntervalSince(started))
     }
 
     private func runTask(_ task: FanOutTask) async -> FanOutResult {

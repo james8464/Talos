@@ -246,6 +246,22 @@ final class LongRunningStateTests: XCTestCase {
         XCTAssertEqual(ConversationBudget(window: nil, requestedOutput: 1024).window, 16_384)
     }
 
+    func testBudgetUsesUnusedSpaceFromShortResultsRegardlessOfOrder() throws {
+        let budget = ConversationBudget(window: 280, requestedOutput: 20)
+        let log = ChatMessage(role: .tool, text: String(repeating: "x", count: 400))
+        let ok = ChatMessage(role: .tool, text: "Done")
+        let answer = ChatMessage(role: .tool, text: "North", toolName: "ask_user")
+        for turns in [[log, ok, answer], [answer, ok, log]] {
+            XCTAssertEqual(try budget.request(turns), turns)
+        }
+        let veryLong = ChatMessage(role: .tool, text: String(repeating: "a", count: 800))
+        let clipped = try budget.request([veryLong, ok, answer])
+        XCTAssertEqual(clipped[1], ok)
+        XCTAssertEqual(clipped[2], answer)
+        XCTAssertTrue(clipped[0].text.contains("shortened"))
+        XCTAssertLessThanOrEqual(TokenEstimator.estimate(clipped), budget.input)
+    }
+
     func testFileCallMetadataIsBudgetedAndNeverSaved() throws {
         let result = ChatMessage(role: .tool, text: "Saved", toolName: "write_file")
         let write = ToolCall(name: "write_file", arguments: [
@@ -360,6 +376,40 @@ final class DelegationTests: XCTestCase {
                     enabledShell: false, enabledFileEdits: true, enabledComputerUse: false,
                     enabledWeb: false, enabledBrowser: false, enabledPlan: false,
                     skills: [], mcpTools: [], readOnly: true)
+    }
+
+    func testFanOutDependenciesBlockOnlyAffectedTasksAndRejectCycles() async throws {
+        let fixture = try TestWorkspace()
+        defer { fixture.remove() }
+        let tasks = [
+            FanOutTask(label: "start", task: "first"),
+            FanOutTask(label: "failed", task: "second", after: [1]),
+            FanOutTask(label: "skipped", task: "third", after: [1, 2]),
+            FanOutTask(label: "separate", task: "fourth", after: [1]),
+        ]
+        var called = [String]()
+        func run(_ batch: [FanOutTask]) async -> FanOutOutcome {
+            await FanOutEngine(tasks: batch, maxConcurrency: 3, maxSteps: 1,
+                               context: context(fixture), projectInstructions: nil) { messages in
+                let task = messages[1].text
+                called.append(task)
+                XCTAssertFalse(messages.contains { $0.text.contains("private report") })
+                if task == "second" { throw ToolError.message("offline") }
+                return ("private report", TokenUsage(prompt: 1, completion: 3, estimated: false))
+            }.run()
+        }
+        for invalid in [[0], [-1], [2], [1, 1]] {
+            var bad = tasks
+            bad[1].after = invalid
+            let result = await run(bad)
+            XCTAssertNotNil(result.validationError)
+            XCTAssertTrue(called.isEmpty)
+        }
+        let result = await run(tasks)
+        XCTAssertEqual(result.results.map(\.status), [.succeeded, .failed, .cancelled, .succeeded])
+        XCTAssertEqual(called.first, "first")
+        XCTAssertEqual(called.count, 3)
+        XCTAssertFalse(called.contains("third"))
     }
 
     func testFanOutCancellationPreservesRunningAndQueuedTaskIdentities() async throws {

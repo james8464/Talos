@@ -1,6 +1,56 @@
 {
   "sourceLanguage" : "en",
   "strings" : {
+    "Choose an available model on this Mac." : {
+      "localizations" : {
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Choisissez un modèle disponible sur ce Mac."
+          }
+        }
+      }
+    },
+    "Passed model checks" : {
+      "localizations" : {
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Vérifications réussies"
+          }
+        }
+      }
+    },
+    "Check exact replies, JSON and file calls with synthetic requests. No files are read." : {
+      "localizations" : {
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Vérifiez les réponses exactes, le JSON et les appels de fichiers avec des requêtes fictives. Aucun fichier ne sera lu."
+          }
+        }
+      }
+    },
+    "Exact reply · JSON · File call" : {
+      "localizations" : {
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Réponse exacte · JSON · Appel de fichier"
+          }
+        }
+      }
+    },
+    "Check model" : {
+      "localizations" : {
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Vérifier le modèle"
+          }
+        }
+      }
+    },
     "Chronicle couldn’t read or save suggestions. Check the file in Application Support before clearing this list." : {
       "localizations" : {
         "fr" : {

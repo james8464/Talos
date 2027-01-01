@@ -1,4 +1,5 @@
 import Foundation
+import TalosToolParser
 
 struct OllamaModelInfo: Equatable, Sendable {
     let capabilities: [String]
@@ -275,5 +276,54 @@ enum TalosError: LocalizedError {
         switch self {
         case .message(let value): return value
         }
+    }
+}
+
+/// Synthetic checks only. Never pass a generated call to a tool runner.
+struct LocalModelCheck: Equatable {
+    let exact: Bool
+    let structured: Bool
+    let fileCall: Bool
+    var score: Int { [exact, structured, fileCall].filter { $0 }.count }
+
+    static func evaluate(_ answers: [String], challenge: String) -> Self {
+        guard answers.count == 3 else { return Self(exact: false, structured: false, fileCall: false) }
+        let object = try? JSONSerialization.jsonObject(with: Data(answers[1].utf8))
+        let parsed = ToolParser.extractAll(from: answers[2])
+        let call = parsed.calls.first
+        return Self(
+            exact: answers[0].trimmingCharacters(in: .whitespacesAndNewlines) == challenge,
+            structured: object as? [String: String] == ["value": challenge],
+            fileCall: parsed.calls.count == 1 && parsed.rejectedCallCount == 0 &&
+                call?.name == "read_file" && call?.arguments.count == 1 &&
+                call?.string("path") == "probe-\(challenge).txt"
+        )
+    }
+}
+
+extension OllamaClient {
+    func checkModel(_ name: String, onUsage: (TokenUsage) async -> Void) async throws -> LocalModelCheck {
+        let value = String(Int.random(in: 100000...999999))
+        let prompts = [
+            "Return only these digits with no other text: \(value)",
+            "Return a JSON object with one key value and string value \(value). No Markdown.",
+            "Call read_file once with path probe-\(value).txt. Do not answer in prose."
+        ]
+        var answers = [String]()
+        for (index, prompt) in prompts.enumerated() {
+            try Task.checkCancellation()
+            let settings = GenerationSettings(temperature: 0, maxTokens: 256, reasoning: nil, keepAlive: "5m",
+                                              fileTools: index == 2 ? .readOnly : .disabled)
+            var text = ""
+            for try await event in stream(model: name, messages: [ChatMessage(role: .user, text: prompt)], settings: settings) {
+                switch event {
+                case .text(let chunk): text += chunk
+                case .usage(let usage): await onUsage(usage)
+                }
+            }
+            try Task.checkCancellation()
+            answers.append(text)
+        }
+        return LocalModelCheck.evaluate(answers, challenge: value)
     }
 }

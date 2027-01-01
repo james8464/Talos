@@ -159,6 +159,42 @@ final class AppModel: ObservableObject {
     @Published private var localMetadata: (choice: ModelChoice, endpoint: String, info: OllamaModelInfo)?
 
     private var localCatalogEndpoint: String?
+    @Published private var localChecks: [LocalModel: LocalModelCheck] = [:]
+
+    func localCheck(for name: String) -> LocalModelCheck? {
+        guard localCatalogEndpoint == settings.localURL, !localChecks.isEmpty,
+              let entry = localModels.first(where: { $0.name == name }) else { return nil }
+        return localChecks[entry]
+    }
+
+    func checkLocalModel(_ entry: LocalModel) async throws {
+        let endpoint = settings.localURL
+        let target = ModelChoice(provider: .local, id: entry.name)
+        let revision = catalogRevision
+        guard localCatalogEndpoint == endpoint, localModels.contains(entry),
+              managedPolicy?.allows(choice: target) != false,
+              let url = URL(string: endpoint), ChatTitle.isLoopback(url) else {
+            throw ToolError.message(String(localized: "Choose an available model on this Mac."))
+        }
+        let check = try await OllamaClient(baseURL: url).checkModel(entry.name) { usage in
+            await MainActor.run {
+                self.usage.record(usage, provider: .local, model: entry.name, sessionID: nil)
+            }
+        }
+        try Task.checkCancellation()
+        guard revision == catalogRevision, settings.localURL == endpoint, localModels.contains(entry),
+              managedPolicy?.allows(choice: target) != false else { throw CancellationError() }
+        localChecks[entry] = check
+    }
+
+    var suggestedLocalModel: ModelChoice? {
+        guard choice.provider == .local, !localChecks.isEmpty, localCatalogEndpoint == settings.localURL else { return nil }
+        let score = localCheck(for: choice.id)?.score ?? 0
+        guard score < 3 else { return nil }
+        return localModels.lazy.filter { self.localChecks[$0]?.score == 3 }
+            .map { ModelChoice(provider: .local, id: $0.name) }
+            .first { self.choices.contains($0) && self.managedPolicy?.allows(choice: $0) != false }
+    }
 
     func isSmallModel(_ target: ModelChoice) -> Bool {
         guard target.provider == .local else { return ModelSizeHint.isSmall(id: target.id) }
@@ -1663,6 +1699,8 @@ final class AppModel: ObservableObject {
             let client = OllamaClient(baseURL: URL(string: settings.localURL) ?? URL(string: Provider.local.defaultBaseURL)!)
             let models = try await client.models()
             guard revision == catalogRevision else { return }
+            if localCatalogEndpoint != catalogEndpoint { localChecks.removeAll() }
+            else if !localChecks.isEmpty { localChecks = localChecks.filter { models.contains($0.key) } }
             localCatalogEndpoint = catalogEndpoint
             localModels = models.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
             next += localModels.map { ModelChoice(provider: .local, id: $0.name) }
@@ -4343,9 +4381,21 @@ final class AppModel: ObservableObject {
                         routes[specialist.name] = try specialistCompletion(specialist, sessionID: sessionID)
                     }
                 } catch { return .fail(error.localizedDescription) }
+                var after: [Int] = []
+                if let raw = object["after"] {
+                    guard let numbers = raw.array, numbers.count <= tasks.count else {
+                        return .fail("after must list earlier task numbers.")
+                    }
+                    for number in numbers {
+                        guard case .number(let value) = number, let index = Int(exactly: value) else {
+                            return .fail("after requires whole task numbers.")
+                        }
+                        after.append(index)
+                    }
+                }
                 tasks.append(FanOutTask(
                     label: label?.isEmpty == false ? label! : String(text.prefix(40)),
-                    task: text, specialist: specialist
+                    task: text, specialist: specialist, after: after
                 ))
             }
         }

@@ -89,6 +89,8 @@ extension WindowProbe {
         try await editField("Server", endpoint)
         guard settings.localURL == endpoint else { throw Failure("Local endpoint restoration") }
         try await press("Refresh")
+        try await press("Check model")
+        try await wait("Local model diagnostics") { model.localCheck(for: "fixture:2b")?.score == 3 }
         try await press("Use")
         _ = try await expect("Selected")
         guard model.choice == ModelChoice(provider: .local, id: "fixture:2b") else {

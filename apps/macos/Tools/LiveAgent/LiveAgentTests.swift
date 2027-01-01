@@ -225,6 +225,15 @@ struct LiveAgent {
               let id = model.selectedID else {
             throw Failure("Unexpected provider, settings or workspace.")
         }
+        if mode == "calibrate" {
+            guard let local = model.localModels.first(where: { $0.name == name }) else { throw Failure("Missing model") }
+            try await model.checkLocalModel(local)
+            guard let check = model.localCheck(for: name), model.selected?.messages.isEmpty == true else {
+                throw Failure("Missing or intrusive calibration")
+            }
+            print("Model check \(name): exact \(check.exact), JSON \(check.structured), file call \(check.fileCall)")
+            return
+        }
         if benchmark {
             let task = try String(contentsOf: home.appendingPathComponent("task"), encoding: .utf8)
             let accepted = await model.submitFromComposer(task, attachments: [], sessionID: id)

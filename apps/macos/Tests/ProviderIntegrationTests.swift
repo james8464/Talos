@@ -118,6 +118,19 @@ private final class ProviderFixture {
 }
 
 final class ProviderIntegrationTests: XCTestCase {
+    func testCalibrationRequiresExactResponsesAndUnambiguousRead() {
+        let call = #"<tool>{"name":"read_file","path":"probe-123456.txt"}</tool>"#
+        let valid = ["123456\n", #"{"value":"123456"}"#, call]
+        func check(_ answers: [String]) -> Int {
+            LocalModelCheck.evaluate(answers, challenge: "123456").score
+        }
+        XCTAssertEqual(check(valid), 3)
+        XCTAssertEqual(check([]), 0)
+        XCTAssertEqual(check(["Answer 123456", #"{"value":123456}"#, call + call]), 0)
+        XCTAssertEqual(check(["", "", call.replacingOccurrences(of: "read_file", with: "write_file")]), 0)
+        XCTAssertEqual(check(["", "", call.replacingOccurrences(of: "123456", with: "654321")]), 0)
+    }
+
     func testSmallModelHintPrefersMetadataAndRequiresAnExplicitSize() {
         XCTAssertTrue(ModelSizeHint.isSmall(id: "private", reported: "  8000 M "))
         XCTAssertTrue(ModelSizeHint.isSmall(id: "private", reported: "", catalog: "1.9B"))

@@ -414,26 +414,33 @@ struct ConversationBudget {
     /// retaining both the beginning and final diagnostics of large outputs.
     func request(_ messages: [ChatMessage], receipts: [UUID: NativeFileReceipt] = [:]) throws -> [ChatMessage] {
         var remaining = input - 4 * messages.count
-        var results = 0
-        for message in messages {
-            if message.role == .tool && message.toolName != "ask_user" { results += 1 }
-            else { remaining -= TokenEstimator.estimate(message.text) }
+        var results: [(index: Int, cost: Int)] = []
+        for (i, message) in messages.enumerated() {
+            let cost = TokenEstimator.estimate(message.text)
+            if message.role == .tool && message.toolName != "ask_user" {
+                results.append((i, cost))
+            } else {
+                remaining -= cost
+            }
         }
         guard remaining >= 0 else { throw overflow }
         var turns = messages
-        // Answers are user instructions, even though the provider receives
-        // them as the result of the ask_user tool.
-        for i in turns.indices where turns[i].role == .tool && turns[i].toolName != "ask_user" {
-            let allowance = remaining / results
-            let text = turns[i].text
-            if TokenEstimator.estimate(text) > allowance {
-                guard allowance >= 64 else { throw overflow }
-                let marker = "\n[… tool output shortened for context …]\n"
-                let side = (allowance * 4 - marker.count) / 2
-                turns[i].text = String(text.prefix(side)) + marker + text.suffix(side)
+        // Allocate small receipts first. A large early result should never be
+        // clipped simply because many short tool replies follow it.
+        results.sort { $0.cost == $1.cost ? $0.index < $1.index : $0.cost < $1.cost }
+        for (offset, item) in results.enumerated() {
+            let allowance = remaining / (results.count - offset)
+            if item.cost <= allowance {
+                remaining -= item.cost
+                continue
             }
-            remaining -= TokenEstimator.estimate(turns[i].text)
-            results -= 1
+            guard allowance >= 64 else { throw overflow }
+            let marker = "\n[… tool output shortened for context …]\n"
+            let side = (allowance * 4 - marker.count) / 2
+            let text = turns[item.index].text
+            let clipped = String(text.prefix(side)) + marker + text.suffix(side)
+            turns[item.index].text = clipped
+            remaining -= TokenEstimator.estimate(clipped)
         }
         // Keep the textual results even when prior calls no longer fit.
         if !receipts.isEmpty {
