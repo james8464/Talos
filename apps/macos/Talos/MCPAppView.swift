@@ -79,7 +79,7 @@ struct MCPAppView: View {
     }
 }
 
-private struct MCPWebView: NSViewRepresentable {
+struct MCPWebView: NSViewRepresentable {
     let html: String
     let title: String
     let reloadToken: Int
@@ -106,7 +106,7 @@ private struct MCPWebView: NSViewRepresentable {
         configuration.preferences.isElementFullscreenEnabled = false
 
         let controller = WKUserContentController()
-        controller.add(context.coordinator, name: "talos")
+        controller.addScriptMessageHandler(context.coordinator, contentWorld: .page, name: "talos")
         controller.addUserScript(WKUserScript(
             source: Self.frameSandboxScript,
             injectionTime: .atDocumentStart,
@@ -165,32 +165,16 @@ private struct MCPWebView: NSViewRepresentable {
 
     private static let bridgeScript = """
     window.talos = {
-        _seq: 0,
-        _pending: {},
-        callTool(name, args) {
-            return new Promise((resolve, reject) => {
-                const id = ++this._seq;
-                this._pending[id] = { resolve: resolve, reject: reject };
-                window.webkit.messageHandlers.talos.postMessage({
-                    type: "callTool", id: id, name: name, arguments: args || {}
-                });
+        async callTool(name, args = {}) {
+            return window.webkit.messageHandlers.talos.postMessage({
+                type: "callTool", name, arguments: args ?? {}
             });
-        }
-    };
-    window.__talosResolve = function(id, payload) {
-        const entry = window.talos._pending[id];
-        if (!entry) { return; }
-        delete window.talos._pending[id];
-        if (payload && payload.ok) {
-            entry.resolve(payload.result);
-        } else {
-            entry.reject(new Error((payload && payload.error) || "Tool call failed"));
         }
     };
     """
 
     @MainActor
-    final class Coordinator: NSObject, WKScriptMessageHandler, WKNavigationDelegate, WKUIDelegate {
+    final class Coordinator: NSObject, WKScriptMessageHandlerWithReply, WKNavigationDelegate, WKUIDelegate {
         let title: String
         let onStateChange: @MainActor (Bool) -> Void
         let onFailure: @MainActor (String) -> Void
@@ -212,38 +196,36 @@ private struct MCPWebView: NSViewRepresentable {
 
         func userContentController(
             _: WKUserContentController,
-            didReceive message: WKScriptMessage
+            didReceive message: WKScriptMessage,
+            replyHandler: @escaping (Any?, String?) -> Void
         ) {
-            let frameURL = message.frameInfo.request.url?.absoluteString
-            let mainURL = webView?.url?.absoluteString
-            guard frameURL == nil || frameURL == mainURL else { return }
-            guard message.name == "talos",
-                  message.frameInfo.isMainFrame,
+            // WebKit binds each reply to the originating document, including
+            // across reloads. Never resolve a recycled ID in the current page.
+            guard let webView, message.webView === webView,
+                  message.frameInfo.request.url == nil || message.frameInfo.request.url == webView.url,
+                  message.frameInfo.isMainFrame, message.name == "talos",
                   let body = message.body as? [String: Any],
                   body["type"] as? String == "callTool",
-                  let id = body["id"] as? NSNumber,
                   let name = body["name"] as? String,
-                  !name.isEmpty,
-                  name.count <= 128 else {
-                return
-            }
-            let arguments = body["arguments"] as? [String: Any] ?? [:]
-            guard let encoded = try? JSONSerialization.data(withJSONObject: arguments),
+                  !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                  name.count <= 128,
+                  let arguments = body["arguments"] as? [String: Any],
+                  JSONSerialization.isValidJSONObject(arguments),
+                  let encoded = try? JSONSerialization.data(withJSONObject: arguments),
                   encoded.count <= 256_000 else {
+                replyHandler(nil, "Invalid tool request")
                 return
             }
+            let token = reloadToken
             Task { @MainActor in
-                let result = await onToolCall(name, arguments)
-                let payload: [String: Any]
-                switch result {
-                case .success(let text):
-                    payload = ["ok": true, "result": text]
-                case .failure(let error):
-                    payload = ["ok": false, "error": error.localizedDescription]
+                guard token == reloadToken else {
+                    replyHandler(nil, "App reloaded")
+                    return
                 }
-                guard let data = try? JSONSerialization.data(withJSONObject: payload),
-                      let json = String(data: data, encoding: .utf8) else { return }
-                _ = try? await webView?.evaluateJavaScript("window.__talosResolve(\(id.intValue), \(json));")
+                switch await onToolCall(name, arguments) {
+                case .success(let text): replyHandler(text, nil)
+                case .failure(let error): replyHandler(nil, error.localizedDescription)
+                }
             }
         }
 

@@ -2,6 +2,36 @@
 import SwiftUI
 
 extension WindowProbe {
+    func appBridge() async throws {
+        let html = """
+        <script>
+        (async () => {
+          let failures = 0;
+          for (const pair of [["", {}], ["bad", []], ["bad", {x: "a".repeat(256001)}], ["denied", {}]]) {
+            try { await talos.callTool(...pair) } catch { failures++ }
+          }
+          const replies = await Promise.all([talos.callTool("slow"), talos.callTool("fast")]);
+          await talos.callTool("done", { failures, replies });
+        })();
+        </script>
+        """
+        var calls = [String]()
+        var valid = false
+        try await show(MCPWebView(html: html, title: "Synthetic app", reloadToken: 0,
+                                  onStateChange: { _ in }, onFailure: { _ in calls.append("failed") }) { name, args in
+            calls.append(name)
+            if name == "denied" { return .failure(Failure("Denied")) }
+            if name == "slow" { try? await Task.sleep(for: .milliseconds(100)) }
+            if name == "done" {
+                valid = args["failures"] as? Int == 4 && args["replies"] as? [String] == ["slow", "fast"]
+            }
+            return .success(name)
+        })
+        try await wait("web app tool replies") { calls.contains("done") }
+        guard valid, calls == ["denied", "slow", "fast", "done"] else { throw Failure("Web app bridge mismatch") }
+        print("PASS native WebKit tool replies, invalid payloads, rejections and concurrent calls")
+    }
+
     func toolDialogs() async throws {
         guard model.choice.provider == .local, model.settings.localURL == "http://127.0.0.1:" + CommandLine.arguments[2] else {
             throw Failure("The dialog tests require the isolated provider")

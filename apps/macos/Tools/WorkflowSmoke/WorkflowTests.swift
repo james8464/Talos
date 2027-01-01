@@ -51,6 +51,7 @@ struct Workflows {
         try await ui.toolDialogs()
         try await ui.gitHubWorkflows()
         try await ui.providerWorkflows()
+        try await ui.appBridge()
     }
 }
 
