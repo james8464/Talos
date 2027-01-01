@@ -689,7 +689,44 @@ struct ModelCapabilities: Equatable {
     }
 }
 
+/// Recognize explicit output constraints. Never extract values from prose.
+enum LocalReplyFormat: Equatable {
+    case json, digits(Int)
+
+    static func requested(in request: String) -> Self? {
+        let text = request.suffix(1200).lowercased()
+        let verb = #"(?:^|[.!?\n]\s*)(?:please\s+)?(?:return|reply with|respond with|output)\s+"#
+        if text.range(of: verb + #"(?:only (?:valid )?json|(?:valid )?json only)\s*(?:[.!]|$)"#,
+                      options: .regularExpression) != nil { return .json }
+        let pattern = verb + #"(?:only|exactly) (?:its |the |these )?([a-z]+|[0-9]{1,2}) digits\b"#
+        guard let regex = try? NSRegularExpression(pattern: pattern),
+              let match = regex.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)),
+              let range = Range(match.range(at: 1), in: text) else { return nil }
+        let number = String(text[range])
+        let words = ["zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten"]
+        guard let count = Int(number) ?? words.firstIndex(of: number), (1...64).contains(count) else { return nil }
+        return .digits(count)
+    }
+
+    func validated(_ reply: String) -> String? {
+        var text = reply.trimmingCharacters(in: .whitespacesAndNewlines)
+        if text.hasSuffix("\n```"), let start = text.firstIndex(of: "\n"),
+           ["```", self == .json ? "```json" : "```text"].contains(String(text[..<start]).lowercased()) {
+            text = String(text[start...].dropLast(4)).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        switch self {
+        case .json:
+            guard (try? JSONSerialization.jsonObject(with: Data(text.utf8))) != nil else { return nil }
+        case .digits(let count):
+            if text.hasPrefix("`"), text.hasSuffix("`") { text = String(text.dropFirst().dropLast()) }
+            guard text.utf8.count == count, text.utf8.allSatisfy({ (48...57).contains($0) }) else { return nil }
+        }
+        return text
+    }
+}
+
 struct GenerationSettings {
+    var localJSON = false
     var temperature: Double
     var maxTokens: Int
     var reasoning: String?

@@ -118,6 +118,21 @@ private final class ProviderFixture {
 }
 
 final class ProviderIntegrationTests: XCTestCase {
+    func testExplicitLocalOutputConstraintsPreserveAmbiguousReplies() {
+        XCTAssertEqual(LocalReplyFormat.requested(in: "Read it. Return only its six digits."), .digits(6))
+        XCTAssertEqual(LocalReplyFormat.requested(in: "Output exactly 10 digits"), .digits(10))
+        XCTAssertNil(LocalReplyFormat.requested(in: "Never return only JSON."))
+        XCTAssertNil(LocalReplyFormat.requested(in: "Output only 0 digits"))
+        XCTAssertEqual(LocalReplyFormat.requested(in: "Please respond with JSON only."), .json)
+        XCTAssertEqual(LocalReplyFormat.json.validated("```json\n[1]\n```"), "[1]")
+        XCTAssertNil(LocalReplyFormat.json.validated("No: [1]"))
+        XCTAssertNil(LocalReplyFormat.json.validated("{} {}"))
+        XCTAssertEqual(LocalReplyFormat.digits(4).validated("`0012`"), "0012")
+        for invalid in ["Not 0012", "-1234", "١٢٣٤", "123", "1234 or 5678"] {
+            XCTAssertNil(LocalReplyFormat.digits(4).validated(invalid))
+        }
+    }
+
     func testCalibrationRequiresExactResponsesAndUnambiguousRead() {
         let call = #"<tool>{"name":"read_file","path":"probe-123456.txt"}</tool>"#
         let valid = ["123456\n", #"{"value":"123456"}"#, call]

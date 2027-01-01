@@ -20,7 +20,7 @@ with tempfile.TemporaryDirectory() as temp:
     # Build once, then give every case an independent home, defaults and process.
     groups = {
         "media": ["image", "pdf"],
-        "suite": ["plain", "edit", "project"],
+        "suite": ["plain", "edit", "project", "json"],
         "transports": ["chat-api", "responses-api", "messages-api"],
         "workflows": ["side", "review", "plan", "skill", "ask", "steer", "goal"],
     }

@@ -1,4 +1,24 @@
-import Foundation
+import AppKit
+
+enum ProjectPreview {
+    case image(NSImage)
+    case text(String)
+    case unavailable
+
+    nonisolated static func load(_ url: URL, root: URL) -> Self {
+        guard WorkspacePath.contains(url, in: root),
+              let attributes = try? url.resolvingSymlinksInPath().resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]),
+              attributes.isRegularFile == true, let size = attributes.fileSize,
+              size <= 10_000_000, let handle = try? FileHandle(forReadingFrom: url) else { return .unavailable }
+        defer { try? handle.close() }
+        // EOF before any bytes is reported as nil, including for a new empty file.
+        guard let bytes = try? (handle.read(upToCount: size + 1) ?? Data()), bytes.count == size else { return .unavailable }
+        if bytes.isEmpty { return .text("") }
+        if let image = NSImage(data: bytes) { return .image(image) }
+        if bytes.count <= 500_000, let text = String(data: bytes, encoding: .utf8) { return .text(text) }
+        return .unavailable
+    }
+}
 
 struct FileNode: Identifiable, Hashable, Sendable {
     let url: URL

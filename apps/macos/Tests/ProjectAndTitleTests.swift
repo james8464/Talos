@@ -2,6 +2,25 @@ import XCTest
 import TalosToolParser
 
 final class ProjectAndTitleTests: XCTestCase {
+    func testPreviewDistinguishesEmptyFilesFromMissingOrOutsideFiles() throws {
+        let fixture = try TestWorkspace()
+        defer { fixture.remove() }
+        let root = fixture.root.appendingPathComponent("inside")
+        let file = root.appendingPathComponent("preview.txt")
+        try fixture.write("inside/preview.txt", "")
+        guard case .text("") = ProjectPreview.load(file, root: root) else { return XCTFail("Empty file unavailable") }
+        try fixture.write("inside/preview.txt", "sample")
+        guard case .text("sample") = ProjectPreview.load(file, root: root) else { return XCTFail("Text missing") }
+        try fixture.write("outside.txt", "private")
+        try FileManager.default.createSymbolicLink(at: root.appendingPathComponent("link"),
+                                                  withDestinationURL: fixture.root.appendingPathComponent("outside.txt"))
+        for path in ["link", "../outside.txt", "missing"] {
+            guard case .unavailable = ProjectPreview.load(root.appendingPathComponent(path), root: root) else {
+                return XCTFail("Unexpected preview for \(path)")
+            }
+        }
+    }
+
     func testInstructionPrecedenceAndBoundedContent() throws {
         let fixture = try TestWorkspace()
         defer { fixture.remove() }

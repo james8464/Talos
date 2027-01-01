@@ -1,4 +1,10 @@
 import ast
+import contextlib
+import io
+import json
+from pathlib import Path
+import tempfile
+from compare import compare
 import re
 import unittest
 from bench import cases, fixture, grade
@@ -28,6 +34,25 @@ class BenchTests(unittest.TestCase):
         for text in ("import os", "2**999999999", "1/0", "open('x')", "return max(0, gross - discount)",
                      "max(0, gross - discount) if True else open('x')", "a" * 99999, "().real", "[1]*99999999"):
             self.assertEqual(grade(case, text), "invalid")
+
+    def test_comparison_pairs_by_fixture_and_rejects_invalid_timings(self):
+        rows = [dict(client="talos", model="model", revision="test", kind="repair", name=str(i),
+                     fixture=str(i), requested=2, seconds=i, status="passed") for i in range(2)]
+        with tempfile.TemporaryDirectory() as temp, contextlib.redirect_stdout(io.StringIO()) as output:
+            first, second = (Path(temp) / name for name in ("first", "second"))
+            first.write_text("\n".join(map(json.dumps, rows)))
+            rows[0]["status"] = "invalid"
+            second.write_text("\n".join(map(json.dumps, reversed(rows))))
+            compare([first, second])
+            self.assertIn("1 lost passes, 1 passed both", output.getvalue())
+            for change in ({"seconds": -1}, {"seconds": float("nan")}, {"requested": 3},
+                           {"fixture": "other"}, {"revision": "different"}):
+                second.write_text("\n".join(map(json.dumps, [rows[0], dict(rows[1], **change)])))
+                with self.assertRaises(ValueError):
+                    compare([first, second])
+            second.write_text("")
+            with self.assertRaises(ValueError):
+                compare([second])
 
     def test_alternative_solution(self):
         case = list(cases())[0]

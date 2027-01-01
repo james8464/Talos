@@ -149,3 +149,9 @@ benchmark-test:
 
 benchmark: benchmark-test $(if $(filter talos,$(BENCH_CLIENT)),build)
 	python3 -B apps/macos/Tools/Benchmark/bench.py --client "$(BENCH_CLIENT)" $(if $(BENCH_MODEL),--model "$(BENCH_MODEL)") --limit "$(BENCH_LIMIT)" --output "$(BENCH_OUTPUT)"
+
+.PHONY: agent-soak
+SOAK_SECONDS ?= 3600
+SOAK_CYCLES ?= 50
+agent-soak: build
+	python3 -B apps/macos/Tools/AgentSmoke/soak.py --seconds "$(SOAK_SECONDS)" --cycles "$(SOAK_CYCLES)"

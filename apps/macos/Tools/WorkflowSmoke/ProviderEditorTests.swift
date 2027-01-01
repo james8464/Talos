@@ -51,7 +51,7 @@ extension WindowProbe {
         print("PASS provider selection, credential changes, model discovery and stale selection protection")
     }
 
-    private func editField(_ label: String, _ value: String) async throws {
+    func editField(_ label: String, _ value: String) async throws {
         let field = try await expect(label, role: "AXTextField", enabled: true).element
         _ = AXUIElementSetAttributeValue(field, kAXFocusedAttribute as CFString, kCFBooleanTrue)
         guard AXUIElementSetAttributeValue(field, kAXValueAttribute as CFString, value as CFString) == .success ||

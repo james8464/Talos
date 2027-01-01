@@ -168,7 +168,7 @@ enum ToolDiscovery {
 }
 
 enum ToolPrompt {
-    static func system(context: ToolContext) -> String {
+    static func system(context: ToolContext, nativeFiles: Bool = false) -> String {
         var lines = [
             "Answer directly when the request needs no external action or information. Do not run tools to repeat an answer.",
             "Use tools when you need to inspect files, run commands, edit code, search the web, make a plan, or control the desktop.",
@@ -196,18 +196,25 @@ enum ToolPrompt {
             lines.append("- terminal: {\"action\":\"run\"|\"send\"|\"read\"|\"interrupt\"|\"close\", ...} Use a persistent interactive zsh session. run takes command and timeout_seconds and keeps cwd, environment, and shell state between calls; send writes raw input for REPLs; read returns unread output; interrupt sends Ctrl-C; close ends the session.")
         }
         if context.enabledFileEdits {
-            lines.append("- read_file: {\"path\":\"...\",\"start_line\":1,\"end_line\":200} Read text. For long lines use the returned start_line and start_byte (1-based UTF-8 offset in that line).")
-            lines.append("- list_files: {\"path\":\".\",\"depth\":2,\"limit\":200} List workspace files. Directory listings and text searches respect Git ignores inside repositories.")
-            if context.readOnly || context.sandbox == .readOnly {
-                lines.append("- search_files: {\"query\":\"...\",\"path\":\".\",\"glob\":\"*.swift\",\"limit\":100} Search text files using a basic regular expression. Set literal=true for exact text or ignore_case=true to ignore case.")
-                lines.append("- view_image: {\"path\":\"...\"} Attach an image or PDF from disk for viewing.")
+            let writable = !context.readOnly && context.sandbox != .readOnly
+            if nativeFiles {
+                lines.append("Use native read_file, list_files and search_files for workspace text. Listings and searches respect Git ignores.")
+                if writable {
+                    lines.append("Use native write_file with a unique old_text for a partial edit, or apply_patch for unified diffs.")
+                }
             } else {
-                lines.append("- write_file: {\"path\":\"...\",\"content\":\"...\"} Write an entire text file. Add \"old_text\":\"exact existing snippet\" to replace only that unique match with content in a workspace file up to 256 KiB. Include sufficient context for a unique match.")
-                lines.append("- create_document: {\"path\":\"notes/plan.md\",\"content\":\"...\",\"format\":\"md\"} Create a document from scratch (md, txt, html, csv, json, rtf, docx).")
+                lines.append("- read_file: {\"path\":\"...\",\"start_line\":1,\"end_line\":200} Read text. For long lines use the returned start_line and start_byte (1-based UTF-8 offset in that line).")
+                lines.append("- list_files: {\"path\":\".\",\"depth\":2,\"limit\":200} List workspace files. Directory listings and text searches respect Git ignores inside repositories.")
                 lines.append("- search_files: {\"query\":\"...\",\"path\":\".\",\"glob\":\"*.swift\",\"limit\":100} Search text files using a basic regular expression. Set literal=true for exact text or ignore_case=true to ignore case.")
-                lines.append("- view_image: {\"path\":\"...\"} Attach an image or PDF from disk for viewing.")
-                lines.append("- apply_patch: {\"patch\":\"...\"} Apply a unified diff inside the workspace.")
+                if writable {
+                    lines.append("- write_file: {\"path\":\"...\",\"content\":\"...\"} Write an entire text file. Add \"old_text\":\"exact existing snippet\" to replace only that unique match with content in a workspace file up to 256 KiB. Include sufficient context for a unique match.")
+                    lines.append("- apply_patch: {\"patch\":\"...\"} Apply a unified diff inside the workspace.")
+                }
             }
+            if writable {
+                lines.append("- create_document: {\"path\":\"notes/plan.md\",\"content\":\"...\",\"format\":\"md\"} Create a document from scratch (md, txt, html, csv, json, rtf, docx).")
+            }
+            lines.append("- view_image: {\"path\":\"...\"} Attach an image or PDF from disk for viewing.")
         }
         if context.enabledComputerUse {
             lines.append("- computer: {\"action\":\"screenshot\"|\"frontmost_app\"|\"list_windows\"|\"move\"|\"click\"|\"drag\"|\"type\"|\"key\"|\"scroll\"|\"activate_app\"|\"open_url\", ...} Control the Mac. Screenshot takes display and optionally region_x, region_y, region_width, region_height in global desktop points. Use a tight region for small controls. Use integer coordinates and dimensions. Move/click/drag take x,y, drag also takes end_x,end_y and optional duration_ms. Click accepts click_count from 1 to 3. Supply capture_id to interpret points as pixels from that screenshot. Click/drag accept left, right, or middle button and modifiers (e.g. shift+alt). Scroll takes dx,dy and optional x,y. Always specify expected_app (name or bundle ID) for key and type. For keyboard input use {\"action\":\"key\",\"key\":\"cmd+shift+p\",\"expected_app\":\"bundle ID\"} or {\"action\":\"type\",\"text\":\"...\",\"expected_app\":\"bundle ID\"}. Activate the intended app first and wait for confirmation.")

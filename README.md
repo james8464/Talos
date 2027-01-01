@@ -198,8 +198,24 @@ in isolated temporary homes. They do not authenticate to hosted model services.
 `make agent-media` tests a vision model with random digits drawn into a PNG
 and an image-only PDF. It also checks whether replacing either file prevents
 the changed pixels from being replayed under the saved fingerprint.
-Run `make agent-all LIVE_MODEL=gemma4:12b` to exercise all 14 cases serially.
+Run `make agent-all LIVE_MODEL=gemma4:12b` to exercise all 16 cases serially,
+including a chat-only JSON response checked against an exact field and string value.
 The driver pins the compiled app library for the duration of the run.
+
+For a longer test, `make agent-soak SOAK_SECONDS=3600` repeats complete stress
+and recovery batches against a pinned build. It finishes the last batch and
+stops on any error. Peak child memory includes compilation and helper processes.
+This measures repeated relaunches. It does not measure a single process's memory
+growth during a continuous conversation.
+
+See the [100-task comparison guide](apps/macos/Tools/Benchmark/README.md)
+for fixture design, local Talos and CLI commands, and scoring limitations.
+
+In Settings → Providers → Local, **Check model** sends three synthetic prompts to
+a loopback server. Talos checks exact replies, JSON and a file-read request
+without executing the request. A passing model can be suggested in the picker.
+You decide whether to switch. Results are temporary and specific to the endpoint
+and model listing. Passing these checks cannot predict performance on larger tasks.
 
 `make agent-title` runs separately on a Mac with an available Apple on-device
 language model. It requires a nonempty chat title with all fallback providers

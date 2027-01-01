@@ -255,13 +255,7 @@ struct ProjectBrowserView: View {
 private struct FilePreview: View {
     let url: URL?
     let root: URL
-    @State private var preview: Preview?
-
-    private enum Preview {
-        case image(NSImage)
-        case text(String)
-        case unavailable
-    }
+    @State private var preview: ProjectPreview?
 
     var body: some View {
         Group {
@@ -274,7 +268,7 @@ private struct FilePreview: View {
                             preview = nil
                             let workspace = root
                             let result = await Task.detached(priority: .userInitiated) {
-                                Self.load(url, root: workspace)
+                                ProjectPreview.load(url, root: workspace)
                             }.value
                             if !Task.isCancelled { preview = result }
                         }
@@ -363,18 +357,6 @@ private struct FilePreview: View {
                 )
             }
         }
-    }
-
-    private nonisolated static func load(_ url: URL, root: URL) -> Preview {
-        guard WorkspacePath.contains(url, in: root),
-              let attributes = try? url.resolvingSymlinksInPath().resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]),
-              attributes.isRegularFile == true, let size = attributes.fileSize,
-              size <= 10_000_000, let handle = try? FileHandle(forReadingFrom: url) else { return .unavailable }
-        defer { try? handle.close() }
-        guard let bytes = try? handle.read(upToCount: size + 1), bytes.count == size else { return .unavailable }
-        if let image = NSImage(data: bytes) { return .image(image) }
-        if bytes.count <= 500_000, let text = String(data: bytes, encoding: .utf8) { return .text(text) }
-        return .unavailable
     }
 }
 

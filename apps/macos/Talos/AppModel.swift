@@ -2385,11 +2385,18 @@ final class AppModel: ObservableObject {
 
     private func systemPrompt(sessionID: UUID? = nil) -> String {
         let targetID = sessionID ?? selectedID
-        let chatOnly = sessions.first(where: { $0.id == targetID })?.chatOnly == true
+        let currentSession = sessions.first(where: { $0.id == targetID })
+        let chatOnly = currentSession?.chatOnly == true
+        let model = targetID.flatMap { runs[$0]?.choice } ?? choice
+        // Small models often rely on examples. Omit duplicate file schemas only
+        // under context pressure and when native file tools are advertised.
+        let input = targetID.flatMap { runs[$0]?.budget.input } ?? settings.contextWindowOverride(for: model)
+        let compact = model.provider == .local && (input ?? .max) <= 8192
+            && localCheck(for: model.id)?.fileCall != false
+            && nativeTools(for: currentSession, choice: model) != .disabled
         var prompt = chatOnly
             ? "Answer directly in text. Tools are unavailable in this conversation. Do not claim to have performed actions."
-            : ToolPrompt.system(context: toolContext(sessionID: targetID))
-        let currentSession = sessions.first(where: { $0.id == targetID })
+            : ToolPrompt.system(context: toolContext(sessionID: targetID), nativeFiles: compact)
         if !chatOnly {
             prompt += #"\#n- ask_user: {"question":"...","options":["...","..."]} Ask one necessary clarification and wait. Options are optional. Never request passwords, credentials or permissions through this tool."#
         }
@@ -2409,6 +2416,7 @@ final class AppModel: ObservableObject {
 
 
             This is a goal run. Keep using available tools while there is meaningful work to do.
+            \(settings.enablePlan ? "For multi-step work, use update_plan to split the request into independently checkable steps. Track the current step and finish with verification." : "Break multi-step work into independently checkable steps.")
             Check the supplied files and tool results before asking the user for missing information.
             Check the outcome using a tool after making changes. Never repeat a completed action just to verify it.
             \(checkpoint.verificationGap ?? "Assess whether the recorded results satisfy the entire request.")
@@ -3530,6 +3538,10 @@ final class AppModel: ObservableObject {
         defer {
             if runs[sessionID]?.id == owner { activeInstructions[sessionID] = nil }
         }
+        let session = sessions.first(where: { $0.id == sessionID })
+        let goal = session?.runCheckpoint?.goalModel != nil
+        let format = choice.provider == .local && !goal
+            ? LocalReplyFormat.requested(in: history.last(where: { $0.role == .user })?.text ?? "") : nil
         let normalized = history
             .filter { $0.role != .system && !($0.role == .assistant && $0.text.isEmpty) }
             .map { message in
@@ -3544,7 +3556,15 @@ final class AppModel: ObservableObject {
                     if choice.provider == .local, message.id == history.last?.id,
                        message.toolStatus == .succeeded, let receipt = receipts[message.id],
                        receipt.name != "write_file", receipt.name != "apply_patch" {
-                        result += "\n\n[Tool completed. If this satisfies the request, return the final answer as plain text in the requested format. Do not ask for confirmation.]"
+                        let hint: String
+                        switch format {
+                        case .digits(let count): hint = "Return only the \(count) digits, without labels or markup."
+                        case .json: hint = "Return only valid JSON, without Markdown."
+                        case nil where goal:
+                            hint = "Report the checks and put \(GoalRunReply.completionMarker) alone on the last line only if fully verified."
+                        case nil: hint = "Return the final answer as plain text in the requested format."
+                        }
+                        result += "\n\n[Tool completed. If this satisfies the request: \(hint) Do not ask for confirmation.]"
                     }
                     return ChatMessage(
                         id: message.id,
@@ -3578,6 +3598,7 @@ final class AppModel: ObservableObject {
         let turns = try budget.request([system] + normalized,
                                        receipts: generation.fileTools == .disabled ? [:] : receipts)
 
+        generation.localJSON = format == .json && session?.chatOnly == true
         var pendingText = ""
         var nextPublication = ContinuousClock.now
         var location: (session: Int, message: Int)?
@@ -3604,7 +3625,7 @@ final class AppModel: ObservableObject {
             model: choice.id,
             sessionID: sessionID
         )
-        return raw
+        return format?.validated(raw) ?? raw
     }
 
     @discardableResult

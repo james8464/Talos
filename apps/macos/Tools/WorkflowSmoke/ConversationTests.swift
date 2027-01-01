@@ -100,16 +100,39 @@ extension WindowProbe {
         model.showProjectBrowser = true
         _ = try await expect("Fixture.swift")
         try await press("Refresh")
+        try await editField("Find files by name or path", "no-such-file")
+        _ = try await expect("No matching files")
+        try await press("Clear search")
+        try await press("New File")
+        try await press("Cancel")
+        try await press("New File")
+        try await editField("File name", "NewNote")
+        try await press("Create")
+        let note = model.projectURL.appendingPathComponent("NewNote.md")
+        try await wait("new file") { FileManager.default.fileExists(atPath: note.path) }
+        _ = try await expect("NewNote.md")
         try await closeSheet("Done")
+        try FileManager.default.removeItem(at: note)
         model.showWorktreeSheet = true
         try await closeSheet()
         model.showWorktrees = true
         _ = try await expect("Switch", role: "AXButton")
+        try await press("Refresh")
         try await closeSheet("Done")
         await model.refreshGit()
         guard model.gitStatus.isRepository, model.gitStatus.files.count == 1 else { throw Failure("Missing fixture repository") }
         model.showGitPanel = true
         _ = try await expect("Fixture.swift")
+        try await press("Add review comment")
+        try await press("Cancel")
+        try await press("Stage Hunk")
+        try await wait("hunk staged") { model.gitStatus.files.first?.staged == true }
+        try await press("Unstage Hunk")
+        try await wait("hunk unstaged") { model.gitStatus.files.first?.staged == false }
+        try await press("Stage File")
+        try await wait("single file staged") { model.gitStatus.files.first?.staged == true }
+        try await press("Unstage File")
+        try await wait("single file unstaged") { model.gitStatus.files.first?.staged == false }
         try await press("Stage All")
         try await wait("file staged") { model.gitStatus.files.first?.staged == true }
         try await press("Unstage All")

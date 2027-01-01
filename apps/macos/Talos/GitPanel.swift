@@ -225,6 +225,10 @@ struct GitPanelView: View {
                 let status = model.gitStatus
                 self.selected = status.reviewFiles(staged: selected.staged).first { $0.path == selected.path }
                     ?? status.reviewFiles(staged: !selected.staged).first { $0.path == selected.path }
+            } else if model.gitStatus.files.count == 1 {
+                // When there is a single change, open it without an extra click.
+                selected = model.gitStatus.reviewFiles(staged: false).first
+                    ?? model.gitStatus.reviewFiles(staged: true).first
             }
             refreshID = request
             pendingID = nil

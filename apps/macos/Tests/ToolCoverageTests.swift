@@ -536,6 +536,13 @@ final class ToolCoverageTests: XCTestCase {
         let fixture = try TestWorkspace()
         defer { fixture.remove() }
         let research = ToolPrompt.system(context: runner(fixture, readOnly: true).context)
+        let compact = ToolPrompt.system(context: runner(fixture, readOnly: true).context, nativeFiles: true)
+        XCTAssertLessThan(compact.count, research.count)
+        XCTAssertTrue(compact.contains("native read_file"))
+        XCTAssertFalse(compact.contains("write_file"))
+        let edits = ToolPrompt.system(context: runner(fixture).context, nativeFiles: true)
+        XCTAssertTrue(edits.contains("native write_file"))
+        XCTAssertTrue(edits.contains("- create_document:"))
         XCTAssertTrue(research.contains("code_actions"))
         for command in ["apply_code_action", "format (file)", "- terminal:", "- shell:", "- background_task:"] {
             XCTAssertFalse(research.contains(command), command)

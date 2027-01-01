@@ -235,6 +235,7 @@ struct OllamaClient {
                     if settings.reasoning == "on" || settings.reasoning == "off" || supportsThinking(model) {
                         payload["think"] = settings.reasoning == "on"
                     }
+                    if settings.localJSON && settings.fileTools == .disabled { payload["format"] = "json" }
                     settings.fileTools.attach(to: &payload, format: .chat)
                     request.httpBody = try JSONSerialization.data(withJSONObject: payload)
 

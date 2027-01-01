@@ -225,6 +225,25 @@ struct LiveAgent {
               let id = model.selectedID else {
             throw Failure("Unexpected provider, settings or workspace.")
         }
+        if mode == "json" {
+            let question = "Give an object with exactly one key named \"code\". Its value must be the string \"\(value)\" including JSON quotes, not a number. Return only valid JSON."
+            guard model.setMode(.chat),
+                  await model.submitFromComposer(question, attachments: [], sessionID: id) else {
+                throw Failure("JSON submission failed")
+            }
+            try await wait { !model.hasActiveRuns }
+            guard let session = model.selected, session.id == id, session.runCheckpoint?.status == .completed,
+                  let last = session.messages.last, last.role == .assistant,
+                  try JSONSerialization.jsonObject(with: Data(last.text.utf8)) as? [String: String] == ["code": value],
+                  !session.messages.contains(where: { $0.role == .tool }) else {
+                let reply = model.selected?.messages.last?.text ?? ""
+                let object = try? JSONSerialization.jsonObject(with: Data(reply.utf8)) as? [String: Any]
+                let kind = object?["code"].map { String(describing: type(of: $0)) } ?? "missing"
+                throw Failure("JSON response did not match the request (code type \(kind), length \(reply.count))")
+            }
+            print("PASS live Ollama \(name) structured JSON, no tools")
+            return
+        }
         if mode == "calibrate" {
             guard let local = model.localModels.first(where: { $0.name == name }) else { throw Failure("Missing model") }
             try await model.checkLocalModel(local)
