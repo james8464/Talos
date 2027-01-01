@@ -33,3 +33,17 @@ The same 100 fixtures were run twice more with the same local model and scoring 
 The second run exposed a recurring format error. The model often supplied a full return statement when asked for an expression. The latest revision clarifies the requested form during generation. It preserves the model’s answer. These are development results on a known suite, so they do not establish generalization to new tasks.
 
 On the latest run, 16 tasks passed on both the baseline and latest revisions, 23 newly passed and five previously passing cases failed. The 61 misses comprised 38 invalid answers, 15 wrong results, five incomplete sessions, two structural mismatches and one unchanged answer. The trace category remains unresolved. Repeated runs on independent project tasks are needed to assess reliability.
+
+## Inspection limit and model comparison
+
+After a successful final inspection, local non-goal tool runs can now use one extra text-only turn to answer. The original four tool rounds remain unchanged. A tool request in the extra turn pauses the run without executing the request.
+
+| Client and revision | Repair | Feature | Refactor | Trace | Total | Median | p95 |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Talos Qwen3.5 4B Q4_K_M `9f2492e3` | 12 | 13 | 16 | 0 | 41 | 8.91 s | 15.38 s |
+| Talos Gemma 4 12B `730eb6a4` | 24 | 24 | 24 | 17 | 89 | 15.57 s | 112.81 s |
+| Codex CLI default `48c09ee1` (earlier run) | 25 | 25 | 25 | 23 | 98 | 13.84 s | 22.33 s |
+
+The complete runs used the same fixture digests and strict grading. The newer Talos revisions differ in worktree UI and testing. An earlier Gemma trial stopped at 23 cases to switch builds and is excluded. No trial or targeted rerun was substituted for a miss.
+
+Gemma passed 72 of 75 single-file cases. Its 11 misses included eight wrong answers, one incomplete turn, one unchanged answer and one driver error. The long tail includes concurrent local builds. Codex passed all 89 tasks Gemma passed. Qwen improved from 39 to 41 in the latest two runs but still missed every trace. This small change in a single run does not establish a reliable improvement. The larger gain with Gemma includes a model change.
