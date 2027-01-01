@@ -794,7 +794,8 @@ struct ToolRunner: Sendable {
                 try edit.commit(data)
                 var result = ToolResult.ok("Replaced one match in \(url.path).", attachment: url.path)
                 result.fileWriteCheckpoint = checkpoint
-                if context.trackFileWrites { result.editChanges = edit.capture.finish(in: workspaceURL, written: data) }
+                let verified = try edit.capture.verifyWrite(in: workspaceURL, written: data)
+                if context.trackFileWrites { result.editChanges = verified }
                 return result
             }
             let data = Data(content.utf8)
@@ -814,7 +815,8 @@ struct ToolRunner: Sendable {
             }
             var result = ToolResult.ok("Wrote \(data.count) bytes to \(url.path).", attachment: url.path)
             result.fileWriteCheckpoint = checkpoint
-            if context.trackFileWrites { result.editChanges = capture?.finish(in: workspaceURL, written: data) }
+            let verified = try capture?.verifyWrite(in: workspaceURL, written: data)
+            if context.trackFileWrites { result.editChanges = verified }
             return result
         } catch {
             return .fail(error.localizedDescription)

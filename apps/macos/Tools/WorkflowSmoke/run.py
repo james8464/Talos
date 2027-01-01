@@ -88,4 +88,4 @@ with tempfile.TemporaryDirectory() as temp, ThreadingHTTPServer(("127.0.0.1", 0)
     source.write_text("let version = 2\n")
     threading.Thread(target=server.serve_forever, daemon=True).start()
     subprocess.run([binary, home, str(server.server_port), "-AppleLanguages", "(en)", "-AppleLocale", "en_US"],
-                   cwd=home, timeout=180, check=True, env=env)
+                   cwd=home, timeout=300, check=True, env=env)

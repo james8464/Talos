@@ -4,6 +4,22 @@ import LocalAuthentication
 import TalosToolParser
 
 final class ToolExecutionTests: XCTestCase {
+    func testAutomaticWriteVerificationRejectsInterveningChanges() throws {
+        let fixture = try TestWorkspace()
+        defer { fixture.remove() }
+        let file = fixture.root.appendingPathComponent("notes.txt")
+        let capture = try XCTUnwrap(EditHistory.prepare(file: file, in: fixture.root))
+        let expected = Data("saved".utf8)
+        XCTAssertThrowsError(try capture.verifyWrite(in: fixture.root, written: expected))
+        try expected.write(to: file)
+        let verified = try XCTUnwrap(capture.verifyWrite(in: fixture.root, written: expected))
+        XCTAssertEqual(verified.after["notes.txt"]?.size, expected.count)
+        try fixture.write("notes.txt", "other")
+        XCTAssertThrowsError(try capture.verifyWrite(in: fixture.root, written: expected))
+        XCTAssertEqual(try String(contentsOf: file, encoding: .utf8), "other")
+        XCTAssertNil(try capture.verifyWrite(in: fixture.root, written: Data(count: 262145)))
+    }
+
     func testTargetedReplacementPreservesOtherBytesPermissionsAndUndo() async throws {
         let fixture = try TestWorkspace()
         defer { fixture.remove() }

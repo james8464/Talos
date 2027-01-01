@@ -7,3 +7,16 @@ The 100 cases interleave 25 repairs, 25 features, 25 refactors and 25 import-tra
 Reports go under `apps/macos/.build/qa`. Compare with `python3 apps/macos/Tools/Benchmark/compare.py report1.jsonl report2.jsonl`. Use identical suite revisions. Elapsed time includes process launch. Token totals use each client's own accounting, including estimates when flagged. They are unsuitable for direct billing comparisons.
 
 This is a narrow source reasoning test. Run `make agent-all` separately for approved file edits, undo, media and multistep work, `make agent-stress` for concurrent turns, and `make check` for denied operations, retries and crash recovery. Real project performance and uninterrupted operation require separate evidence.
+
+## First paired run
+
+Both clients attempted the same 100 fixtures on revision `48c09ee1`. The Codex CLI used its default model. The reports do not identify that model more precisely.
+
+| Client | Repair | Feature | Refactor | Trace | Total | Median | p95 |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Talos with Qwen3.5 4B Q4_K_M | 8 | 6 | 6 | 1 | 21 | 8.05 s | 13.56 s |
+| Codex CLI | 25 | 25 | 25 | 23 | 98 | 13.84 s | 22.33 s |
+
+Each category contains 25 cases. Talos had 69 invalid responses, four incorrect results, one structural mismatch and five runner errors. The runner counted all five errors as misses. Codex had two incorrect results. Both passed the same 21 cases. The clients ran concurrently with other tests, so timings include contention. Model, runtime and tool differences prevent attributing this gap to the client alone.
+
+The comparison command pairs by fixture digest. It reports changes relative to the first file and computes the nearest-rank 95th percentile across all attempts. A later revision distinguishes paused turns without an assistant reply from driver errors. Neither outcome earns credit.

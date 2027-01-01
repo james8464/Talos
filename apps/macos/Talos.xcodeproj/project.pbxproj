@@ -85,6 +85,7 @@
 		737E97943AA6FFC01F40B5B5 /* PatchPreview.swift in Sources */ = {isa = PBXBuildFile; fileRef = B464E9E7EAD788D3F2EF190F /* PatchPreview.swift */; };
 		7579931D882CDC4F9BA0AF37 /* Browser.swift in Sources */ = {isa = PBXBuildFile; fileRef = E7B85C1FB17725B76F534C9F /* Browser.swift */; };
 		787E1DEFD760D9C801093288 /* Chronicle.swift in Sources */ = {isa = PBXBuildFile; fileRef = 181A45AAE1E910EB7D6860D2 /* Chronicle.swift */; };
+		79E293FE01BE5EE93A8D8F07 /* DictationController.swift in Sources */ = {isa = PBXBuildFile; fileRef = F4ABA0BFD684271C01A0C014 /* DictationController.swift */; };
 		7F75F76F4697C6ECB25A8018 /* TalosNativeHost.swift in Sources */ = {isa = PBXBuildFile; fileRef = 673871726683A02E29B248D2 /* TalosNativeHost.swift */; };
 		81DD105183E04EF596053D2A /* GitHubAndCodeTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8BFD96E48057D03058391BA5 /* GitHubAndCodeTests.swift */; };
 		8376AF2580F51C3E782EBAB0 /* ComputerGeometry.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2528A37475A6C48DC2F02E91 /* ComputerGeometry.swift */; };
@@ -731,6 +732,7 @@
 				2B528A15D3ECBBE34FC9A2EA /* ComputerActivity.swift in Sources */,
 				279F34F7AE7EDA5380E896F2 /* ComputerGeometry.swift in Sources */,
 				43711B340CEB16F2C85D205B /* ConversationBranching.swift in Sources */,
+				79E293FE01BE5EE93A8D8F07 /* DictationController.swift in Sources */,
 				BF056A2ECBE7AE18D97FCFC9 /* EditHistory.swift in Sources */,
 				457A77A00EC638B5E393B735 /* FanOut.swift in Sources */,
 				8A377F00CE9DE035794F5697 /* FunctionalSupport.swift in Sources */,

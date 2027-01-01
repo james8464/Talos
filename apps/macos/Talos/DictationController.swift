@@ -13,9 +13,11 @@ final class DictationController: ObservableObject {
 
     var onTranscript: ((String) -> Void)?
 
-    private var audioEngine: AVAudioEngine?
-    private var request: SFSpeechAudioBufferRecognitionRequest?
-    private var task: SFSpeechRecognitionTask?
+    typealias Update = @MainActor (String?, Bool, Error?) -> Void
+    typealias StopCapture = @MainActor (_ cancel: Bool) -> Void
+    typealias Capture = @MainActor (@escaping Update) throws -> StopCapture
+    private let capture: Capture
+    private var stopCapture: StopCapture?
     private var recordingID: UUID?
 
     private let authorizeSpeech: @MainActor () async -> SFSpeechRecognizerAuthorizationStatus
@@ -27,8 +29,10 @@ final class DictationController: ObservableObject {
         },
         authorizeMicrophone: @escaping @MainActor () async -> AVAuthorizationStatus = {
             await DictationController.requestMicrophoneAuthorizationIfNeeded()
-        }
+        },
+        capture: Capture? = nil
     ) {
+        self.capture = capture ?? { try DictationController.startMicrophone($0) }
         self.authorizeSpeech = authorizeSpeech
         self.authorizeMicrophone = authorizeMicrophone
     }
@@ -45,16 +49,7 @@ final class DictationController: ObservableObject {
     }
 
     func cancel() {
-        recordingID = nil
-        task?.cancel()
-        task = nil
-        request?.endAudio()
-        request = nil
-        audioEngine?.stop()
-        audioEngine?.inputNode.removeTap(onBus: 0)
-        audioEngine = nil
-        isRecording = false
-        transcript = ""
+        finishRecording(keepTranscript: false, cancel: true)
     }
 
     private func startRecording(id: UUID) async {
@@ -62,10 +57,36 @@ final class DictationController: ObservableObject {
         defer { if recordingID == id && !isRecording { recordingID = nil } }
         error = nil
         guard await ensurePermissions(id: id), recordingID == id else { return }
-        guard let recognizer = SFSpeechRecognizer(locale: Locale.current),
-              recognizer.isAvailable else {
-            error = "Speech recognition is not available right now."
-            return
+        transcript = ""
+        do {
+            let stop = try capture { [weak self] text, final, error in
+                guard let self, self.recordingID == id else { return }
+                if let text {
+                    self.transcript = text
+                    self.onTranscript?(text)
+                    // A subscriber can switch chats or restart during publication.
+                    guard self.recordingID == id else { return }
+                }
+                if final {
+                    self.finishRecording(keepTranscript: true)
+                } else if let error {
+                    if ![216, 203].contains((error as NSError).code) {
+                        self.error = "Dictation stopped: \(error.localizedDescription)"
+                    }
+                    self.finishRecording(keepTranscript: !self.transcript.isEmpty)
+                }
+            }
+            guard recordingID == id else { stop(true); return }
+            stopCapture = stop
+            isRecording = true
+        } catch {
+            self.error = error.localizedDescription
+        }
+    }
+
+    private static func startMicrophone(_ update: @escaping Update) throws -> StopCapture {
+        guard let recognizer = SFSpeechRecognizer(locale: Locale.current), recognizer.isAvailable else {
+            throw ToolError.message("Speech recognition is not available right now.")
         }
 
         let engine = AVAudioEngine()
@@ -78,8 +99,7 @@ final class DictationController: ObservableObject {
         let input = engine.inputNode
         let format = input.outputFormat(forBus: 0)
         guard format.sampleRate > 0, format.channelCount > 0 else {
-            error = "No microphone input is available."
-            return
+            throw ToolError.message("No microphone input is available.")
         }
         input.installTap(onBus: 0, bufferSize: 1024, format: format) { buffer, _ in
             request.append(buffer)
@@ -89,54 +109,29 @@ final class DictationController: ObservableObject {
             try engine.start()
         } catch {
             input.removeTap(onBus: 0)
-            self.error = "Could not start the microphone: \(error.localizedDescription)"
-            return
+            throw ToolError.message("Could not start the microphone: \(error.localizedDescription)")
         }
 
-        audioEngine = engine
-        self.request = request
-        transcript = ""
-        isRecording = true
-        task = recognizer.recognitionTask(with: request) { [weak self] result, error in
-            Task { @MainActor in
-                guard self?.recordingID == id else { return }
-                self?.handle(result: result, error: error)
-            }
+        let task = recognizer.recognitionTask(with: request) { result, error in
+            let text = result?.bestTranscription.formattedString
+            let final = result?.isFinal == true
+            Task { @MainActor in update(text, final, error) }
+        }
+        return { cancel in
+            engine.stop()
+            input.removeTap(onBus: 0)
+            request.endAudio()
+            if cancel { task.cancel() } else { task.finish() }
         }
     }
 
-    private func handle(result: SFSpeechRecognitionResult?, error: Error?) {
-        if let result {
-            transcript = result.bestTranscription.formattedString
-            onTranscript?(transcript)
-            if result.isFinal {
-                finishRecording(keepTranscript: true)
-                return
-            }
-        }
-        if let error, isRecording {
-            let nsError = error as NSError
-            if nsError.code != 216 && nsError.code != 203 {
-                self.error = "Dictation stopped: \(error.localizedDescription)"
-            }
-            finishRecording(keepTranscript: !transcript.isEmpty)
-        }
-    }
-
-    private func finishRecording(keepTranscript: Bool) {
+    private func finishRecording(keepTranscript: Bool, cancel: Bool = false) {
         recordingID = nil
-        guard isRecording else { return }
+        let stop = stopCapture
+        stopCapture = nil
         isRecording = false
-        audioEngine?.stop()
-        audioEngine?.inputNode.removeTap(onBus: 0)
-        audioEngine = nil
-        request?.endAudio()
-        request = nil
-        task?.finish()
-        task = nil
-        if !keepTranscript {
-            transcript = ""
-        }
+        if !keepTranscript { transcript = "" }
+        stop?(cancel)
     }
 
     private func ensurePermissions(id: UUID) async -> Bool {
@@ -238,16 +233,7 @@ final class DictationController: ObservableObject {
         if recognizer.supportsOnDeviceRecognition {
             request.requiresOnDeviceRecognition = true
         }
-        return try await withCheckedThrowingContinuation { continuation in
-            let lock = NSLock()
-            var resumed = false
-            let finish: (Result<String, Error>) -> Void = { result in
-                lock.lock()
-                guard !resumed else { lock.unlock(); return }
-                resumed = true
-                lock.unlock()
-                continuation.resume(with: result)
-            }
+        return try await recognize { finish in
             let task = recognizer.recognitionTask(with: request) { result, error in
                 if let result, result.isFinal {
                     finish(.success(result.bestTranscription.formattedString))
@@ -255,14 +241,48 @@ final class DictationController: ObservableObject {
                     finish(.failure(error))
                 }
             }
-            DispatchQueue.main.asyncAfter(deadline: .now() + 60) {
-                task.cancel()
-                finish(.failure(NSError(
-                    domain: "TalosDictation",
-                    code: 3,
-                    userInfo: [NSLocalizedDescriptionKey: "Transcription timed out."]
-                )))
+            return { task.cancel() }
+        }
+    }
+
+    /// Serialize the recognition callback, caller cancellation and timeout.
+    /// Release the audio task immediately, even if no callback ever arrives.
+    @MainActor
+    private final class Pending {
+        var continuation: CheckedContinuation<String, Error>?
+        var cancel: (() -> Void)?
+        var timer: Task<Void, Never>?
+
+        func finish(_ result: Result<String, Error>, abort: Bool = false) {
+            guard let continuation else { return }
+            self.continuation = nil
+            timer?.cancel()
+            timer = nil
+            if abort { cancel?() }
+            cancel = nil
+            continuation.resume(with: result)
+        }
+    }
+
+    static func recognize(timeout: Duration = .seconds(60),
+                          start: (@escaping @Sendable (Result<String, Error>) -> Void) -> () -> Void) async throws -> String {
+        let pending = Pending()
+        return try await withTaskCancellationHandler {
+            try Task.checkCancellation()
+            return try await withCheckedThrowingContinuation { continuation in
+                pending.continuation = continuation
+                pending.cancel = start { result in
+                    Task { @MainActor in pending.finish(result) }
+                }
+                pending.timer = Task {
+                    do { try await Task.sleep(for: timeout) } catch { return }
+                    pending.finish(.failure(NSError(domain: "TalosDictation", code: 3, userInfo: [
+                        NSLocalizedDescriptionKey: "Transcription timed out."
+                    ])), abort: true)
+                }
             }
+        } onCancel: {
+            Task { @MainActor in pending.finish(.failure(CancellationError()), abort: true) }
         }
     }
 }

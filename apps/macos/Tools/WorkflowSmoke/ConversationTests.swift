@@ -142,7 +142,8 @@ extension WindowProbe {
             throw Failure("Staging changed the working file")
         }
         try await show(DiagnosticsPanel())
-        _ = try await expect("Check Changed Files", role: "AXButton")
+        // A cold language server has its own ten-second diagnostic deadline.
+        _ = try await expect("Check Changed Files", role: "AXButton", enabled: true, timeout: .seconds(20))
         try await show(GitHubPanel(initialPath: "Fixture.swift"))
         _ = try await expect("No GitHub origin remote was found.")
         var opens = 0

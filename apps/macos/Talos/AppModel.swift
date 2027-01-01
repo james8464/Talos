@@ -2420,7 +2420,7 @@ final class AppModel: ObservableObject {
             Check the supplied files and tool results before asking the user for missing information.
             Check the outcome using a tool after making changes. Never repeat a completed action just to verify it.
             \(checkpoint.verificationGap ?? "Assess whether the recorded results satisfy the entire request.")
-            When the requested outcome has been verified, report the concrete checks and put \(GoalRunReply.completionMarker) alone on the final line.
+            When the requested outcome has been verified, use the requested answer format (otherwise report the concrete checks) and put \(GoalRunReply.completionMarker) alone on the final line.
             If blocked or missing evidence, state what is needed to continue and omit the marker.
             """
         }
@@ -3561,8 +3561,9 @@ final class AppModel: ObservableObject {
                         case .digits(let count): hint = "Return only the \(count) digits, without labels or markup."
                         case .json: hint = "Return only valid JSON, without Markdown."
                         case nil where goal:
-                            hint = "Report the checks and put \(GoalRunReply.completionMarker) alone on the last line only if fully verified."
-                        case nil: hint = "Return the final answer as plain text in the requested format."
+                            hint = "Keep the requested answer format. Put \(GoalRunReply.completionMarker) alone on the last line only if fully verified."
+                        case nil:
+                            hint = "Return the answer in the requested format. For output-only requests omit labels, wrappers and explanations."
                         }
                         result += "\n\n[Tool completed. If this satisfies the request: \(hint) Do not ask for confirmation.]"
                     }

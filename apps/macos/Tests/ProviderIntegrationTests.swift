@@ -128,7 +128,8 @@ final class ProviderIntegrationTests: XCTestCase {
         XCTAssertNil(LocalReplyFormat.json.validated("No: [1]"))
         XCTAssertNil(LocalReplyFormat.json.validated("{} {}"))
         XCTAssertEqual(LocalReplyFormat.digits(4).validated("`0012`"), "0012")
-        for invalid in ["Not 0012", "-1234", "١٢٣٤", "123", "1234 or 5678"] {
+        XCTAssertEqual(LocalReplyFormat.digits(4).validated("Answer: 0012"), "0012")
+        for invalid in ["Answer: Not 0012", "Not 0012", "-1234", "١٢٣٤", "123", "1234 or 5678"] {
             XCTAssertNil(LocalReplyFormat.digits(4).validated(invalid))
         }
     }

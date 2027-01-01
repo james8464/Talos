@@ -718,6 +718,11 @@ enum LocalReplyFormat: Equatable {
         case .json:
             guard (try? JSONSerialization.jsonObject(with: Data(text.utf8))) != nil else { return nil }
         case .digits(let count):
+            // Allow an answer label, never a best-guess substring of a sentence.
+            for label in ["answer:", "result:", "digits:"] where text.lowercased().hasPrefix(label) {
+                text = String(text.dropFirst(label.count)).trimmingCharacters(in: .whitespacesAndNewlines)
+                break
+            }
             if text.hasPrefix("`"), text.hasSuffix("`") { text = String(text.dropFirst().dropLast()) }
             guard text.utf8.count == count, text.utf8.allSatisfy({ (48...57).contains($0) }) else { return nil }
         }

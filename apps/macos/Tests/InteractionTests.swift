@@ -285,3 +285,121 @@ extension InteractionTests {
         }
     }
 }
+
+@MainActor
+final class DictationLifecycleTests: XCTestCase {
+    private func wait(for ready: () -> Bool) async throws {
+        let deadline = ContinuousClock.now + .seconds(3)
+        while !ready() {
+            guard ContinuousClock.now < deadline else { throw CocoaError(.userCancelled) }
+            try await Task.sleep(for: .milliseconds(5))
+        }
+    }
+
+    func testOldResultsCannotReachAnotherChat() async throws {
+        var callbacks: [DictationController.Update] = []
+        var stopped = [Bool]()
+        let controller = DictationController(authorizeSpeech: { .authorized }, authorizeMicrophone: { .authorized }) { update in
+            callbacks.append(update)
+            return { stopped.append($0) }
+        }
+        var published = [String]()
+        controller.onTranscript = { published.append($0) }
+        controller.start()
+        try await wait { controller.isRecording }
+        callbacks[0]("draft", false, nil)
+        controller.cancel()
+        XCTAssertEqual(controller.transcript, "")
+        controller.start()
+        try await wait { controller.isRecording }
+        callbacks[0]("stale", true, nil)
+        XCTAssertTrue(controller.isRecording)
+        callbacks[1]("new", true, nil)
+        XCTAssertFalse(controller.isRecording)
+        controller.stop()
+        XCTAssertEqual(published, ["draft", "new"])
+        XCTAssertEqual(stopped, [true, false])
+        XCTAssertEqual(controller.transcript, "new")
+    }
+
+    func testCaptureErrorsAndCancellationDuringPublication() async throws {
+        var callback: DictationController.Update?
+        var stopped = [Bool]()
+        let controller = DictationController(authorizeSpeech: { .authorized }, authorizeMicrophone: { .authorized }) { update in
+            callback = update
+            return { stopped.append($0) }
+        }
+        controller.start()
+        try await wait { controller.isRecording }
+        callback?("keep", false, NSError(domain: "test", code: 99))
+        XCTAssertTrue(controller.error?.contains("Dictation stopped") == true)
+        XCTAssertEqual(controller.transcript, "keep")
+        controller.start()
+        try await wait { controller.isRecording }
+        XCTAssertEqual(controller.transcript, "")
+        callback?(nil, false, NSError(domain: "test", code: 216))
+        XCTAssertNil(controller.error)
+        controller.start()
+        try await wait { controller.isRecording }
+        controller.onTranscript = { [weak controller] _ in controller?.cancel() }
+        callback?("discard", true, nil)
+        XCTAssertEqual(stopped, [false, false, true])
+        XCTAssertEqual(controller.transcript, "")
+    }
+
+    func testCaptureStartFailureCanRetryAndCompleteSynchronously() async throws {
+        var attempts = 0
+        var released = false
+        let controller = DictationController(authorizeSpeech: { .authorized }, authorizeMicrophone: { .authorized }) { update in
+            attempts += 1
+            if attempts == 1 { throw ToolError.message("No input") }
+            update("finished", true, nil)
+            return { released = $0 }
+        }
+        controller.start()
+        try await wait { controller.error != nil }
+        controller.start()
+        try await wait { released }
+        XCTAssertNil(controller.error)
+        XCTAssertFalse(controller.isRecording)
+        XCTAssertEqual(controller.transcript, "finished")
+    }
+
+    func testTranscriptionFinishesOnceAndReleasesOnTimeout() async throws {
+        var cancelled = 0
+        let text = try await DictationController.recognize { finish in
+            finish(.success("first"))
+            finish(.failure(CancellationError()))
+            return { cancelled += 1 }
+        }
+        XCTAssertEqual(text, "first")
+        XCTAssertEqual(cancelled, 0)
+        do {
+            _ = try await DictationController.recognize(timeout: .milliseconds(10)) { finish in
+                return { cancelled += 1; finish(.success("too late")) }
+            }
+            XCTFail("No timeout")
+        } catch {
+            XCTAssertEqual((error as NSError).code, 3)
+        }
+        XCTAssertEqual(cancelled, 1)
+    }
+
+    func testCancellationStopsActiveTranscription() async throws {
+        var started = false
+        var cancelled = false
+        let pending = Task {
+            try await DictationController.recognize { _ in
+                started = true
+                return { cancelled = true }
+            }
+        }
+        try await wait { started }
+        pending.cancel()
+        do {
+            _ = try await pending.value
+            XCTFail("Cancellation was ignored")
+        } catch is CancellationError {}
+        XCTAssertTrue(cancelled)
+    }
+}

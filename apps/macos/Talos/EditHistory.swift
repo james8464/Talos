@@ -89,6 +89,16 @@ struct EditHistory: Codable, Equatable, Sendable {
         let workspace: String
         let files: [String: Snapshot]
 
+        // Reuse the bounded undo read-back. If it disagrees, a successful
+        // filesystem operation is insufficient evidence for a successful edit.
+        func verifyWrite(in root: URL, written: Data) throws -> Changes? {
+            guard written.count <= EditHistory.fileLimit else { return nil }
+            guard let changes = finish(in: root, written: written) else {
+                throw ToolError.message("The write ran, but the saved file could not be verified. Inspect it before making any further changes.")
+            }
+            return changes
+        }
+
         func finish(in root: URL, written: Data? = nil) -> Changes? {
             guard let current = try? EditHistory.capture(paths: Array(files.keys), in: root),
                   current.workspace == workspace else { return nil }

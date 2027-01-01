@@ -258,14 +258,16 @@ struct LiveAgent {
             let accepted = await model.submitFromComposer(task, attachments: [], sessionID: id)
             guard accepted else { throw Failure("Benchmark submission failed") }
             try await wait { !model.hasActiveRuns }
-            guard let session = model.selected, session.id == id,
-                  let last = session.messages.last, last.role == .assistant else {
-                throw Failure("Missing benchmark reply")
+            guard let session = model.selected, session.id == id, let checkpoint = session.runCheckpoint else {
+                throw Failure("Missing benchmark session")
             }
+            let reply = session.messages.last.flatMap { $0.role == .assistant ? $0.text : nil }
+            if checkpoint.status == .completed && reply == nil { throw Failure("Missing benchmark reply") }
             let usage = model.usage.tokens(for: id)
             let result: [String: Any] = [
-                "completed": session.runCheckpoint?.status == .completed,
-                "reply": last.text, "tokens": usage.total, "estimated": usage.estimated,
+                "completed": checkpoint.status == .completed,
+                "outcome": checkpoint.pauseReason?.rawValue ?? checkpoint.status.rawValue,
+                "reply": reply ?? "", "tokens": usage.total, "estimated": usage.estimated,
                 "reads": session.messages.filter { $0.toolName == "read_file" && $0.toolStatus == .succeeded }.count,
                 "failedTools": session.messages.filter { $0.toolStatus == .failed }.count
             ]

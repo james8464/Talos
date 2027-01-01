@@ -65,9 +65,13 @@ struct ProviderEditor: View {
                                 }
                                 Spacer()
                                 if let check = model.localCheck(for: local.name) {
+                                    let results = [check.exact, check.structured, check.fileCall]
+                                        .map { $0 ? "✓" : "✗" }.joined(separator: "  ")
+                                    let details = String(localized: "Exact reply · JSON · File call") + "\n" + results
                                     Text("\(check.score)/3")
                                         .monospacedDigit()
-                                        .help("Exact reply · JSON · File call")
+                                        .help(details)
+                                        .accessibilityValue(Text(verbatim: details))
                                 }
                                 if checking == local {
                                     ProgressView().controlSize(.small)

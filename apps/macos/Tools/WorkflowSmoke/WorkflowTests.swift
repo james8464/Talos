@@ -122,8 +122,9 @@ final class WindowProbe {
         return result
     }
 
-    func expect(_ text: String, role: String? = nil, enabled: Bool = false) async throws -> Control {
-        let deadline = ContinuousClock.now + .seconds(4)
+    func expect(_ text: String, role: String? = nil, enabled: Bool = false,
+                timeout: Duration = .seconds(4)) async throws -> Control {
+        let deadline = ContinuousClock.now + timeout
         repeat {
             if let item = controls().first(where: {
                 (role == nil || $0.role == role) && $0.text.contains(text) && (!enabled || $0.enabled)

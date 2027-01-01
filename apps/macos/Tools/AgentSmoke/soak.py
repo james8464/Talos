@@ -22,11 +22,13 @@ def main():
         products = Path(tmp) / "Debug"
         # Keep the driver and loaded Swift modules consistent during rebuilds.
         shutil.copytree(source, products, symlinks=True)
+        driver = Path(tmp) / "AgentSmoke"
+        shutil.copytree(Path(__file__).parent, driver, ignore=shutil.ignore_patterns("__pycache__"))
         env = dict(os.environ, TALOS_QA_PRODUCTS=str(products), TALOS_SMOKE_CYCLES=str(args.cycles))
         start = time.monotonic()
         batch = 0
         while True:
-            subprocess.run([sys.executable, "-B", Path(__file__).with_name("run.py")], env=env, check=True)
+            subprocess.run([sys.executable, "-B", driver / "run.py"], env=env, check=True)
             batch += 1
             elapsed = time.monotonic() - start
             peak = resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss

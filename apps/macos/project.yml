@@ -52,6 +52,7 @@ targets:
       - path: Talos/SessionPersistence.swift
       - path: Talos/BackgroundCommands.swift
       - path: Talos/ComputerGeometry.swift
+      - path: Talos/DictationController.swift
       - path: Talos/ComputerActivity.swift
       - path: Talos/Subagent.swift
       - path: Talos/FanOut.swift
