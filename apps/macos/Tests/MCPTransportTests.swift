@@ -99,6 +99,35 @@ final class MCPTransportTests: XCTestCase {
         }
     }
 
+    func testUnsupportedFormsAndInvalidAnswersAreDeclined() async throws {
+        let transport = MCPFixtureTransport()
+        let method = "elicitation/create"
+        await transport.elicit?.set { _ in
+            XCTFail("Invalid form reached the user")
+            return .cancel
+        }
+        let schemas: [[String: Any]] = [
+            [:], ["properties": [:], "required": ["missing"]],
+            ["properties": [:], "required": true],
+            ["type": "array", "properties": [:]],
+            ["properties": ["x": 1]], ["properties": ["x": ["type": "object"]]],
+            ["properties": ["x": ["type": "string", "enum": ["a", "a"]]]],
+            ["properties": ["x": ["type": "integer", "enum": [1, 2]]]]
+        ]
+        for schema in schemas {
+            let reply = await transport.invoke(method, ["requestedSchema": schema])
+            XCTAssertEqual((reply["result"] as? [String: Any])?["action"] as? String, "decline")
+        }
+        let schema: [String: Any] = ["properties": ["x": ["type": "integer"]], "required": ["x"]]
+        for value in ["", "1.2", "NaN"] {
+            await transport.elicit?.set { _ in .init(action: .accept, content: ["x": value]) }
+            let reply = await transport.invoke(method, ["requestedSchema": schema])
+            let result = try XCTUnwrap(reply["result"] as? [String: Any])
+            XCTAssertEqual(result["action"] as? String, "decline")
+            XCTAssertTrue((result["content"] as? [String: Any])?.isEmpty == true)
+        }
+    }
+
     func testElicitationUsesCurrentHandlerAndSendsOnlyTypedSchemaFields() async throws {
         let transport = MCPFixtureTransport()
         let schema: [String: Any] = ["properties": [

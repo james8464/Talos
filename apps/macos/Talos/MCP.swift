@@ -168,23 +168,28 @@ struct MCPElicitationRequest: Identifiable, Equatable, Sendable {
 
     static func make(serverName: String, params: [String: Any]) -> MCPElicitationRequest? {
         let message = params["message"] as? String ?? "The MCP server needs more information."
-        guard let schema = params["requestedSchema"] as? [String: Any],
-              let properties = schema["properties"] as? [String: Any] else {
-            return MCPElicitationRequest(serverName: serverName, message: message, fields: [])
-        }
-        let required = Set(schema["required"] as? [String] ?? [])
+        guard params["mode"] == nil || params["mode"] as? String == "form",
+              let schema = params["requestedSchema"] as? [String: Any],
+              schema["type"] == nil || schema["type"] as? String == "object",
+              let properties = schema["properties"] as? [String: Any],
+              let names = (schema["required"] ?? [String]()) as? [String] else { return nil }
+        let required = Set(names)
+        guard required.isSubset(of: properties.keys) else { return nil }
         let fields = properties.keys.sorted().compactMap { key -> MCPElicitationField? in
             guard let raw = properties[key] as? [String: Any] else { return nil }
-            let type = raw["type"] as? String ?? "string"
+            guard let type = raw["type"] as? String else { return nil }
             let kind: MCPElicitationKind
-            if let choices = raw["enum"] as? [String] {
+            if let options = raw["enum"] {
+                guard type == "string", let choices = options as? [String],
+                      !choices.isEmpty, Set(choices).count == choices.count else { return nil }
                 kind = .choice(choices)
             } else {
                 switch type {
                 case "number": kind = .number
                 case "integer": kind = .integer
                 case "boolean": kind = .boolean
-                default: kind = .string
+                case "string": kind = .string
+                default: return nil
                 }
             }
             let defaultText: String?
@@ -206,6 +211,7 @@ struct MCPElicitationRequest: Identifiable, Equatable, Sendable {
                 defaultValue: defaultText
             )
         }
+        guard fields.count == properties.count else { return nil }
         return MCPElicitationRequest(serverName: serverName, message: message, fields: fields)
     }
 }
@@ -1023,7 +1029,9 @@ extension MCPTransport {
             let request = MCPElicitationRequest.make(serverName: config.name, params: params)
             let response: MCPElicitationResponse
             if let request, let elicit {
-                response = await elicit.handle(request)
+                let answer = await elicit.handle(request)
+                let valid = request.fields.allSatisfy { $0.accepts(answer.content[$0.name] ?? "") }
+                response = answer.action == .accept && !valid ? .decline : answer
             } else {
                 response = .decline
             }
