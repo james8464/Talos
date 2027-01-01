@@ -1,0 +1,9 @@
+# Source benchmark
+
+Run `make benchmark BENCH_MODEL=qwen3.5:4b-q4_K_M` at the repo root. Set `BENCH_LIMIT=4` for a short trial. Requires an installed Ollama model. For the other clients use `BENCH_CLIENT=codex` or `BENCH_CLIENT=claude` with a signed-in CLI, optionally setting `BENCH_MODEL`. Hosted runs consume account usage. Each process receives a synthetic task in a disposable workspace. Talos uses its actual AppModel with read-only tools. Codex runs read-only and Claude Code is restricted to Read. The installed clients have different tools, prompts and caches. Compare client/model combinations only.
+
+The 100 cases interleave 25 repairs, 25 features, 25 refactors and 25 import-tracing tasks with 120 configuration files. Each asks for one replacement expression. A restricted interpreter compares exact types and values on 100 deterministic inputs per task. Refactors also have structural constraints. The runner never executes a submitted program. It checks the fixture contents afterward. A timeout, changed file, invalid answer or runner error cannot earn a pass. The command returns nonzero on any miss. Model answers are discarded.
+
+Reports go under `apps/macos/.build/qa`. Compare with `python3 apps/macos/Tools/Benchmark/compare.py report1.jsonl report2.jsonl`. Use identical suite revisions. Elapsed time includes process launch. Token totals use each client's own accounting, including estimates when flagged. They are unsuitable for direct billing comparisons.
+
+This is a narrow source reasoning test. Run `make agent-all` separately for approved file edits, undo, media and multistep work, `make agent-stress` for concurrent turns, and `make check` for denied operations, retries and crash recovery. Real project performance and uninterrupted operation require separate evidence.

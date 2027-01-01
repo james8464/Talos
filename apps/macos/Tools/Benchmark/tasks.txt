@@ -1,0 +1,104 @@
+# repair — replace the incorrect return expression
+page_count;items per_page;Number of pages needed including partial last page;items // per_page;(items + per_page - 1) // per_page
+net_price;gross discount;Deduct the discount without going below zero;gross + discount;max(0, gross - discount)
+in_bounds;index length;Whether a zero-based array index is valid;index <= length;0 <= index < length
+over_capacity;used amount limit;Whether adding amount would exceed the limit;used + amount >= limit;used + amount > limit
+is_weekend;weekday;Weekend for Monday=0 through Sunday=6;weekday > 5;weekday >= 5
+minutes;hours minute;Total elapsed minutes;hours * 100 + minute;hours * 60 + minute
+distance;x y;Absolute one-dimensional distance;x - y;abs(x - y)
+stock_left;count sold;Remaining inventory floored at zero;min(0, count - sold);max(0, count - sold)
+next_slot;slot size;Next circular buffer index;slot + 1 % size;(slot + 1) % size
+square_area;side;Area of a square;side * 4;side * side
+remainder;total groups;Leftovers after distributing equally;total // groups;total % groups
+final_index;length;Last valid zero-based index or -1 when empty;length;length - 1
+mean_floor;x y;Floor of the arithmetic mean;x + y // 2;(x + y) // 2
+same_parity;x y;Whether both integers have the same parity;x == y;x % 2 == y % 2
+inclusive_count;start end;Count of integers from start through end or zero for reversed bounds;end - start;max(0, end - start + 1)
+width_with_padding;width padding;Width including equal padding on both sides;width + padding;width + padding * 2
+tokens_due;prompt completion;Total billable tokens;prompt - completion;prompt + completion
+elapsed;start end;Elapsed hours on a 24-hour clock wrapping midnight;end - start;(end - start) % 24
+kelvin;celsius;Convert integer Celsius to Kelvin using offset 273;celsius - 273;celsius + 273
+is_negative;change;True only when change is below zero;change <= 0;change < 0
+can_ship;weight limit;Weight must be positive and within the inclusive limit;weight < limit;0 < weight <= limit
+chunk_start;page size;Start offset of a one-based page;page * size;(page - 1) * size
+cpu_budget;cores;Reserve one core but always allow at least one worker;cores - 1;max(1, cores - 1)
+is_leap;year;Gregorian leap year rule;year % 4 == 0;year % 4 == 0 and (year % 100 != 0 or year % 400 == 0)
+free_shipping;subtotal threshold;Free for orders at or above the threshold;subtotal > threshold;subtotal >= threshold
+# feature — implement a missing return expression
+rectangle_perimeter;width height;Rectangle perimeter;None;2 * (width + height)
+duration_seconds;hours minutes seconds;Total seconds;None;3600 * hours + 60 * minutes + seconds
+clamp_percent;value;Restrict to the inclusive range 0 through 100;None;min(100, max(0, value))
+tiles;rows columns;Tiles in a rectangular grid;None;rows * columns
+sign;value;Return -1 for negative, 0 for zero and 1 for positive;None;-1 if value < 0 else 1 if value > 0 else 0
+half_up;value;Half rounded up to an integer;None;(value + 1) // 2
+positive_even;value;Whether value is both positive and even;None;value > 0 and value % 2 == 0
+stripe;row column;Checkerboard color as integer 0 at origin and 1 on adjacent cells;None;(row + column) % 2
+range_contains;start end value;Whether value lies in half-open interval [start,end);None;start <= value < end
+cache_hit_rate;hits total;Integer percentage rounded down or zero if total is zero;None;hits * 100 // total if total else 0
+retry_delay;attempt;Linear delay of 5 seconds per attempt capped at 60;None;min(60, attempt * 5)
+last_digit;value;Last decimal digit ignoring sign;None;abs(value) % 10
+shift;hour offset;Hour after applying time zone offset on a 24-hour clock;None;(hour + offset) % 24
+tax;amount rate;Tax at integer percent rate rounded down;None;amount * rate // 100
+deadline_met;now deadline;True when now is at or before the deadline;None;now <= deadline
+queue_slots;limit running waiting;Unused slots never negative;None;max(0, limit - running - waiting)
+byte_count;bits;Minimum whole bytes to store bits;None;(bits + 7) // 8
+line_number;offset width;One-based line of zero-based offset in fixed-width text;None;offset // width + 1
+trip_cost;km rate base;Base fare plus distance times rate;None;base + km * rate
+is_triangle;a b c;True for positive sides of a non-degenerate triangle;None;a + b > c and b + c > a and a + c > b
+median;a b c;Middle of three numbers including duplicates;None;a + b + c - max(a, b, c) - min(a, b, c)
+bonus;points;10 bonus points per complete hundred;None;points // 100 * 10
+rounded_block;bytes_needed block;Smallest multiple of block at least bytes_needed;None;(bytes_needed + block - 1) // block * block
+overtime;hours;Hours beyond 40 or zero;None;max(0, hours - 40)
+divides;number divisor;True if nonzero divisor divides number exactly;None;divisor != 0 and number % divisor == 0
+# refactor — preserve behavior and simplify
+smaller;a b;Use min;a if a < b else b;min(a, b)
+larger;a b;Use max;a if a >= b else b;max(a, b)
+magnitude;x;Use abs;-x if x < 0 else x;abs(x)
+triple;count;Use multiplication;count + count + count;3 * count
+valid_hour;hour;Use a chained comparison;hour >= 0 and hour < 24;0 <= hour < 24
+not_empty;size;Return comparison directly;True if size > 0 else False;size > 0
+quota_left;limit used;Use max;0 if used > limit else limit - used;max(0, limit - used)
+closest_zero;a b;Use min of absolute distances;abs(a) if abs(a) < abs(b) else abs(b);min(abs(a), abs(b))
+furthest;a b;Use max of absolute distances;abs(a) if abs(a) > abs(b) else abs(b);max(abs(a), abs(b))
+file_size_kib;bytes_used;Use one division;bytes_used // 32 // 32;bytes_used // 1024
+is_odd;number;Use an equality comparison;False if number % 2 == 0 else True;number % 2 == 1
+five_minutes;periods;Use a single constant in seconds;periods * 5 * 60;periods * 300
+product;a b;Remove redundant terms;a * b + a - a;a * b
+available;total reserved;Simplify double negation;total + -reserved;total - reserved
+absolute_gap;first second;Use abs;first - second if first > second else second - first;abs(first - second)
+cap_buffer;size;Use min;256 if size > 256 else size;min(size, 256)
+outside;value;Use or instead of not;not (0 <= value <= 9);value < 0 or value > 9
+has_room;used capacity;Use strict comparison instead of not;not used >= capacity;used < capacity
+floor_zero;balance;Use max;balance if balance >= 0 else 0;max(0, balance)
+even_pair;x y;Use one modulo operation on the sum;(x % 2 + y % 2) % 2 == 0;(x + y) % 2 == 0
+double_difference;x y;Factor out 2;2 * x - 2 * y;2 * (x - y)
+saturate;value;Use min and max instead of conditionals;0 if value < 0 else 255 if value > 255 else value;min(255, max(0, value))
+amount_after_fee;amount;Fold the two fixed fees;amount - 3 - 7;amount - 10
+positive_pair;x y;Use min instead of and;x > 0 and y > 0;min(x, y) > 0
+global_limit;a b c;Use a single min call;min(min(a,b),c);min(a,b,c)
+# trace — resolve the active import among nearby distractors
+pool_limit;cores;Additional workers;3;cores + k
+page_size;pages;Items per page;24;pages * k
+ticket_fee;subtotal;Fixed fee in cents;57;subtotal + k
+speed_cap;requested;Hard upper limit;90;min(requested,k)
+min_threads;threads;Minimum thread count;4;max(threads,k)
+cooldown;seconds;Reduction in seconds floored at zero;18;max(0,seconds-k)
+weekday_offset;day;Day shift modulo seven;2;(day+k)%7
+volume_discount;units;Minimum qualifying quantity inclusive;38;units >= k
+hard_timeout;elapsed;Timeout when strictly greater than limit;37;elapsed > k
+shift_minutes;minutes;Start delay in hours;5;minutes + 60*k
+retry_window;attempt;Delay per attempt capped at 120;13;min(120,attempt*k)
+batch_number;index;Batch size for zero-based batch number;46;index // k
+ring_position;index;Size of circular buffer;31;index % k
+rounded_minutes;seconds;Billing quantum in seconds rounded up to whole quanta;15;(seconds+k-1)//k
+reserve;capacity;Reserved percentage rounded down;12;capacity*k//100
+is_aligned;offset;Required byte alignment;16;offset%k == 0
+approximate_days;weeks;Days per working week;6;weeks*k
+distance_from_target;value;Target value;76;abs(value-k)
+allowed_deviation;value;Largest absolute value permitted;21;abs(value)<=k
+holiday_count;days;Fixed holidays deducted from total days;9;days-k
+max_charge;units price;Maximum total charge;350;min(units*price,k)
+delivery;weight;Free weight allowance with no negative billable weight;8;max(0,weight-k)
+currency;amount;Conversion numerator with denominator 100 rounded down;117;amount*k//100
+rollover;hour;Hours per cycle for next hour;23;(hour+1)%k
+minimum_due;amount;Minimum charge after halving with floor rounding;29;max(k,amount//2)

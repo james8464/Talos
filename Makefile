@@ -136,4 +136,16 @@ ax-audit:
 	  mkdir -p "$(QA_DIR)" && $(SWIFT_QA) apps/macos/Tools/AXAudit.swift -o "$(QA_DIR)/ax-audit" && \
 	  "$(QA_DIR)/ax-audit" "$$pid"
 
-check: localization-check localization-coverage localization-test localization-format-eval agent-smoke browser-bridge-test test semantic-heldout
+check: benchmark-test localization-check localization-coverage localization-test localization-format-eval agent-smoke browser-bridge-test test semantic-heldout
+
+.PHONY: benchmark benchmark-test
+BENCH_CLIENT ?= talos
+BENCH_LIMIT ?= 100
+BENCH_MODEL ?= $(if $(filter talos,$(BENCH_CLIENT)),$(LIVE_MODEL))
+BENCH_OUTPUT ?= $(QA_DIR)/benchmark-$(BENCH_CLIENT)-$(shell date +%Y%m%d-%H%M%S).jsonl
+
+benchmark-test:
+	python3 -B -m unittest discover -s apps/macos/Tools/Benchmark -p 'test_*.py'
+
+benchmark: benchmark-test $(if $(filter talos,$(BENCH_CLIENT)),build)
+	python3 -B apps/macos/Tools/Benchmark/bench.py --client "$(BENCH_CLIENT)" $(if $(BENCH_MODEL),--model "$(BENCH_MODEL)") --limit "$(BENCH_LIMIT)" --output "$(BENCH_OUTPUT)"

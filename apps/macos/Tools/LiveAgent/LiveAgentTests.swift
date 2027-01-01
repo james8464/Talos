@@ -128,6 +128,7 @@ struct LiveAgent {
             """
             try skill.write(to: commands.appendingPathComponent("verify.md"), atomically: true, encoding: .utf8)
         }
+        let benchmark = mode == "benchmark"
         let editing = ["edit", "guided", "project"].contains(mode)
         let step = mode == "project" ? Int.random(in: 11...99) : 1
         let spec = "The counter increment is +\(step)."
@@ -137,7 +138,14 @@ struct LiveAgent {
         let source = workspace.appendingPathComponent(editing ? "Counter.swift" : "sample.txt")
         let original = editing ? "// ID \(value)\nfunc increment(_ x: Int) -> Int { x - 1 }\n"
             : (["ask", "image", "pdf"].contains(mode) ? "unused" : value)
-        try original.write(to: source, atomically: true, encoding: .utf8)
+        if benchmark {
+            let fixture = home.appendingPathComponent("input")
+            for file in try FileManager.default.contentsOfDirectory(at: fixture, includingPropertiesForKeys: nil) {
+                try FileManager.default.copyItem(at: file, to: workspace.appendingPathComponent(file.lastPathComponent))
+            }
+        } else {
+            try original.write(to: source, atomically: true, encoding: .utf8)
+        }
         let reviewFile = workspace.appendingPathComponent("Counter.swift")
         let code = "// increment must add one\nfunc increment(_ x: Int) -> Int { x - 1 }\n"
         if mode == "review" {
@@ -161,7 +169,7 @@ struct LiveAgent {
             "enableShell": false, "enableWeb": false, "enableBrowser": false, "enablePlan": mode == "plan",
             "enableSemanticIndex": false, "enableLSP": false, "enableFileEdits": true,
             "remoteEnabled": false, "networkAccess": false, "approvalPolicy": ApprovalPolicy.onRequest.rawValue,
-            "keepAlive": "5s", "exactProviderTokenCounting": false,
+            "keepAlive": benchmark ? "2m" : "5s", "exactProviderTokenCounting": false,
             "temperature": 0.0, "maxToolSteps": mode == "project" ? 8 : (editing ? 7 : 4), "sandboxMode": editing ? "workspaceWrite" : "readOnly"
         ], forName: UserDefaults.argumentDomain)
         let model = AppModel()
@@ -216,6 +224,25 @@ struct LiveAgent {
               model.projectURL.standardizedFileURL.path == workspace.standardizedFileURL.path,
               let id = model.selectedID else {
             throw Failure("Unexpected provider, settings or workspace.")
+        }
+        if benchmark {
+            let task = try String(contentsOf: home.appendingPathComponent("task"), encoding: .utf8)
+            let accepted = await model.submitFromComposer(task, attachments: [], sessionID: id)
+            guard accepted else { throw Failure("Benchmark submission failed") }
+            try await wait { !model.hasActiveRuns }
+            guard let session = model.selected, session.id == id,
+                  let last = session.messages.last, last.role == .assistant else {
+                throw Failure("Missing benchmark reply")
+            }
+            let usage = model.usage.tokens(for: id)
+            let result: [String: Any] = [
+                "completed": session.runCheckpoint?.status == .completed,
+                "reply": last.text, "tokens": usage.total, "estimated": usage.estimated,
+                "reads": session.messages.filter { $0.toolName == "read_file" && $0.toolStatus == .succeeded }.count,
+                "failedTools": session.messages.filter { $0.toolStatus == .failed }.count
+            ]
+            try JSONSerialization.data(withJSONObject: result).write(to: home.appendingPathComponent("result"))
+            return
         }
         if mode == "side" {
             let before = model.sessions
