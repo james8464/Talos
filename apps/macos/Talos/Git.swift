@@ -267,16 +267,7 @@ enum GitService {
         return result.code == 0 ? result.text.trimmingCharacters(in: .whitespacesAndNewlines) : nil
     }
 
-    static func createWorktree(
-        in root: URL,
-        name: String,
-        branchPrefix: String,
-        baseRevision: String? = nil
-    ) async -> Result<GitWorktree, Error> {
-        let status = await status(in: root)
-        guard status.isRepository else {
-            return .failure(GitError.message("The project folder is not a Git repository."))
-        }
+    static func worktreeDestination(in root: URL, name: String, branchPrefix: String) async -> GitWorktree {
         let slug = name
             .lowercased()
             .replacingOccurrences(of: #"[^a-z0-9]+"#, with: "-", options: .regularExpression)
@@ -291,7 +282,21 @@ enum GitService {
             suffix += 1
         }
 
-        var arguments = ["worktree", "add", "-b", branch, path.path]
+        return GitWorktree(path: path.path, branch: branch)
+    }
+
+    static func createWorktree(
+        in root: URL,
+        name: String,
+        branchPrefix: String,
+        baseRevision: String? = nil
+    ) async -> Result<GitWorktree, Error> {
+        let status = await status(in: root)
+        guard status.isRepository else {
+            return .failure(GitError.message("The project folder is not a Git repository."))
+        }
+        let destination = await worktreeDestination(in: root, name: name, branchPrefix: branchPrefix)
+        var arguments = ["worktree", "add", "-b", destination.branch, destination.path]
         if let baseRevision {
             guard baseRevision.range(of: "^(?:[0-9a-f]{40}|[0-9a-f]{64})$", options: .regularExpression) != nil else {
                 return .failure(GitError.message("The worktree base must be a commit hash."))
@@ -302,7 +307,7 @@ enum GitService {
         guard result.code == 0 else {
             return .failure(GitError.message(result.text.isEmpty ? "git worktree add failed." : result.text))
         }
-        return .success(GitWorktree(path: path.path, branch: branch))
+        return .success(destination)
     }
 
     static func listWorktrees(in root: URL) async -> [GitWorktreeInfo] {

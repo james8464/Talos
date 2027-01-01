@@ -480,6 +480,20 @@ final class GitHubAndCodeTests: XCTestCase {
         XCTAssertEqual(worktrees.count, 2)
     }
 
+    func testWorktreeDestinationAvoidsOccupiedNamesAndPreservesBranch() async throws {
+        let fixture = try TestWorkspace()
+        defer { fixture.remove() }
+        let repo = fixture.root.appendingPathComponent("repository")
+        try fixture.write("repository-task", "keep")
+        try fixture.write("repository-task-1/notes", "keep")
+        let fallback = await GitService.worktreeDestination(in: repo, name: " . ", branchPrefix: "feature/")
+        XCTAssertEqual(fallback.branch, "feature/task")
+        XCTAssertEqual(fallback.path, repo.path + "-task-2")
+        let named = await GitService.worktreeDestination(in: repo, name: " UI -- Fix ", branchPrefix: "")
+        XCTAssertEqual(named.branch, "ui-fix")
+        XCTAssertEqual(named.path, repo.path + "-ui-fix")
+    }
+
     func testWorktreeUsesPinnedRevisionAfterMainAdvances() async throws {
         let fixture = try TestWorkspace(); defer { fixture.remove() }
         let repository = try TestWorkspace(root: fixture.root.appendingPathComponent("repository"))

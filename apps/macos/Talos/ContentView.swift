@@ -1055,22 +1055,9 @@ private struct NewWorktreeSheet: View {
     @State private var busy = false
     @State private var error: String?
 
-    private var slug: String {
-        let value = name
-            .lowercased()
-            .replacingOccurrences(of: #"[^a-z0-9]+"#, with: "-", options: .regularExpression)
-            .trimmingCharacters(in: CharacterSet(charactersIn: "-"))
-        return value.isEmpty ? "task" : value
-    }
-
-    private var branch: String { settings.branchPrefix + slug }
-
-    private var path: String {
-        model.projectURL
-            .deletingLastPathComponent()
-            .appendingPathComponent(model.projectURL.lastPathComponent + "-" + slug)
-            .path
-    }
+    @State private var preview: GitWorktree?
+    private var inputs: [String] { [model.projectURL.path, name, settings.branchPrefix] }
+    @State private var previewInputs: [String] = []
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
@@ -1083,9 +1070,9 @@ private struct NewWorktreeSheet: View {
             TextField("Worktree name", text: $name)
                 .textFieldStyle(.roundedBorder)
 
-            LabeledContent("Branch", value: branch)
+            LabeledContent("Branch", value: preview?.branch ?? "…")
             LabeledContent("Folder") {
-                Text(path)
+                Text(preview?.path ?? "…")
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .textSelection(.enabled)
@@ -1103,8 +1090,17 @@ private struct NewWorktreeSheet: View {
                 Button("Cancel", role: .cancel) { dismiss() }
                 Button(LocalizedStringKey(busy ? "Creating…" : "Create Worktree")) { create() }
                     .keyboardShortcut(.defaultAction)
-                    .disabled(busy)
+                    .disabled(previewInputs != inputs)
             }
+        }
+        .disabled(busy)
+        .interactiveDismissDisabled(busy)
+        .task(id: inputs) {
+            let current = inputs
+            let result = await GitService.worktreeDestination(in: model.projectURL, name: name, branchPrefix: settings.branchPrefix)
+            guard !Task.isCancelled, inputs == current else { return }
+            preview = result
+            previewInputs = current
         }
         .padding(20)
         .frame(width: 540)

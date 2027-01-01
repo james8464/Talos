@@ -45,7 +45,12 @@ class LocalModel(BaseHTTPRequestHandler):
             "UI replacement": ("write_file", {"path": "Fixture.swift", "old_text": "version = 2",
                                               "content": "version = 3"}),
         }
-        if last.startswith("Return only these digits"):
+        if "Review this high-impact tool call" in last:
+            assert not request.get("tools")
+            verdict = "allow" if "UI replacement" in last else "deny"
+            message = {"content": json.dumps({"verdict": verdict, "summary": "Review " + verdict,
+                       "reasons": ["Fixture change"], "risk": "low" if verdict == "allow" else "high"})}
+        elif last.startswith("Return only these digits"):
             message = {"content": last.split()[-1]}
         elif last.startswith("Return a JSON object with one key value"):
             message = {"content": json.dumps({"value": last.split(".")[0].split()[-1]})}

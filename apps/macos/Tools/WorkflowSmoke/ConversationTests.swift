@@ -48,12 +48,21 @@ extension WindowProbe {
         try await wait("answer received by fixture") {
             !self.model.hasActiveRuns && self.model.selected?.messages.last?.text == "Confirmed North"
         }
+        let priorReview = model.settings.autoReviewTools
+        defer { model.settings.autoReviewTools = priorReview }
+        model.settings.autoReviewTools = true
         for (prompt, label) in [("UI replacement", "Replace this exact text"), ("UI patch", "Patch preview")] {
             model.newSession()
             guard model.submit("/agent " + prompt) else { throw Failure("Edit not submitted") }
             try await wait("edit approval") { self.model.pendingApproval != nil }
             _ = try await expect(label)
             _ = try await expect("Fixture.swift")
+            let verdict = prompt == "UI replacement" ? "allow" : "deny"
+            _ = try await expect("Review " + verdict, timeout: .seconds(15))
+            guard model.pendingApproval != nil, model.approvalReview?.verdict.rawValue == verdict,
+                  !model.approvalReviewing, model.approvalReviewError == nil else {
+                throw Failure("Automatic review replaced the user’s approval decision")
+            }
             try await closeSheet("Deny")
             try await wait("rejected edit") { !self.model.hasActiveRuns }
             guard try String(contentsOf: file, encoding: .utf8) == "let version = 2\n",
@@ -146,6 +155,18 @@ extension WindowProbe {
         try FileManager.default.removeItem(at: note)
         model.showWorktreeSheet = true
         try await closeSheet()
+        guard let original = model.currentProject else { throw Failure("No original project") }
+        let occupied = model.projectURL.deletingLastPathComponent().appendingPathComponent("project-ui-check")
+        try Data("keep".utf8).write(to: occupied, options: .withoutOverwriting)
+        model.showWorktreeSheet = true
+        try await editField("Worktree name", "UI Check")
+        _ = try await expect(occupied.path + "-1")
+        try await closeSheet("Create Worktree")
+        guard model.projectURL.lastPathComponent == "project-ui-check-1",
+              try Data(contentsOf: occupied) == Data("keep".utf8) else {
+            throw Failure("Worktree creation did not preserve the occupied path")
+        }
+        model.openProject(original)
         model.showWorktrees = true
         _ = try await expect("Switch", role: "AXButton")
         try await press("Refresh")
