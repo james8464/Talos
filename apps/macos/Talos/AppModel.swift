@@ -3137,7 +3137,18 @@ final class AppModel: ObservableObject {
                   item.steeringRunID == runID else { return nil }
             return item
         }
-        for round in 0..<remaining {
+        // A final inspection can consume the last tool round. Allow a local
+        // model to report those results without authorizing another action.
+        let canSummarize = toolsEnabled && !goalMode && runChoice.provider == .local
+        for round in 0..<(remaining + (canSummarize ? 1 : 0)) {
+            let answerOnly = round == remaining
+            if answerOnly {
+                guard steering() == nil,
+                      let last = sessions.first(where: { $0.id == sessionID })?.messages.last,
+                      last.role == .tool, last.toolStatus == .succeeded,
+                      ["read_file", "list_files", "search_files", "search_codebase"].contains(last.toolName ?? "")
+                else { break }
+            }
             guard destinationIsCurrent() else { return }
             if let correction = steering() {
                 guard await applySteering(correction, sessionID: sessionID, runID: runID, target: runChoice),
@@ -3194,6 +3205,7 @@ final class AppModel: ObservableObject {
 
             do {
                 let raw = try await streamModel(
+                    answerOnly: answerOnly,
                     choice: runChoice,
                     history: history,
                     receipts: receipts,
@@ -3215,6 +3227,10 @@ final class AppModel: ObservableObject {
                 let feedback = parsed.calls.count > 1 && parsed.calls.contains(where: { $0.name == "ask_user" })
                     ? "Ask a question in a separate turn. No calls ran. Wait for the answer before requesting other actions."
                     : parsed.batchFeedback(limit: 8)
+                if answerOnly && (!parsed.calls.isEmpty || feedback != nil || parsed.cleaned.isEmpty) {
+                    setMessageText(sessionID, assistantID, RunCheckpoint.PauseReason.toolStepLimit.message)
+                    break
+                }
                 if parsed.calls.isEmpty, feedback == nil {
                     guard !parsed.cleaned.isEmpty else {
                         // Retry only a truly empty local completion. Never replay a call or
@@ -3523,6 +3539,7 @@ final class AppModel: ObservableObject {
     }
 
     private func streamModel(
+        answerOnly: Bool,
         choice: ModelChoice,
         history: [ChatMessage],
         receipts: [UUID: NativeFileReceipt],
@@ -3530,7 +3547,11 @@ final class AppModel: ObservableObject {
         assistantID: UUID,
         sessionID: UUID
     ) async throws -> String {
-        let system = ChatMessage(role: .system, text: systemPrompt(sessionID: sessionID))
+        var instructions = systemPrompt(sessionID: sessionID)
+        if answerOnly {
+            instructions += "\nThe tool limit has been reached. No more actions are available. Use verified results to answer in the requested format, or explain what remains unresolved."
+        }
+        let system = ChatMessage(role: .system, text: instructions)
         // During streaming the context meter uses the actual sent instructions.
         // Avoid rereading project and specialist files on every view update.
         let owner = runs[sessionID]?.id
@@ -3597,7 +3618,7 @@ final class AppModel: ObservableObject {
             }
         guard var generation = runs[sessionID]?.generation else { throw CancellationError() }
         generation.maxTokens = budget.output
-        generation.fileTools = nativeTools(for: sessions.first { $0.id == sessionID }, choice: choice)
+        generation.fileTools = answerOnly ? .disabled : nativeTools(for: session, choice: choice)
         let turns = try budget.request([system] + normalized,
                                        receipts: generation.fileTools == .disabled ? [:] : receipts)
 

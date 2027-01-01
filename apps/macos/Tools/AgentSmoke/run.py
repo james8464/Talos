@@ -320,6 +320,15 @@ class Fixture(BaseHTTPRequestHandler):
             self.server.empty_attempts += 1
             text = "" if self.server.empty_attempts == 1 else "recovered"
             return self.respond({"message": {"content": text}, "done": True})
+        if contents[1] in ("last read", "extra call"):
+            read = '<tool>{"name":"read_file","path":"source.swift"}</tool>'
+            if last in ("last read", "extra call"):
+                text = read
+            else:
+                assert "smokeValue" in last and "tools" not in request
+                assert "tool limit has been reached" in contents[0]
+                text = "read complete" if contents[1] == "last read" else read
+            return self.respond({"message": {"content": text}, "done": True})
         if contents[1] in ("Read absent.txt", "Read source.swift"):
             text = "I cannot access external files or tools."
             if last == "Read source.swift":

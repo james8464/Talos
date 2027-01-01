@@ -348,6 +348,24 @@ struct AgentSmoke {
             model.newSession()
         }
         print("PASS local model notice, bounded file retry, refusal pause and successful recovery")
+        let previousLimit = model.settings.maxToolSteps
+        model.settings.maxToolSteps = 1
+        for task in ["last read", "extra call"] {
+            guard let target = model.selectedID, await model.submitWithHooks(task, sessionID: target)
+            else { throw Failure("Cannot submit tool limit case") }
+            try await wait("tool-free final answer") { !model.isStreaming }
+            guard let session = model.selected, session.messages.filter({ $0.toolName == "read_file" }).count == 1,
+                  session.runCheckpoint?.completedSteps == 1 else { throw Failure("Tool budget exceeded") }
+            if task == "last read" {
+                guard session.runCheckpoint?.status == .completed, session.messages.last?.text == "read complete"
+                else { throw Failure("Missing summary after last read") }
+            } else if session.runCheckpoint?.pauseReason != .toolStepLimit {
+                throw Failure("Additional call did not pause")
+            }
+            model.newSession()
+        }
+        model.settings.maxToolSteps = previousLimit
+        print("PASS final inspection gets one answer without another tool call")
         guard let id = model.selectedID, model.projectURL.standardizedFileURL.path == home.standardizedFileURL.path,
               await model.submitWithHooks("first", attachments: [source.path], sessionID: id)
         else { throw Failure("Could not submit fixture") }

@@ -191,6 +191,13 @@ final class WindowProbe {
             ]
             if let heading = headings[section] { _ = try await expect(heading, role: "AXHeading") }
             switch section {
+            case .advanced:
+                model.settings.temperature = 0.1
+                model.settings.keepAlive = "5m"
+                try await press("Restore Generation Defaults")
+                guard model.settings.temperature == 0.7, model.settings.keepAlive == "30m" else {
+                    throw Failure("Generation defaults not restored")
+                }
             case .mcp:
                 _ = try await expect("fixture://notes")
                 let disclosure = try await expect("Resource templates", role: "AXDisclosureTriangle")
@@ -198,6 +205,17 @@ final class WindowProbe {
                 _ = try await expect("Resources (1) · Templates (1)")
                 guard let server = model.settings.mcpServers.first, !server.enabled else {
                     throw Failure("Offline fixture unexpectedly activated")
+                }
+                try await editField("MCP command", "/usr/bin/false")
+                try await editField("MCP arguments", "'unfinished")
+                _ = try await expect("Close all quotes and finish any escape sequence in Arguments.")
+                let invalid = try await expect("Add Server", role: "AXButton")
+                guard !invalid.enabled else { throw Failure("Malformed MCP arguments accepted") }
+                try await editField("MCP arguments", "'quoted argument'")
+                _ = try await expect("Add Server", role: "AXButton", enabled: true)
+                try await editField("MCP command", " ")
+                guard try await !expect("Add Server", role: "AXButton").enabled else {
+                    throw Failure("Whitespace-only command accepted")
                 }
                 model.settings.removeMCPServer(server)
                 model.mcpResources = []
