@@ -691,13 +691,19 @@ struct ModelCapabilities: Equatable {
 
 /// Recognize explicit output constraints. Never extract values from prose.
 enum LocalReplyFormat: Equatable {
-    case json, digits(Int)
+    case json, digits(Int), expression
 
     static func requested(in request: String) -> Self? {
         let text = request.suffix(1200).lowercased()
         let verb = #"(?:^|[.!?\n]\s*)(?:please\s+)?(?:return|reply with|respond with|output)\s+"#
         if text.range(of: verb + #"(?:only (?:valid )?json|(?:valid )?json only)\s*(?:[.!]|$)"#,
                       options: .regularExpression) != nil { return .json }
+        // An expression is the value portion of a statement. Clarify the
+        // constraint at generation time, never strip keywords from source.
+        let expression = #"(?:only (?:the |an? )?(?:[\w+#.-]+ ){0,4}expression|(?:an? )?(?:[\w+#.-]+ ){0,4}expression only)\b"#
+        if !text.contains("regular expression"), text.range(of: verb + expression, options: .regularExpression) != nil {
+            return .expression
+        }
         let pattern = verb + #"(?:only|exactly) (?:its |the |these )?([a-z]+|[0-9]{1,2}) digits\b"#
         guard let regex = try? NSRegularExpression(pattern: pattern),
               let match = regex.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)),
@@ -715,6 +721,8 @@ enum LocalReplyFormat: Equatable {
             text = String(text[start...].dropLast(4)).trimmingCharacters(in: .whitespacesAndNewlines)
         }
         switch self {
+        case .expression:
+            return nil // Preserve the entire generated source, including any tool calls.
         case .json:
             guard (try? JSONSerialization.jsonObject(with: Data(text.utf8))) != nil else { return nil }
         case .digits(let count):

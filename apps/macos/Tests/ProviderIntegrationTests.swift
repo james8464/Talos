@@ -118,6 +118,17 @@ private final class ProviderFixture {
 }
 
 final class ProviderIntegrationTests: XCTestCase {
+    func testExpressionOnlyGuidanceLeavesModelOutputUntouched() {
+        for prompt in ["Output only an expression.", "Return only the JavaScript expression for the predicate.",
+                       "Respond with a SQL expression only.", "Reply with only the C++ expression."] {
+            XCTAssertEqual(LocalReplyFormat.requested(in: prompt), .expression, prompt)
+        }
+        for prompt in ["Return only the regular expression.", "Describe an expression.", "Return an expression and explain."] {
+            XCTAssertNil(LocalReplyFormat.requested(in: prompt))
+        }
+        XCTAssertNil(LocalReplyFormat.expression.validated("return value"))
+    }
+
     func testExplicitLocalOutputConstraintsPreserveAmbiguousReplies() {
         XCTAssertEqual(LocalReplyFormat.requested(in: "Read it. Return only its six digits."), .digits(6))
         XCTAssertEqual(LocalReplyFormat.requested(in: "Output exactly 10 digits"), .digits(10))

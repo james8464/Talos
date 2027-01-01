@@ -3560,10 +3560,12 @@ final class AppModel: ObservableObject {
                         switch format {
                         case .digits(let count): hint = "Return only the \(count) digits, without labels or markup."
                         case .json: hint = "Return only valid JSON, without Markdown."
+                        case .expression:
+                            hint = "Give only the bare expression. Omit return, assignment, statement terminators, code fences and explanation."
                         case nil where goal:
                             hint = "Keep the requested answer format. Put \(GoalRunReply.completionMarker) alone on the last line only if fully verified."
                         case nil:
-                            hint = "Return the answer in the requested format. For output-only requests omit labels, wrappers and explanations."
+                            hint = "Return the final answer as plain text in the requested format."
                         }
                         result += "\n\n[Tool completed. If this satisfies the request: \(hint) Do not ask for confirmation.]"
                     }
