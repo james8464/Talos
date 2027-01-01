@@ -3584,7 +3584,7 @@ final class AppModel: ObservableObject {
                         case .expression:
                             hint = "Give only the bare expression. Omit return, assignment, statement terminators, code fences and explanation."
                         case nil where goal:
-                            hint = "Keep the requested answer format. Put \(GoalRunReply.completionMarker) alone on the last line only if fully verified."
+                            hint = "Answer directly from the evidence without another tool call. Follow the user’s format. Put \(GoalRunReply.completionMarker) alone on the last line only if fully verified."
                         case nil:
                             hint = "Return the final answer as plain text in the requested format."
                         }
