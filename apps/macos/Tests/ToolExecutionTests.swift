@@ -4,6 +4,24 @@ import LocalAuthentication
 import TalosToolParser
 
 final class ToolExecutionTests: XCTestCase {
+    func testToolSummariesDescribeTargetsWithoutEchoingTypedText() {
+        let typing = ToolCall(name: "browser_cdp", arguments: [
+            "action": .string("type"), "selector": .string("#field"), "text": .string("private")
+        ])
+        XCTAssertEqual(typing.summary, "type #field 7 characters")
+        let click = ToolCall(name: "browser_cdp", arguments: ["action": .string("click"), "text": .string("Save")])
+        XCTAssertEqual(click.summary, "click Save")
+        for (tool, label) in [
+            "shell": "Run a shell command", "terminal": "run", "list_files": "Workspace",
+            "search_files": "Search files", "read_skill": "Read a skill", "web_fetch": "Fetch a URL",
+            "web_search": "Search the web", "update_plan": "Update the task plan", "remember": "Save a memory",
+            "update_goal": "Update a goal", "subagent": "Delegate a subagent", "mcp__demo": "mcp__demo",
+            "fanout": "Fan out 0 read-only tasks", "unknown": "unknown"
+        ] {
+            XCTAssertEqual(ToolCall(name: tool, arguments: [:]).summary, label, tool)
+        }
+    }
+
     func testAutomaticWriteVerificationRejectsInterveningChanges() throws {
         let fixture = try TestWorkspace()
         defer { fixture.remove() }

@@ -59,6 +59,34 @@ final class GitHubAndCodeTests: XCTestCase {
         XCTAssertEqual(try repo.git(["diff", "--cached", "--name-only"]), "file\nother\n")
     }
 
+    func testMergeGuardsAndConflictRestoreOriginalCheckout() async throws {
+        let repo = try TestWorkspace()
+        defer { repo.remove() }
+        _ = try repo.git(["init", "-b", "main"])
+        _ = try repo.git(["config", "user.name", "Test"])
+        _ = try repo.git(["config", "user.email", "test@example.invalid"])
+        try repo.write("source", "base\n")
+        _ = try repo.git(["add", "."])
+        _ = try repo.git(["commit", "-m", "Base"])
+        _ = try repo.git(["switch", "-c", "topic"])
+        try repo.write("source", "topic\n")
+        _ = try repo.git(["commit", "-am", "Topic"])
+        _ = try repo.git(["switch", "main"])
+        try repo.write("source", "main\n")
+        let dirty = await GitService.mergeWorktree(in: repo.root, branch: "topic")
+        XCTAssertThrowsError(try dirty.get())
+        XCTAssertEqual(try String(contentsOf: repo.root.appendingPathComponent("source"), encoding: .utf8), "main\n")
+        _ = try repo.git(["commit", "-am", "Main"])
+        let head = try repo.git(["rev-parse", "HEAD"])
+        for branch in ["  ", "main", "topic"] {
+            let result = await GitService.mergeWorktree(in: repo.root, branch: branch)
+            XCTAssertThrowsError(try result.get())
+            XCTAssertEqual(try repo.git(["rev-parse", "HEAD"]), head)
+            XCTAssertEqual(try repo.git(["status", "--porcelain"]), "")
+            XCTAssertFalse(FileManager.default.fileExists(atPath: repo.root.appendingPathComponent(".git/MERGE_HEAD").path))
+        }
+    }
+
     func testNestedWorktreeMergePreservesExistingMergeAndStagedResolutions() async throws {
         let repo = try TestWorkspace()
         defer { repo.remove() }

@@ -138,6 +138,10 @@ public struct ToolCall: Sendable {
             let input = string("action") == "type" ? string("text").map { "\($0.count) characters" } : nil
             return [string("action") ?? "browser", target, input].compactMap { $0 }.joined(separator: " ")
         case "browser_cdp":
+            if string("action") == "type" {
+                let count = string("text").map { "\($0.count) characters" }
+                return ["type", string("selector"), count].compactMap { $0 }.joined(separator: " ")
+            }
             return [string("action") ?? "cdp", string("url") ?? string("text") ?? string("selector")].compactMap { $0 }.joined(separator: " ")
         case "update_plan":
             return "Update the task plan"

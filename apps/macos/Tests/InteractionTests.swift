@@ -296,6 +296,58 @@ final class DictationLifecycleTests: XCTestCase {
         }
     }
 
+    func testDeniedPermissionsAndCaptureFailureAllowRetry() async throws {
+        var speech = false
+        var microphone = false
+        var microphoneRequests = 0
+        var attempts = 0
+        let controller = DictationController(authorizeSpeech: { speech ? .authorized : .denied },
+                                             authorizeMicrophone: {
+            microphoneRequests += 1
+            return microphone ? .authorized : .denied
+        }) { _ in
+            attempts += 1
+            if attempts == 1 { throw CocoaError(.fileReadUnknown) }
+            return { _ in }
+        }
+        controller.start()
+        try await wait { controller.error?.contains("Speech recognition") == true }
+        XCTAssertEqual(microphoneRequests, 0)
+        speech = true
+        controller.start()
+        try await wait { controller.error?.contains("Microphone") == true }
+        XCTAssertEqual(attempts, 0)
+        microphone = true
+        controller.start()
+        try await wait { attempts == 1 && controller.error != nil }
+        XCTAssertFalse(controller.isRecording)
+        controller.start()
+        try await wait { controller.isRecording }
+        XCTAssertNil(controller.error)
+        XCTAssertEqual(attempts, 2)
+        controller.cancel()
+    }
+
+    func testCancelWhileAuthorizingSkipsCapture() async throws {
+        var pending: CheckedContinuation<Void, Never>?
+        var resumed = false
+        let controller = DictationController(authorizeSpeech: { .authorized }, authorizeMicrophone: {
+            await withCheckedContinuation { pending = $0 }
+            resumed = true
+            return .denied
+        }) { _ in
+            XCTFail("Cancelled recording reached capture")
+            return { _ in }
+        }
+        controller.start()
+        try await wait { pending != nil }
+        controller.cancel()
+        pending?.resume()
+        try await wait { resumed }
+        XCTAssertNil(controller.error)
+        XCTAssertFalse(controller.isRecording)
+    }
+
     func testOldResultsCannotReachAnotherChat() async throws {
         var callbacks: [DictationController.Update] = []
         var stopped = [Bool]()
